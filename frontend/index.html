@@ -294,6 +294,16 @@
                 grid-template-columns: 1fr;
             }
         }
+
+        /* Authentication screen: hide workspace navigation until sign-in. */
+        .app.auth-logged-out .sidebar {
+            display: none !important;
+        }
+
+        .app.auth-logged-out .main {
+            margin-left: 0 !important;
+            width: 100% !important;
+        }
     </style>
 </head>
 
@@ -314,7 +324,15 @@
                 <div class="nav-item">Execution</div>
               <div class="nav-item">Customer Workspace</div>
             </nav>
-        </aside>
+
+
+
+
+<button id="logoutButton" type="button"
+    style="width:100%;margin-top:20px;padding:12px;border:1px solid #263143;border-radius:9px;background:#111822;color:#f4f7fb;cursor:pointer;">
+    Sign Out
+</button>
+</aside>
 
         <main class="main">
 

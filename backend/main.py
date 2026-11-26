@@ -25,7 +25,14 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5500", "http://localhost:5500", "http://127.0.0.1:5501", "http://localhost:5501"],
+        allow_origins=[
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:5500",
+        "http://localhost:5500",
+        "http://127.0.0.1:5501",
+        "http://localhost:5501",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -529,23 +536,11 @@ def get_task_from_db_for_owner(task_id: str, owner_id: str):
 
 def get_agent_memory(
     agent: str,
+    owner_id: str,
     limit: int = 5,
-    owner_id: str | None = None,
 ):
     connection = get_db()
-
-    if owner_id is None:
-        rows = connection.execute(
-            """
-            SELECT task_id, memory, created_at
-            FROM agent_memory
-            WHERE agent = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (agent, limit),
-        ).fetchall()
-    else:
+    try:
         rows = connection.execute(
             """
             SELECT am.task_id, am.memory, am.created_at
@@ -558,10 +553,9 @@ def get_agent_memory(
             """,
             (agent, owner_id, limit),
         ).fetchall()
-
-    connection.close()
-
-    return [dict(row) for row in rows]
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
 
 
 def save_agent_memory(agent: str, task_id: str, memory: str):
@@ -1417,8 +1411,39 @@ def run_workforce(customer: dict = Depends(get_current_customer)):
             if not dependencies_ready:
                 continue
 
-            response = execute_task(task.id, customer)
-            updated_task = get_task_from_db_for_owner(task.id, customer["id"])
+            execution_error = False
+
+            try:
+                execute_task(task.id, customer)
+            except HTTPException:
+                execution_error = True
+            except Exception:
+                execution_error = True
+
+            updated_task = get_task_from_db_for_owner(
+                task.id,
+                customer["id"],
+            )
+
+            if execution_error and updated_task and updated_task.status == "pending":
+                connection = get_db()
+                try:
+                    connection.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'failed'
+                        WHERE id = ? AND owner_id = ? AND status = 'pending'
+                        """,
+                        (task.id, customer["id"]),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+
+                updated_task = get_task_from_db_for_owner(
+                    task.id,
+                    customer["id"],
+                )
 
             if updated_task:
                 if updated_task.status == "completed":

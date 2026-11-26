@@ -22,6 +22,12 @@ async function api(path, options = {}) {
     const response = await fetch(`${API_BASE}${path}`, fetchOptions);
 
     if (!response.ok) {
+        if (response.status === 401 && authToken && !path.startsWith("/auth/")) {
+            authToken = null;
+            showLoginScreen();
+            throw new Error("Your session has expired. Please sign in again.");
+        }
+
         let errorMessage = `API ${response.status}: ${response.statusText}`;
 
         try {
@@ -451,6 +457,71 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    async function renderAllTasks() {
+        const main = document.querySelector(".main");
+        if (!main) return;
+
+        main.innerHTML = `
+            <header class="topbar">
+                <div>
+                    <h1>Tasks</h1>
+                    <div class="subtitle">View tasks available in your customer workspace.</div>
+                </div>
+                <div class="status">
+                    <span class="dot online"></span>
+                    Nex AI Online
+                </div>
+            </header>
+            <section class="card">
+                <div class="card-header">
+                    <h2>All Tasks</h2>
+                    <span id="allTaskCount" class="view">Loading...</span>
+                </div>
+                <div id="allTasksList" style="margin-top:14px;">
+                    <div class="task-meta">Loading tasks...</div>
+                </div>
+            </section>
+        `;
+
+        const container = document.getElementById("allTasksList");
+        const count = document.getElementById("allTaskCount");
+
+        try {
+            const data = await api("/tasks");
+            const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+
+            count.textContent = `${tasks.length} tasks`;
+
+            if (tasks.length === 0) {
+                container.innerHTML = '<div class="task-meta">No tasks found.</div>';
+                return;
+            }
+
+            container.innerHTML = tasks.slice().reverse().map(task => `
+                <div class="task" style="padding:14px 0;border-bottom:1px solid #202938;">
+                    <div class="task-top">
+                        <span class="task-name">${escapeHtml(task.title || "Untitled task")}</span>
+                        <span class="badge">${escapeHtml(task.status || "pending")}</span>
+                    </div>
+                    <div class="task-meta">
+                        ${escapeHtml(task.id ?? "")} ·
+                        ${escapeHtml(task.assigned_to || "Unassigned")} ·
+                        Priority: ${escapeHtml(task.priority || "medium")}
+                    </div>
+                    ${task.description ? `<p class="task-meta" style="margin-top:8px;">${escapeHtml(task.description)}</p>` : ""}
+                </div>
+            `).join("");
+        } catch (error) {
+            console.error("Tasks page loading error:", error);
+            container.innerHTML = `
+                <div class="task-meta">
+                    Unable to load tasks: ${escapeHtml(error.message)}
+                </div>
+            `;
+            count.textContent = "Load failed";
+        }
+    }
+
     function setupNavigation() {
         const main = document.querySelector(".main");
         if (!main) return;
@@ -467,7 +538,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (item.textContent.trim() === "Workforce") {
                     renderWorkforce();
                 } else if (item.textContent.trim() === "Tasks") {
-                    renderTasks();
+                    renderAllTasks();
                 } else if (item.textContent.trim() === "Agents") {
                     renderAgents();
                 } else if (item.textContent.trim() === "Memory") {
@@ -506,7 +577,20 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    document.addEventListener("DOMContentLoaded", setupNavigation);
+   function setupLogout() {
+    const logoutButton = document.getElementById("logoutButton");
+
+    if (!logoutButton) return;
+
+    logoutButton.addEventListener("click", () => {
+        authToken = null;
+        showLoginScreen();
+    });
+}
+    document.addEventListener("DOMContentLoaded", () => {
+        setupNavigation();
+        setupLogout();
+    });
 })();
 
 
@@ -1872,8 +1956,11 @@ async function showExecutionDetails(execution, backAction) {
 
 
 function showLoginScreen() {
+    const app = document.querySelector(".app");
     const main = document.querySelector(".main");
     if (!main) return;
+
+    app?.classList.add("auth-logged-out");
 
     main.innerHTML = `
         <div style="max-width:460px;margin:80px auto;">
@@ -1948,8 +2035,18 @@ function showLoginScreen() {
             }
 
             authToken = data.access_token;
+            document.querySelector(".app")?.classList.remove("auth-logged-out");
             message.textContent = "Signed in successfully.";
-            document.querySelector(".nav-item")?.click();
+
+            const dashboardItem = [...document.querySelectorAll(".nav-item")]
+                .find(item => item.textContent.trim() === "Dashboard");
+
+            if (dashboardItem) {
+                dashboardItem.click();
+            } else {
+                message.textContent =
+                    "Signed in, but the Dashboard navigation item was not found. Reload the page.";
+            }
         } catch (error) {
             message.textContent = error.message;
         }
