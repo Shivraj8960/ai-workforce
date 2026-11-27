@@ -100,7 +100,7 @@ def test_approval_and_rejection_ownership():
         ).fetchone()
         connection.close()
 
-        assert row["status"] == "completed"
+        assert row["status"] == "pending"
         assert row["approval_status"] == "approved"
 
         # Reset task for rejection test.
@@ -371,10 +371,78 @@ def test_execute_rejects_unavailable_dependencies():
 
     print("PASS: missing, inaccessible and incomplete dependencies rejected")
 
+def test_workforce_continues_after_task_exception():
+    temp_dir, original_database = setup_database()
+    original_execute_task = main.execute_task
+    calls = []
+
+    try:
+        connection = main.get_db()
+        connection.execute(
+            """
+            INSERT INTO tasks
+            (id, title, owner_id, status, approval_status)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                "TASK-INDEPENDENT",
+                "Independent task",
+                CUSTOMER_A["id"],
+                "pending",
+                "not_required",
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        def fake_execute_task(task_id, customer):
+            calls.append(task_id)
+
+            if task_id == "TASK-A":
+                raise HTTPException(
+                    status_code=500,
+                    detail="Simulated task failure",
+                )
+
+            connection = main.get_db()
+            try:
+                connection.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'completed'
+                    WHERE id = ? AND owner_id = ?
+                    """,
+                    (task_id, customer["id"]),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            return {"message": "mock success"}
+
+        main.execute_task = fake_execute_task
+        result = main.run_workforce(CUSTOMER_A)
+
+        assert "TASK-INDEPENDENT" in calls, (
+            "Runner should continue to independent tasks after an exception"
+        )
+        assert calls.count("TASK-A") == 1, (
+            "Failed pending task must not be retried indefinitely"
+        )
+        assert "TASK-INDEPENDENT" in result["executed"], result
+        assert "TASK-A" in result["failed"], result
+
+        print("PASS: workforce continues after task exception")
+
+    finally:
+        main.execute_task = original_execute_task
+        restore_database(temp_dir, original_database)
+
 if __name__ == "__main__":
     test_approval_and_rejection_ownership()
     test_execute_requires_customer_ownership()
     test_agent_memory_ownership()
     test_workforce_run_is_owner_scoped()
+    test_workforce_continues_after_task_exception()
     test_execute_rejects_unavailable_dependencies()
     print("ALL TASK OWNERSHIP TESTS PASSED")

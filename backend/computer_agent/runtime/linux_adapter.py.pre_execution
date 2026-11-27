@@ -1,0 +1,84 @@
+"""Linux desktop adapter for NEX AI."""
+
+from typing import Any, Mapping
+
+from .adapter import AdapterCapabilities, AdapterResult
+from .platform_info import get_desktop_info
+
+
+class LinuxDesktopAdapter:
+    """Linux adapter using existing GNOME Wayland portal support."""
+
+    def __init__(self):
+        self._info = get_desktop_info()
+
+        if self._info["os_name"] != "linux":
+            raise RuntimeError("Linux adapter cannot run on this OS")
+
+    @property
+    def capabilities(self) -> AdapterCapabilities:
+        installed = self._info["capabilities"]
+
+        return AdapterCapabilities(
+            os_name="linux",
+            display_server=self._info["display_server"],
+            screen_capture=(
+                installed["screen_capture_module"]
+                and installed["dbus_next"]
+                and self._info["display_available"]
+            ),
+            active_window=False,
+            mouse_control=False,
+            keyboard_control=False,
+            scrolling=False,
+            application_launch=installed["application_launcher_available"],
+            file_operations=False,
+            metadata={
+                "desktop_environment": self._info["desktop_environment"],
+                "architecture": self._info["architecture"],
+            },
+        )
+
+    async def capture_screen(self) -> AdapterResult:
+        """Capture through the existing interactive desktop portal."""
+
+        if not self.capabilities.screen_capture:
+            return AdapterResult(
+                success=False,
+                action="capture_screen",
+                message="Screen capture is unavailable.",
+            )
+
+        from .screen_capture import capture_screen
+
+        result = await capture_screen()
+
+        return AdapterResult(
+            success=True,
+            action="capture_screen",
+            message="Screenshot captured through desktop portal.",
+            data={
+                "image_bytes": result.data,
+                "content_type": result.content_type,
+                "size_bytes": result.size_bytes,
+                "source_uri": result.source_uri,
+            },
+        )
+
+    async def get_active_window(self) -> AdapterResult:
+        return AdapterResult(
+            success=False,
+            action="get_active_window",
+            message="Active window detection is not implemented.",
+        )
+
+    async def execute_action(
+        self,
+        action: str,
+        payload: Mapping[str, Any],
+    ) -> AdapterResult:
+        return AdapterResult(
+            success=False,
+            action=action,
+            message=f"Action not implemented: {action}",
+        )

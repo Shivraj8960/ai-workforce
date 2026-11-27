@@ -219,21 +219,12 @@ async function createWorkforceGoal() {
             button.textContent = "Creating...";
         }
 
-        const response = await fetch(`${API_BASE}/plan`, {
+        const data = await api("/plan", {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
+            body: {
                 goal: goal.trim()
-            })
+            }
         });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-            throw new Error(data.detail || "Planning failed");
-        }
 
         console.log("Workforce created:", data);
 
@@ -354,19 +345,10 @@ document.addEventListener("DOMContentLoaded", () => {
         message.textContent = "Nex AI is generating the multi-agent workflow...";
 
         try {
-            const response = await fetch(`${API_BASE}/plan`, {
+            const data = await api("/plan", {
                 method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({ goal })
+                body: { goal }
             });
-
-            const data = await response.json();
-
-            if (!response.ok) {
-                throw new Error(data.detail || "Planning failed");
-            }
 
             message.textContent =
                 `Plan created successfully — ${data.plan?.tasks?.length ?? 0} tasks generated.`;
@@ -390,15 +372,9 @@ document.addEventListener("DOMContentLoaded", () => {
         message.textContent = "Nex AI is executing the available workflow tasks...";
 
         try {
-            const response = await fetch(`${API_BASE}/workforce/run`, {
+            const data = await api("/workforce/run", {
                 method: "POST"
             });
-
-            const data = await response.json();
-
-            if (!response.ok) {
-                throw new Error(data.detail || "Workforce execution failed");
-            }
 
             message.textContent =
                 `Execution finished — ${data.executed?.length ?? 0} completed, ` +
