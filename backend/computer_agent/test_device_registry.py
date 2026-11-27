@@ -226,6 +226,27 @@ class DeviceRegistryTests(unittest.TestCase):
 
         self.assertEqual(count, 0)
 
+    def test_revoked_device_can_be_repaired(self):
+        device_id = str(uuid.uuid4())
+        pairing_1 = self.registry.create_pairing_code("customer-A")
+        first = self.registry.exchange_pairing_code(
+            pairing_1["pairing_code"], device_id, "Desktop"
+        )
+
+        self.assertTrue(
+            self.registry.revoke_device("customer-A", first["device_record_id"])
+        )
+
+        pairing_2 = self.registry.create_pairing_code("customer-A")
+        second = self.registry.exchange_pairing_code(
+            pairing_2["pairing_code"], device_id, "Desktop Re-paired"
+        )
+
+        self.assertEqual(second["device_id"], device_id)
+        self.assertNotEqual(second["device_token"], first["device_token"])
+        self.assertIsNone(self.registry.authenticate_device(first["device_token"]))
+        self.assertIsNotNone(self.registry.authenticate_device(second["device_token"]))
+
 if __name__ == "__main__":
     unittest.main()
 

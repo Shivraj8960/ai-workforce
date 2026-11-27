@@ -153,21 +153,24 @@ class ComputerAgentService:
                 )
                 self.adapter = LinuxDesktopAdapter()
 
+            adapter = self.adapter
+
             # Approval is owner-bound, payload-bound and one-time.
             self.approvals.consume(
                 request_id, owner_id, action, category, payload
             )
 
-            # The current allowlisted launch adapter performs this operation
-            # synchronously inside its coroutine.
-            result = await self.adapter.execute_action(action, payload)
+        # Release the thread lock before awaiting async adapter I/O so other
+        # threads/coroutines (including emergency_stop) cannot deadlock.
+        result = await adapter.execute_action(action, payload)
 
+        with self._lock:
             self._ensure_running()
 
-            if not result.success:
-                raise PolicyError(result.message)
+        if not result.success:
+            raise PolicyError(result.message)
 
-            return result
+        return result
 
     def audit_events(self, owner_id):
         """Return persistent approval events for this owner only."""

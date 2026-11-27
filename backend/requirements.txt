@@ -5,3 +5,7 @@ pwdlib[argon2]
 PyJWT
 python-dotenv
 pydantic
+dbus-next
+websockets>=17.0,<18.0
+httpx
+pytest

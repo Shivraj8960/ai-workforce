@@ -60,8 +60,6 @@ async function loadDashboard() {
     try {
         const health = await api("/health");
 
-        setText("employeeCount", health.employees ?? 0);
-        setText("taskCount", health.tasks ?? 0);
         setText(
             "backendStatus",
             health.status === "healthy"
@@ -79,7 +77,12 @@ async function loadDashboard() {
             }
         }
 
-        await loadTasks();
+        if (authToken) {
+            const workforce = await api("/workforce");
+            setText("employeeCount", workforce.employees ?? 0);
+            setText("taskCount", workforce.tasks?.total ?? 0);
+            await loadTasks();
+        }
     } catch (error) {
         console.error("Dashboard API error:", error);
 
@@ -226,11 +229,15 @@ async function createWorkforceGoal() {
             }
         });
 
+        if (data.status !== "plan_created" || !data.plan?.tasks) {
+            throw new Error(data.error || "Planning failed");
+        }
+
         console.log("Workforce created:", data);
 
         setText(
             "backendStatus",
-            `Workforce created — ${data.plan?.tasks?.length ?? 0} tasks`
+            `Workforce created — ${data.plan.tasks.length} tasks`
         );
 
         await loadDashboard();
@@ -350,8 +357,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 body: { goal }
             });
 
+            if (data.status !== "plan_created" || !data.plan?.tasks) {
+                throw new Error(data.error || "Planning failed");
+            }
+
             message.textContent =
-                `Plan created successfully — ${data.plan?.tasks?.length ?? 0} tasks generated.`;
+                `Plan created successfully — ${data.plan.tasks.length} tasks generated.`;
 
             await loadWorkforceTasks();
         } catch (error) {
@@ -673,19 +684,19 @@ async function renderCustomerWorkspace() {
                 <div class="task-meta" style="margin-top:8px;">
                     ${escapeHtml(task.id || "No task ID")}
                     · ${escapeHtml(task.assigned_to || "Unassigned")}
-                <p style="color:#8d98aa;line-height:1.5;margin:10px 0 0;">
-    ${escapeHtml(task.description || "No description provided.")}
-</p>
-
-<button
-    type="button"
-    class="btn customer-execute-task"
-    data-task-id="${escapeHtml(task.id || "")}"
-    style="margin-top:12px;"
->
-    Execute Task
-</button>
-</div>
+                    <p style="color:#8d98aa;line-height:1.5;margin:10px 0 0;">
+                        ${escapeHtml(task.description || "No description provided.")}
+                    </p>
+                    <button
+                        type="button"
+                        class="btn customer-execute-task"
+                        data-task-id="${escapeHtml(task.id || "")}"
+                        style="margin-top:12px;"
+                    >
+                        Execute Task
+                    </button>
+                </div>
+            </div>
         `).join("");
     }
 

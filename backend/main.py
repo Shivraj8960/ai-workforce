@@ -22,6 +22,8 @@ import sqlite3
 import uuid
 import json
 import asyncio
+import ipaddress
+from datetime import datetime, timezone
 from fastapi import WebSocket, WebSocketDisconnect
 
 app = FastAPI(
@@ -67,6 +69,24 @@ async def api_key_auth(request: Request, call_next):
             content={"detail": "Invalid server environment configuration"},
         )
 
+    # Allow requests that carry a valid Bearer JWT (browser sessions) to
+    # bypass the API-key gate.  The downstream route handler still enforces
+    # `Depends(get_current_customer)` so an expired/forged token cannot
+    # reach protected data — but the middleware no longer blocks the
+    # request before the route is even entered.
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header.split(" ", 1)[1]
+        try:
+            decode_access_token(bearer_token)
+            # Token is structurally valid — let the route handler do full
+            # authorisation checks (expiry, active account, ownership).
+            return await call_next(request)
+        except Exception:
+            # Token is invalid/expired; fall through to API-key check so
+            # callers that supply *both* headers can still authenticate.
+            pass
+
     api_key = os.getenv("NEX_API_KEY", "")
     if not api_key:
         return JSONResponse(
@@ -88,6 +108,9 @@ async def api_key_auth(request: Request, call_next):
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
 
+    # NOTE: When served behind Nginx, the proxy's add_header directive
+    # replaces these values.  Keep deploy/nginx/nex-ai.conf in sync with
+    # any changes made here.
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline'; "
@@ -146,7 +169,7 @@ def get_current_customer(
 # Database
 # =========================
 
-DATABASE = "workforce.db"
+DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workforce.db")
 
 APPROVAL_NOT_REQUIRED = "not_required"
 APPROVAL_AWAITING = "awaiting_approval"
@@ -159,108 +182,124 @@ APPROVAL_EXECUTABLE_STATUSES = (
 
 
 def get_db():
-    connection = sqlite3.connect(DATABASE)
+    connection = sqlite3.connect(DATABASE, timeout=10)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
 def init_db():
     connection = get_db()
-
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            assigned_to TEXT,
-            status TEXT DEFAULT 'pending',
-            priority TEXT DEFAULT 'medium',
-            dependencies TEXT DEFAULT '[]',
-            result TEXT
-        )
-        """
-    )
-
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS projects (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            goal TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'active',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS customers (
-            id TEXT PRIMARY KEY,
-            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'customer',
-            is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-
-    project_columns = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(projects)").fetchall()
-    }
-    if "owner_id" not in project_columns:
-        connection.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT")
-
-    task_columns = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
-    }
-    if "project_id" not in task_columns:
-        connection.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT")
-    if "owner_id" not in task_columns:
-        connection.execute("ALTER TABLE tasks ADD COLUMN owner_id TEXT")
-    if "approval_status" not in task_columns:
+    try:
         connection.execute(
-            "ALTER TABLE tasks ADD COLUMN approval_status TEXT DEFAULT 'not_required'"
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                assigned_to TEXT,
+                status TEXT DEFAULT 'pending',
+                priority TEXT DEFAULT 'medium',
+                dependencies TEXT DEFAULT '[]',
+                result TEXT
+            )
+            """
         )
-    if "provider" not in task_columns:
-        connection.execute("ALTER TABLE tasks ADD COLUMN provider TEXT")
 
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS execution_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT NOT NULL,
-            agent TEXT,
-            attempt INTEGER NOT NULL,
-            provider TEXT,
-            status TEXT NOT NULL,
-            result TEXT,
-            failure_analysis TEXT,
-            recovery TEXT,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-        """
-    )
 
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS agent_memory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            agent TEXT NOT NULL,
-            task_id TEXT,
-            memory TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS customers (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'customer',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         )
-        """
-    )
 
-    connection.commit()
-    connection.close()
+        project_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "owner_id" not in project_columns:
+            connection.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT")
+
+        task_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if "project_id" not in task_columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT")
+        if "owner_id" not in task_columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN owner_id TEXT")
+        if "approval_status" not in task_columns:
+            connection.execute(
+                "ALTER TABLE tasks ADD COLUMN approval_status TEXT DEFAULT 'not_required'"
+            )
+        if "provider" not in task_columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN provider TEXT")
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS execution_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                agent TEXT,
+                attempt INTEGER NOT NULL,
+                provider TEXT,
+                status TEXT NOT NULL,
+                result TEXT,
+                failure_analysis TEXT,
+                recovery TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                task_id TEXT,
+                memory TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_execution_history_task ON execution_history(task_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_memory_task ON agent_memory(task_id)"
+        )
+
+        connection.commit()
+    finally:
+        connection.close()
 
 
 init_db()
@@ -654,7 +693,7 @@ def health():
 # =========================
 
 @app.get("/employees")
-def get_employees():
+def get_employees(customer: dict = Depends(get_current_customer)):
     return {
         "total_employees": len(employees_db),
         "employees": employees_db
@@ -662,7 +701,10 @@ def get_employees():
 
 
 @app.post("/employees")
-def create_employee(employee: Employee):
+def create_employee(
+    employee: Employee,
+    customer: dict = Depends(get_current_customer),
+):
     employees_db.append(employee)
 
     return {
@@ -880,11 +922,54 @@ def create_research_report_plan(
     }
 
 
+VALID_PLAN_AGENTS = {
+    "researcher": "Researcher",
+    "analyst": "Analyst",
+    "writer": "Writer",
+    "designer": "Designer",
+    "reviewer": "Reviewer",
+    "executor": "Executor",
+}
+
+
+def _strip_json_code_fences(raw_plan: str) -> str:
+    text = raw_plan.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def _has_dependency_cycle(task_deps: dict[int, list[int]]) -> bool:
+    # 0 = unvisited, 1 = visiting, 2 = visited
+    state = {node: 0 for node in task_deps}
+
+    def dfs(node: int) -> bool:
+        state[node] = 1
+        for dep in task_deps[node]:
+            if state[dep] == 1:
+                return True
+            if state[dep] == 0 and dfs(dep):
+                return True
+        state[node] = 2
+        return False
+
+    return any(state[node] == 0 and dfs(node) for node in task_deps)
+
+
 @app.post("/plan")
 def create_plan(
     request: PlanRequest,
     customer: dict = Depends(get_current_customer)
 ):
+    goal = request.goal.strip() if isinstance(request.goal, str) else ""
+    if not goal:
+        raise HTTPException(status_code=422, detail="Goal cannot be empty")
+
     if request.project_id:
         connection = get_db()
         try:
@@ -899,67 +984,145 @@ def create_plan(
             raise HTTPException(status_code=404, detail="Project not found")
 
     try:
-        raw_plan = generate_plan(request.goal)
-        planned_tasks = json.loads(raw_plan)
+        raw_plan = generate_plan(goal)
+        planned_tasks = json.loads(_strip_json_code_fences(raw_plan))
     except Exception:
         return {
-            "goal": request.goal,
+            "goal": goal,
             "status": "planning_failed",
             "error": "AI planning failed due to an internal error.",
         }
 
     if not isinstance(planned_tasks, list) or not 3 <= len(planned_tasks) <= 7:
-        return {"goal": request.goal, "status": "planning_failed", "error": "AI planner must return between 3 and 7 tasks"}
+        return {"goal": goal, "status": "planning_failed", "error": "AI planner must return between 3 and 7 tasks"}
 
-    connection = get_db()
-    existing_task_ids = connection.execute(
-        "SELECT id FROM tasks WHERE id LIKE 'TASK-%'"
-    ).fetchall()
-    connection.close()
-
-    existing_numbers = []
-    for row in existing_task_ids:
-        try:
-            existing_numbers.append(int(row["id"].split("-")[1]))
-        except (IndexError, ValueError):
-            continue
-
-    next_task_number = max(existing_numbers, default=0) + 1
-    task_id_map = {
-        index: f"TASK-{next_task_number + index - 1:03d}"
-        for index in range(1, len(planned_tasks) + 1)
-    }
-
-    created_tasks = []
+    task_count = len(planned_tasks)
+    parsed_deps: dict[int, list[int]] = {}
+    normalized_items = []
 
     for index, item in enumerate(planned_tasks, start=1):
+        if not isinstance(item, dict):
+            return {"goal": goal, "status": "planning_failed", "error": "AI planner returned an invalid task format"}
+
         required = ["title", "description", "assigned_to", "dependencies"]
         if not all(key in item for key in required):
-            return {"goal": request.goal, "status": "planning_failed", "error": "AI planner returned an invalid task format"}
+            return {"goal": goal, "status": "planning_failed", "error": "AI planner returned an invalid task format"}
 
-        try:
-            dependency_numbers = [int(dep) for dep in item["dependencies"]]
-            dependencies = [task_id_map[dep] for dep in dependency_numbers]
-        except (TypeError, ValueError, KeyError):
-            return {"goal": request.goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
+        title = item["title"].strip() if isinstance(item["title"], str) else ""
+        description = item["description"].strip() if isinstance(item["description"], str) else ""
+        assigned_raw = item["assigned_to"].strip().lower() if isinstance(item["assigned_to"], str) else ""
+        assigned_to = VALID_PLAN_AGENTS.get(assigned_raw)
 
-        task = Task(
-            id=task_id_map[index],
-            title=item["title"],
-            description=item["description"],
-            assigned_to=item["assigned_to"],
-            status="pending",
-            priority="medium",
-            dependencies=dependencies,
-            project_id=request.project_id,
-            owner_id=customer["id"]
+        if not title or not description or not assigned_to:
+            return {"goal": goal, "status": "planning_failed", "error": "AI planner returned an invalid task format"}
+
+        deps_raw = item["dependencies"]
+        if not isinstance(deps_raw, list):
+            return {"goal": goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
+
+        dep_numbers: list[int] = []
+        for dep in deps_raw:
+            if isinstance(dep, bool):
+                return {"goal": goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
+            try:
+                dep_num = int(dep)
+            except (TypeError, ValueError):
+                return {"goal": goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
+
+            if not 1 <= dep_num <= task_count or dep_num == index:
+                return {"goal": goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
+
+            if dep_num not in dep_numbers:
+                dep_numbers.append(dep_num)
+
+        parsed_deps[index] = dep_numbers
+        normalized_items.append({
+            "title": title,
+            "description": description,
+            "assigned_to": assigned_to,
+            "dependencies": dep_numbers,
+        })
+
+    if _has_dependency_cycle(parsed_deps):
+        return {"goal": goal, "status": "planning_failed", "error": "AI planner returned cyclic task dependencies"}
+
+    connection = get_db()
+    created_tasks = []
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        if request.project_id:
+            project = connection.execute(
+                "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
+                (request.project_id, customer["id"])
+            ).fetchone()
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+
+        existing_task_ids = connection.execute(
+            "SELECT id FROM tasks WHERE id LIKE 'TASK-%'"
+        ).fetchall()
+
+        existing_numbers = []
+        for row in existing_task_ids:
+            try:
+                existing_numbers.append(int(row["id"].split("-")[1]))
+            except (IndexError, ValueError):
+                continue
+
+        next_task_number = max(existing_numbers, default=0) + 1
+        task_id_map = {
+            index: f"TASK-{next_task_number + index - 1:03d}"
+            for index in range(1, task_count + 1)
+        }
+
+        for index, item in enumerate(normalized_items, start=1):
+            dependencies = [task_id_map[dep] for dep in item["dependencies"]]
+            task = Task(
+                id=task_id_map[index],
+                title=item["title"],
+                description=item["description"],
+                assigned_to=item["assigned_to"],
+                status="pending",
+                priority="medium",
+                dependencies=dependencies,
+                project_id=request.project_id,
+                owner_id=customer["id"],
+            )
+
+            connection.execute(
+                """
+                INSERT INTO tasks
+                (id, title, description, assigned_to, status, priority,
+                 dependencies, result, approval_status, provider,
+                 project_id, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.id, task.title, task.description, task.assigned_to,
+                    task.status, task.priority, json.dumps(task.dependencies),
+                    task.result, task.approval_status, task.provider,
+                    task.project_id, task.owner_id,
+                ),
+            )
+            created_tasks.append(task)
+
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except Exception:
+        connection.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to create the workforce plan",
         )
-
-        save_task(task)
-        created_tasks.append(task)
+    finally:
+        connection.close()
 
     return {
-        "goal": request.goal,
+        "goal": goal,
         "status": "plan_created",
         "plan": {
             "total_tasks": len(created_tasks),
@@ -1280,8 +1443,6 @@ def approve_task(
     task_id: str,
     customer: dict = Depends(get_current_customer),
 ):
-    from fastapi import HTTPException
-
     connection = get_db()
     try:
         row = connection.execute(
@@ -1335,8 +1496,6 @@ def reject_task(
     task_id: str,
     customer: dict = Depends(get_current_customer),
 ):
-    from fastapi import HTTPException
-
     connection = get_db()
     try:
         row = connection.execute(
@@ -1885,22 +2044,9 @@ class AgentConnectionManager:
             if set(payload) != {"app"}:
                 raise ValueError("Invalid open_app payload")
 
-            allowed_apps = {
-                "firefox",
-                "firefox-esr",
-                "chromium",
-                "chromium-browser",
-                "google-chrome",
-                "libreoffice",
-                "gnome-calculator",
-                "nautilus",
-                "mousepad",
-                "thunar",
-            }
-
             app = payload["app"]
 
-            if not isinstance(app, str) or app not in allowed_apps:
+            if not isinstance(app, str) or app not in LinuxDesktopAdapter.APP_ALLOWLIST:
                 raise ValueError("Application is not allowed")
 
         elif action == "capture_screen":
@@ -1915,7 +2061,10 @@ class AgentConnectionManager:
         device_record_id = device["id"]
 
         async with self._lock:
-            current_device = get_device_registry().authenticate_device(token)
+            current_device = await asyncio.to_thread(
+                get_device_registry().authenticate_device,
+                token,
+            )
 
             if (
                 current_device is None
@@ -1930,6 +2079,12 @@ class AgentConnectionManager:
             self._send_locks.setdefault(websocket, asyncio.Lock())
 
             return True
+
+    async def send_ws_json(self, websocket, payload):
+        async with self._lock:
+            send_lock = self._send_locks.setdefault(websocket, asyncio.Lock())
+        async with send_lock:
+            await websocket.send_json(payload)
 
     async def unregister(self, device_record_id, websocket):
         async with self._lock:
@@ -2152,7 +2307,10 @@ async def computer_agent_websocket(websocket: WebSocket):
         return
 
     try:
-        device = get_device_registry().authenticate_device(token)
+        device = await asyncio.to_thread(
+            get_device_registry().authenticate_device,
+            token,
+        )
     except Exception:
         await websocket.close(code=1011)
         return
@@ -2246,7 +2404,7 @@ async def computer_agent_websocket(websocket: WebSocket):
             return
 
 
-        await websocket.send_json({
+        await _agent_connections.send_ws_json(websocket, {
             "type": "server_status",
             "status": "connected",
             "protocol_version": 1,
@@ -2277,7 +2435,7 @@ async def computer_agent_websocket(websocket: WebSocket):
                 pending_ping_id = str(uuid.uuid4())
                 ping_sent_at = loop.time()
 
-                await websocket.send_json({
+                await _agent_connections.send_ws_json(websocket, {
                     "type": "ping",
                     "id": pending_ping_id,
                 })

@@ -354,6 +354,21 @@ class DeviceRegistry:
                 (now, self._hash(code)),
             )
 
+            existing_device = connection.execute(
+                """
+                SELECT id, status
+                FROM devices
+                WHERE owner_id = ? AND device_id = ?
+                """,
+                (pairing["owner_id"], canonical_device_id),
+            ).fetchone()
+
+            if existing_device is not None and existing_device["status"] == "revoked":
+                connection.execute(
+                    "DELETE FROM devices WHERE id = ?",
+                    (existing_device["id"],),
+                )
+
             device_record_id = str(uuid.uuid4())
 
             connection.execute(

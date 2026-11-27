@@ -294,6 +294,28 @@ class DevicePairingAPITests(unittest.TestCase):
         response = self.client.get("/computer/agent/devices")
         self.assertEqual(response.status_code, 401)
 
+    def test_revoked_device_can_be_repaired_via_api(self):
+        import uuid
+
+        device_id = str(uuid.uuid4())
+        first = self.pair_device(self.create_code(), device_id)
+        self.assertEqual(first.status_code, 201, first.text)
+        first_data = first.json()
+
+        revoked = self.client.delete(
+            f"/computer/agent/devices/{first_data['device_record_id']}",
+            headers=self.headers_a,
+        )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+
+        second = self.pair_device(self.create_code(), device_id)
+        self.assertEqual(second.status_code, 201, second.text)
+        second_data = second.json()
+        self.assertEqual(second_data["device_id"], device_id)
+        self.assertNotEqual(second_data["device_token"], first_data["device_token"])
+        self.assertIsNone(self.registry.authenticate_device(first_data["device_token"]))
+        self.assertIsNotNone(self.registry.authenticate_device(second_data["device_token"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

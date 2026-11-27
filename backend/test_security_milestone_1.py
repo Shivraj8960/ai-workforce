@@ -642,3 +642,52 @@ def test_public_health_response_does_not_disclose_global_task_data(
     assert "total_tasks" not in serialized.lower()
     assert CUSTOMER_A["id"] not in serialized
     assert CUSTOMER_B["id"] not in serialized
+
+
+def test_employees_endpoints_require_authentication(isolated_database):
+    with TestClient(main.app) as client:
+        assert client.get("/employees").status_code == 401
+        assert client.post(
+            "/employees",
+            json={"name": "Rogue", "role": "Test", "goal": "Test"},
+        ).status_code == 401
+
+
+def test_plan_rejects_empty_goal_cycles_and_invalid_agents(isolated_database):
+    token = main.create_access_token(CUSTOMER_A["id"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(main.app) as client:
+        empty_res = client.post("/plan", json={"goal": "   "}, headers=headers)
+        assert empty_res.status_code == 422
+
+        cyclic_plan = [
+            {"title": "T1", "description": "D1", "assigned_to": "Researcher", "dependencies": [2]},
+            {"title": "T2", "description": "D2", "assigned_to": "Analyst", "dependencies": [1]},
+            {"title": "T3", "description": "D3", "assigned_to": "Writer", "dependencies": []},
+        ]
+        with patch.object(main, "generate_plan", return_value=json.dumps(cyclic_plan)):
+            cycle_res = client.post("/plan", json={"goal": "Test cycle"}, headers=headers)
+        assert cycle_res.status_code == 200
+        assert cycle_res.json()["status"] == "planning_failed"
+
+        invalid_agent_plan = [
+            {"title": "T1", "description": "D1", "assigned_to": "Hacker", "dependencies": []},
+            {"title": "T2", "description": "D2", "assigned_to": "Analyst", "dependencies": [1]},
+            {"title": "T3", "description": "D3", "assigned_to": "Writer", "dependencies": [2]},
+        ]
+        with patch.object(main, "generate_plan", return_value=json.dumps(invalid_agent_plan)):
+            agent_res = client.post("/plan", json={"goal": "Test agent"}, headers=headers)
+        assert agent_res.status_code == 200
+        assert agent_res.json()["status"] == "planning_failed"
+
+        fenced_plan = "```json\n" + json.dumps([
+            {"title": "T1", "description": "D1", "assigned_to": "Researcher", "dependencies": []},
+            {"title": "T2", "description": "D2", "assigned_to": "Analyst", "dependencies": [1]},
+            {"title": "T3", "description": "D3", "assigned_to": "Writer", "dependencies": [1, 2]},
+        ]) + "\n```"
+        with patch.object(main, "generate_plan", return_value=fenced_plan):
+            ok_res = client.post("/plan", json={"goal": "Test fenced"}, headers=headers)
+        assert ok_res.status_code == 200
+        assert ok_res.json()["status"] == "plan_created"
+        assert len(ok_res.json()["plan"]["tasks"]) == 3

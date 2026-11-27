@@ -5,9 +5,12 @@ __pycache__/
 .env.*
 !.env.example
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 .DS_Store
 
+backups/
 *.phase0
 *.phase1
 *.phase2-backup
@@ -20,3 +23,8 @@ __pycache__/
 # Local backup files
 *.backup
 *.backup-*
+*.before-*
+*.pre_*
+*.bak-*
+*.save
+*.research-backup

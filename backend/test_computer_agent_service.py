@@ -103,10 +103,6 @@ class ComputerAgentServiceTests(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class ComputerAgentExecutionSafetyTests(unittest.TestCase):
 
     def setUp(self):

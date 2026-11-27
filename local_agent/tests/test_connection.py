@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import tempfile
 import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -79,7 +81,17 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
      
 
     def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.env_patch = patch.dict(
+            os.environ,
+            {"XDG_STATE_HOME": self.temp_dir.name},
+        )
+        self.env_patch.start()
         self.agent = AgentConnection(FakeConfig())
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.temp_dir.cleanup()
 
     async def test_revocation_message_stops_agent(self):
         async def revoke():

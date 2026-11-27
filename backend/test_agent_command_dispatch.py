@@ -163,10 +163,6 @@ class AgentCommandDispatchTests(unittest.IsolatedAsyncioTestCase):
             await task
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class ForgedConnectionResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_other_connection_cannot_resolve_command(self):
