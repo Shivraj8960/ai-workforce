@@ -28,3 +28,4 @@ backups/
 *.bak-*
 *.save
 *.research-backup
+node_modules
