@@ -1,4 +1,6 @@
+import tempfile
 import threading
+from pathlib import Path
 import time
 import unittest
 
@@ -14,7 +16,10 @@ class SecureApprovalTests(unittest.TestCase):
 
     def setUp(self):
         self.policy = PermissionEngine()
-        self.manager = SecureApprovalManager(ttl_seconds=120)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "approvals.db"
+        self.manager = SecureApprovalManager(ttl_seconds=120, db_path=self.db_path)
         self.owner = "customer-A"
         self.category = ActionCategory.LOCAL
         self.action = "keyboard_type"
@@ -88,7 +93,7 @@ class SecureApprovalTests(unittest.TestCase):
             )
 
     def test_expired_request_rejected(self):
-        manager = SecureApprovalManager(ttl_seconds=1)
+        manager = SecureApprovalManager(ttl_seconds=1, db_path=self.db_path)
         decision = self.policy.check(self.action, self.category)
 
         request = manager.create_request(

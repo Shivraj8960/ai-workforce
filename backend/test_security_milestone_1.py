@@ -245,11 +245,14 @@ def test_task_not_requiring_approval_retains_execution_behavior(
 
 
 def test_unknown_approval_state_fails_closed(isolated_database):
-    insert_task(
-        "TASK-UNKNOWN-APPROVAL",
-        CUSTOMER_A["id"],
-        approval_status="unexpected_approval_state",
-    )
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_task("TASK-UNKNOWN-APPROVAL", CUSTOMER_A["id"],
+                    approval_status="unexpected_approval_state")
+    # Simulate corruption on a separate connection to test defense in depth.
+    insert_task("TASK-UNKNOWN-APPROVAL", CUSTOMER_A["id"])
+    with main.database().transaction() as conn:
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute("UPDATE tasks SET approval_status='unexpected_approval_state'")
 
     with patch.object(
         main,
@@ -429,11 +432,9 @@ def test_cross_customer_project_task_references_do_not_leak(isolated_database):
         CUSTOMER_A["id"],
         project_id="PROJECT-A",
     )
-    insert_task(
-        "TASK-B-CROSS-REFERENCE",
-        CUSTOMER_B["id"],
-        project_id="PROJECT-A",
-    )
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_task("TASK-B-CROSS-REFERENCE", CUSTOMER_B["id"], project_id="PROJECT-A")
+    insert_task("TASK-B-CROSS-REFERENCE", CUSTOMER_B["id"], project_id="PROJECT-B")
 
     projects = main.get_projects(CUSTOMER_A)
     assert len(projects["projects"]) == 1
@@ -454,15 +455,15 @@ def test_execution_history_is_tenant_scoped(isolated_database):
         connection.execute(
             """
             INSERT INTO execution_history
-                (task_id, agent, attempt, status, result)
-            VALUES ('TASK-A', 'Researcher', 1, 'completed', 'A result')
+                (owner_id, task_id, agent, attempt, status, result)
+            VALUES ('CUSTOMER-A', 'TASK-A', 'Researcher', 1, 'completed', 'A result')
             """
         )
         connection.execute(
             """
             INSERT INTO execution_history
-                (task_id, agent, attempt, status, result)
-            VALUES ('TASK-B', 'Researcher', 1, 'completed', 'B result')
+                (owner_id, task_id, agent, attempt, status, result)
+            VALUES ('CUSTOMER-B', 'TASK-B', 'Researcher', 1, 'completed', 'B result')
             """
         )
         connection.commit()
@@ -491,14 +492,14 @@ def test_agent_memory_is_tenant_scoped(isolated_database):
     try:
         connection.execute(
             """
-            INSERT INTO agent_memory (agent, task_id, memory)
-            VALUES ('Researcher', 'TASK-A', 'A memory')
+            INSERT INTO agent_memory (owner_id, agent, task_id, memory)
+            VALUES ('CUSTOMER-A', 'Researcher', 'TASK-A', 'A memory')
             """
         )
         connection.execute(
             """
-            INSERT INTO agent_memory (agent, task_id, memory)
-            VALUES ('Researcher', 'TASK-B', 'B memory')
+            INSERT INTO agent_memory (owner_id, agent, task_id, memory)
+            VALUES ('CUSTOMER-B', 'Researcher', 'TASK-B', 'B memory')
             """
         )
         connection.commit()
@@ -516,21 +517,11 @@ def test_task_id_collision_cannot_overwrite_another_owner_or_ownerless_task(
 ):
     insert_task("TASK-OWNER-B", CUSTOMER_B["id"])
 
-    connection = main.get_db()
-    try:
-        connection.execute(
-            """
-            INSERT INTO tasks
-                (id, title, owner_id, status, approval_status)
-            VALUES ('TASK-OWNERLESS', 'Ownerless history', NULL,
-                    'completed', 'not_required')
-            """
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_task("TASK-OWNERLESS", None)
+    insert_task("TASK-OWNER-A", CUSTOMER_A["id"])
 
-    for task_id in ("TASK-OWNER-B", "TASK-OWNERLESS"):
+    for task_id in ("TASK-OWNER-B", "TASK-OWNER-A"):
         conflicting_task = main.Task(
             id=task_id,
             title="Unauthorized overwrite",
@@ -561,8 +552,8 @@ def test_task_id_collision_cannot_overwrite_another_owner_or_ownerless_task(
 
     assert owner_b_row["title"] == "Task TASK-OWNER-B"
     assert owner_b_row["owner_id"] == CUSTOMER_B["id"]
-    assert ownerless_row["title"] == "Ownerless history"
-    assert ownerless_row["owner_id"] is None
+    assert ownerless_row is None
+    assert main.get_task("TASK-OWNER-A", CUSTOMER_A).title == "Task TASK-OWNER-A"
 
 
 def test_client_supplied_owner_id_cannot_override_authenticated_owner(

@@ -1,0 +1,330 @@
+"""Customer authentication and privileged account operations."""
+
+import os
+import re
+import secrets
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from auth import hash_password, verify_password
+from database import identity
+from database.repositories import Customers, audit
+from mailer import send_link
+from security import limit_auth, password_accepted
+
+
+PUBLIC_AUTH = {
+    "/auth/register", "/auth/login", "/auth/refresh", "/auth/forgot-password",
+    "/auth/reset-password", "/auth/resend-verification", "/auth/verify-email",
+}
+_DUMMY = hash_password(secrets.token_urlsafe(32))
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Address(Input):
+    email: str = Field(min_length=5, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def normalize(cls, value):
+        email = value.strip().lower()
+        local, _, domain = email.partition("@")
+        if (not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}", local)
+                or local.startswith(".") or local.endswith(".") or ".." in local
+                or "." not in domain or any(not re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part
+                ) for part in domain.split("."))):
+            raise ValueError("Invalid email address")
+        return email
+
+
+class CustomerLogin(Address):
+    password: str = Field(min_length=1, max_length=1024, repr=False)
+
+
+class CustomerRegister(CustomerLogin):
+    password: str = Field(min_length=12, max_length=72, repr=False)
+
+
+class Refresh(Input):
+    refresh_token: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class Confirmation(Input):
+    token: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class Reset(Confirmation):
+    new_password: str = Field(min_length=12, max_length=72, repr=False)
+
+
+class Reauthenticate(Input):
+    current_password: str = Field(min_length=1, max_length=1024, repr=False)
+
+
+class ChangePassword(Reauthenticate):
+    new_password: str = Field(min_length=12, max_length=72, repr=False)
+
+
+class ChangeRole(Reauthenticate):
+    role: Literal["customer", "workspace_admin"]
+
+
+class ChangeStatus(Reauthenticate):
+    active: bool
+
+
+def new_hash(password):
+    try:
+        return hash_password(password)
+    except ValueError:
+        raise HTTPException(422, "Use at least 12 characters and at most 72 UTF-8 bytes.") from None
+
+
+def require_admin(customer, *, platform=False):
+    allowed = {"platform_admin"} if platform else {"workspace_admin", "platform_admin"}
+    if customer["role"] not in allowed or customer["email_verified_at"] is None:
+        raise HTTPException(403, "Administrator permission required")
+    return customer
+
+
+def reauthenticate(db, customer, request, password):
+    reservation = limit_auth(db, request, "reauth", customer["id"])
+    with db.read() as conn:
+        row = conn.execute("SELECT password_hash FROM customers WHERE id=? AND is_active=1",
+                           (customer["id"],)).fetchone()
+    valid = row and verify_password(password, row["password_hash"])
+    with db.transaction() as conn:
+        if valid:
+            password_accepted(conn, reservation)
+            return
+        identity.event(conn, "reauth.failed", customer["id"])
+    raise HTTPException(403, "Current password is incorrect")
+
+
+def recheck(conn, customer):
+    # Fence concurrent logout, password/role changes and deactivation while
+    # bcrypt was running outside the SQLite writer.
+    fresh = identity.revalidate(conn, customer)
+    if not fresh:
+        raise HTTPException(401, "Session expired")
+    return fresh
+
+
+def router(database, current_customer, disconnect):
+    api = APIRouter()
+    current = Depends(current_customer)
+
+    def queue(conn, background, owner, email, purpose):
+        token = identity.challenge(conn, owner, purpose)
+        background.add_task(send_link, database(), owner, email, purpose, token)
+
+    @api.post("/auth/register", status_code=201)
+    def register(body: CustomerRegister, request: Request, background: BackgroundTasks):
+        if (os.getenv("NEX_ENV", "production").lower() != "development" and
+                os.getenv("NEX_ALLOW_PUBLIC_REGISTRATION", "").lower() != "true"):
+            raise HTTPException(403, "Registration is disabled")
+        db = database()
+        limit_auth(db, request, "register", body.email, per_ip=10, window=900)
+        required = os.getenv("NEX_REQUIRE_EMAIL_VERIFICATION", "true").lower() != "false"
+        password_hash = new_hash(body.password)
+        owner = "CUSTOMER-" + uuid.uuid4().hex.upper()
+        with db.transaction() as conn:
+            customers = Customers(conn)
+            if customers.for_login(body.email):
+                if required:
+                    return {"status": "verification_required"}
+                raise HTTPException(409, "Email is already registered")
+            customers.create(owner, body.email, password_hash, verification_required=required)
+            identity.event(conn, "customer.registered", owner)
+            if required:
+                queue(conn, background, owner, body.email, "verify")
+                return {"status": "verification_required"}
+            return {"status": "registered", **identity.start_session(conn, owner)}
+
+    @api.post("/auth/login")
+    def login(body: CustomerLogin, request: Request):
+        db = database()
+        reservation = limit_auth(db, request, "login", body.email)
+        with db.read() as conn:
+            row = Customers(conn).for_login(body.email)
+        valid = verify_password(body.password, row["password_hash"] if row else _DUMMY)
+        with db.transaction() as conn:
+            account = Customers(conn).for_login(body.email)
+            if (valid and row and account and account["id"] == row["id"]
+                    and account["password_hash"] == row["password_hash"] and account["is_active"]):
+                if identity.enabled(account):
+                    password_accepted(conn, reservation)
+                    return {"status": "authenticated", **identity.start_session(conn, account["id"])}
+                if account["verification_required"] and account["email_verified_at"] is None:
+                    raise HTTPException(403, "Verify your email before signing in")
+            identity.event(conn, "login.failed", account["id"] if account else None)
+        raise HTTPException(401, "Invalid email or password")
+
+    @api.post("/auth/refresh")
+    def refresh(body: Refresh, request: Request):
+        db = database()
+        limit_auth(db, request, "refresh", per_ip=90)
+        with db.transaction() as conn:
+            result = identity.rotate(conn, body.refresh_token)
+        if not result:
+            raise HTTPException(401, "Invalid or expired refresh token")
+        return {"status": "refreshed", **result}
+
+    @api.get("/auth/me")
+    def me(customer=current):
+        return {"id": customer["id"], "email": customer["email"], "role": customer["role"],
+                "email_verified": customer["email_verified_at"] is not None,
+                "session_expires_at": customer["expires_at"]}
+
+    @api.get("/auth/sessions")
+    def sessions(customer=current):
+        with database().read() as conn:
+            rows = conn.execute("""
+                SELECT id,created_at,last_seen,expires_at FROM sessions
+                WHERE owner_id=? AND revoked_at IS NULL AND expires_at>unixepoch()
+                  AND last_seen>unixepoch()-? ORDER BY created_at DESC
+            """, (customer["id"], identity.IDLE_SECONDS))
+            return {"sessions": [dict(row, current=row["id"] == customer["session_id"]) for row in rows]}
+
+    @api.delete("/auth/sessions/{session_id}")
+    def revoke_session(session_id: str, customer=current):
+        with database().transaction() as conn:
+            recheck(conn, customer)
+            if not identity.revoke(conn, customer["id"], session_id):
+                raise HTTPException(404, "Session not found")
+        return {"status": "revoked"}
+
+    @api.post("/auth/logout")
+    def logout(customer=current):
+        with database().transaction() as conn:
+            identity.revoke(conn, customer["id"], customer["session_id"])
+        return {"status": "logged_out"}
+
+    @api.post("/auth/logout-all")
+    def logout_all(customer=current):
+        with database().transaction() as conn:
+            recheck(conn, customer)
+            identity.revoke(conn, customer["id"])
+        return {"status": "logged_out"}
+
+    def request_link(body, request, background, purpose):
+        db = database()
+        limit_auth(db, request, purpose + "_request", body.email, per_identity=3, window=900)
+        with db.transaction() as conn:
+            account = Customers(conn).for_login(body.email)
+            if account and account["is_active"] and (purpose == "reset" or account["email_verified_at"] is None):
+                queue(conn, background, account["id"], account["email"], purpose)
+        return {"status": "accepted"}
+
+    @api.post("/auth/forgot-password", status_code=202)
+    def forgot(body: Address, request: Request, background: BackgroundTasks):
+        return request_link(body, request, background, "reset")
+
+    @api.post("/auth/resend-verification", status_code=202)
+    def resend(body: Address, request: Request, background: BackgroundTasks):
+        return request_link(body, request, background, "verify")
+
+    @api.post("/auth/verify-email")
+    def verify(body: Confirmation, request: Request):
+        db = database()
+        limit_auth(db, request, "verify")
+        with db.transaction() as conn:
+            owner = identity.consume_challenge(conn, body.token, "verify")
+            if owner:
+                conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id=?", (owner,))
+                identity.revoke(conn, owner)
+        if not owner:
+            raise HTTPException(400, "Invalid or expired link")
+        return {"status": "verified"}
+
+    @api.post("/auth/reset-password")
+    def reset(body: Reset, request: Request):
+        db = database()
+        limit_auth(db, request, "reset", per_ip=10)
+        password_hash = new_hash(body.new_password)
+        with db.transaction() as conn:
+            owner = identity.consume_challenge(conn, body.token, "reset")
+            if owner:
+                Customers(conn).update(owner, password_hash=password_hash)
+        if not owner:
+            raise HTTPException(400, "Invalid or expired link")
+        return {"status": "password_reset"}
+
+    @api.post("/auth/change-password")
+    def change_password(body: ChangePassword, request: Request, customer=current):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        password_hash = new_hash(body.new_password)
+        with db.transaction() as conn:
+            recheck(conn, customer)
+            Customers(conn).update(customer["id"], password_hash=password_hash)
+            identity.event(conn, "password.changed", customer["id"])
+        return {"status": "password_changed"}
+
+    def update_status(conn, target, active, background):
+        if not active:
+            for row in conn.execute("SELECT id FROM devices WHERE owner_id=? AND status='active'", (target,)):
+                background.add_task(disconnect, row["id"])
+        Customers(conn).update(target, active=active)
+        identity.event(conn, "account.activated" if active else "account.deactivated", target)
+
+    @api.post("/auth/deactivate")
+    def deactivate(body: Reauthenticate, request: Request, background: BackgroundTasks, customer=current):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        with db.transaction() as conn:
+            if recheck(conn, customer)["role"] == "platform_admin":
+                raise HTTPException(403, "Platform administrators cannot deactivate themselves")
+            update_status(conn, customer["id"], False, background)
+        return {"status": "deactivated"}
+
+    @api.get("/admin/customers")
+    def customers(customer=current, offset: int = Query(default=0, ge=0, le=2147483647)):
+        require_admin(customer, platform=True)
+        with database().read() as conn:
+            rows = conn.execute("""
+                SELECT id,email,role,is_active,email_verified_at IS NOT NULL AS email_verified
+                FROM customers ORDER BY id LIMIT 51 OFFSET ?
+            """, (offset,)).fetchall()
+            return {"customers": [dict(row) for row in rows[:50]], "has_more": len(rows) > 50}
+
+    def admin_change(target, body, request, customer, background=None):
+        require_admin(customer, platform=True)
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        with db.transaction() as conn:
+            require_admin(recheck(conn, customer), platform=True)
+            account = Customers(conn).get(target)
+            if not account:
+                raise HTTPException(404, "Account not found")
+            if account["role"] == "platform_admin":
+                raise HTTPException(403, "Protected platform account")
+            if isinstance(body, ChangeStatus):
+                update_status(conn, target, body.active, background)
+                operation = "activated" if body.active else "deactivated"
+            else:
+                if body.role != "customer" and (not account["is_active"] or account["email_verified_at"] is None):
+                    raise HTTPException(409, "An active verified account is required")
+                conn.execute("UPDATE customers SET role=? WHERE id=?", (body.role, target))
+                identity.event(conn, "account.role_changed", target)
+                operation = "role." + body.role
+            audit(conn, customer["id"], "admin." + operation, target)
+        return {"status": "updated"}
+
+    @api.post("/admin/customers/{target}/role")
+    def change_role(target: str, body: ChangeRole, request: Request, customer=current):
+        return admin_change(target, body, request, customer)
+
+    @api.post("/admin/customers/{target}/status")
+    def change_status(target: str, body: ChangeStatus, request: Request, background: BackgroundTasks,
+                      customer=current):
+        return admin_change(target, body, request, customer, background)
+
+    return api

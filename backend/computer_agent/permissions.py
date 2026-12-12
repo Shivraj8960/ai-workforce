@@ -1,13 +1,8 @@
 """Fail-closed permission and approval engine for NEX AI."""
 
-import hashlib
-import json
-import secrets
-import time
-
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from pathlib import Path
 
 
 class ActionCategory(str, Enum):
@@ -87,28 +82,15 @@ class PermissionEngine:
 
 
 class ApprovalManager:
-    """In-memory, one-time approvals bound to an exact action and payload.
+    """Compatibility facade for the original single-principal local API."""
 
-    Pending approvals are lost on process restart. This is intentional for
-    this first isolated implementation; persistence comes in a later step.
-    """
+    _owner = "local"
 
-    def __init__(self, ttl_seconds: int = 120):
-        if ttl_seconds <= 0:
-            raise ValueError("Approval TTL must be positive.")
-
+    def __init__(self, ttl_seconds: int = 120, *, db_path=None):
+        from computer_agent.approval_store import PersistentApprovalManager
+        path = db_path or Path(__file__).parent / "runtime" / "local-approvals.db"
+        self._store = PersistentApprovalManager(path, ttl_seconds)
         self.ttl_seconds = ttl_seconds
-        self._requests: dict[str, dict[str, Any]] = {}
-
-    @staticmethod
-    def _fingerprint(action: str, payload: dict) -> str:
-        canonical = json.dumps(
-            {"action": action, "payload": payload},
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def create_request(
         self,
@@ -123,39 +105,19 @@ class ApprovalManager:
         if not decision.requires_approval:
             raise PolicyError("This action does not require an approval request.")
 
-        request_id = secrets.token_urlsafe(32)
-        expires_at = time.monotonic() + self.ttl_seconds
-
-        self._requests[request_id] = {
-            "action": action,
-            "category": category,
-            "fingerprint": self._fingerprint(action, payload),
-            "expires_at": expires_at,
-            "status": "pending",
-        }
-
+        request = self._store.create_request(self._owner, action, category, payload, decision)
         return ApprovalRequest(
-            request_id=request_id,
+            request_id=request.request_id,
             action=action,
             category=category,
-            expires_at=expires_at,
+            expires_at=request.expires_at,
         )
 
     def approve(self, request_id: str) -> None:
-        request = self._get_valid_request(request_id)
-
-        if request["status"] != "pending":
-            raise PolicyError("Approval request is not pending.")
-
-        request["status"] = "approved"
+        self._store.approve(request_id, self._owner)
 
     def deny(self, request_id: str) -> None:
-        request = self._get_valid_request(request_id)
-
-        if request["status"] != "pending":
-            raise PolicyError("Approval request is not pending.")
-
-        request["status"] = "denied"
+        self._store.deny(request_id, self._owner)
 
     def consume(
         self,
@@ -163,28 +125,11 @@ class ApprovalManager:
         action: str,
         payload: dict,
     ) -> bool:
-        request = self._get_valid_request(request_id)
-
-        if request["status"] != "approved":
-            raise PolicyError("Action has not been approved.")
-
-        expected = self._fingerprint(action, payload)
-
-        if not secrets.compare_digest(request["fingerprint"], expected):
-            raise PolicyError("Action or payload differs from the approved request.")
-
-        # Consume before returning. The same approval cannot be reused.
-        request["status"] = "consumed"
-        return True
-
-    def _get_valid_request(self, request_id: str) -> dict:
-        request = self._requests.get(request_id)
-
-        if request is None:
+        with self._store.db.read() as conn:
+            row = conn.execute(
+                "SELECT category FROM approval_requests WHERE request_id=? AND owner_id=?",
+                (request_id, self._owner),
+            ).fetchone()
+        if not row:
             raise PolicyError("Approval request does not exist.")
-
-        if time.monotonic() >= request["expires_at"]:
-            request["status"] = "expired"
-            raise PolicyError("Approval request has expired.")
-
-        return request
+        return self._store.consume(request_id, self._owner, action, ActionCategory(row[0]), payload)

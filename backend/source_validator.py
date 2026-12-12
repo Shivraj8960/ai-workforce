@@ -80,7 +80,7 @@ def _resolve_public_address(hostname, port):
     return addresses[0] if addresses else None
 
 
-def _request_once(parsed, address, port):
+def _request_once(parsed, address, port, *, read_body=False):
     """Send one HTTP request to a previously validated, pinned IP."""
     family, socktype, proto, _, sockaddr = address
     connection = socket.socket(family, socktype, proto)
@@ -123,6 +123,13 @@ def _request_once(parsed, address, port):
 
         response = http.client.HTTPResponse(connection)
         response.begin()
+        if read_body:
+            if response.status != 200 or response.getheader("Content-Encoding", "identity") != "identity":
+                raise ValueError("Source unavailable")
+            raw = response.read(131073)
+            if len(raw) > 131072:
+                raise ValueError("Source too large")
+            return raw.decode("utf-8", errors="replace")
         return response.status, response.getheader("Location")
     finally:
         connection.close()

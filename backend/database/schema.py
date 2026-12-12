@@ -1,0 +1,64 @@
+"""Ordered schema revisions. All DDL runs inside the caller's transaction."""
+
+import sqlite3
+from pathlib import Path
+
+
+APP_ID = 0x4E455841
+SECURITY_ID = 0x4E455853
+REVISIONS = ("001_workforce.sql", "002_security.sql", "003_identity.sql", "004_workforce_engine.sql")
+VERSION = len(REVISIONS)
+SECURITY_VERSION = 2
+OWNED_TABLES = {
+    1: ("projects", "tasks", "agents", "execution_history", "agent_memory", "task_dependencies"),
+    2: ("devices", "pairing_codes", "approval_requests", "approval_audit", "audit_events"),
+    3: ("sessions", "refresh_tokens", "account_tokens", "security_events", "customer_files", "api_usage"),
+    4: ("agent_messages", "agent_calls"),
+}
+
+
+def verify_integrity(conn):
+    if [row[0] for row in conn.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise ValueError("SQLite integrity check failed")
+    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise ValueError("Foreign key check failed")
+
+
+def _script(conn, filename):
+    # executescript() implicitly commits a pending transaction. Split only
+    # complete statements so trigger bodies and schema versions stay atomic.
+    statement = ""
+    for line in Path(__file__).with_name(filename).read_text().splitlines(True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete migration")
+
+
+def install(conn, *, standalone=False, current=0):
+    if not conn.in_transaction:
+        raise RuntimeError("Schema installation requires a transaction")
+    if standalone:
+        # A separate file format for callers of the original standalone
+        # libraries. No login credentials or application tables exist here.
+        conn.execute(
+            "CREATE TABLE customers(id TEXT PRIMARY KEY NOT NULL, is_active INTEGER NOT NULL DEFAULT 1)"
+        )
+        current = 1
+    revisions = REVISIONS[:SECURITY_VERSION] if standalone else REVISIONS
+    for version, filename in enumerate(revisions, 1):
+        if version <= current:
+            continue
+        _script(conn, filename)
+        # Identifiers and PRAGMA values are exclusively migration constants.
+        for table in OWNED_TABLES[version]:
+            conn.execute(f"""
+                CREATE TRIGGER {table}_owner BEFORE UPDATE OF owner_id ON {table}
+                WHEN OLD.owner_id IS NOT NEW.owner_id BEGIN
+                    SELECT RAISE(ABORT, 'Owner cannot change');
+                END
+            """)
+        conn.execute(f"PRAGMA user_version = {version}")
+    conn.execute(f"PRAGMA application_id = {SECURITY_ID if standalone else APP_ID}")

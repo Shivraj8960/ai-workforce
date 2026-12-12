@@ -4,11 +4,12 @@ import hashlib
 import hmac
 import os
 import secrets
-import sqlite3
 import stat
 import time
 import uuid
-from pathlib import Path
+
+from database import Database
+from database.repositories import audit
 
 
 class DeviceRegistryError(Exception):
@@ -17,9 +18,10 @@ class DeviceRegistryError(Exception):
 
 class DeviceRegistry:
     def __init__(
-        self, db_path, pairing_ttl=300, rate_limit_secret=None
+        self, db_path=None, pairing_ttl=300, rate_limit_secret=None, *, database=None
     ):
-        self.db_path = Path(db_path).expanduser().resolve()
+        self.db = database or Database(db_path, standalone=True)
+        self.db_path = self.db.path
         self.pairing_ttl = int(pairing_ttl)
 
         if rate_limit_secret is None:
@@ -55,7 +57,7 @@ class DeviceRegistry:
             )
 
         if self.db_path.exists():
-            if not self.db_path.is_file():
+            if not self.db_path.is_file() or self.db_path.is_symlink():
                 raise PermissionError(
                     "Device registry path is not a regular file"
                 )
@@ -65,81 +67,13 @@ class DeviceRegistry:
                 raise PermissionError(
                     "Device registry database must have 600 permissions"
                 )
-        else:
-            fd = os.open(
-                self.db_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
-            os.close(fd)
-
-        self._initialize()
-
-    def _connect(self):
-        connection = sqlite3.connect(
-            str(self.db_path),
-            timeout=5,
-            isolation_level=None,
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+        if database is None:
+            self.db.initialize()
 
     @staticmethod
     def _hash(value):
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-    def _initialize(self):
-        connection = self._connect()
-        try:
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS pairing_codes (
-                    code_hash TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    used_at REAL
-                );
-
-                CREATE TABLE IF NOT EXISTS devices (
-                    id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    device_id TEXT NOT NULL,
-                    device_name TEXT NOT NULL,
-                    token_hash TEXT NOT NULL UNIQUE,
-                    status TEXT NOT NULL DEFAULT 'active'
-                        CHECK(status IN ('active', 'revoked')),
-                    created_at REAL NOT NULL,
-                    last_seen REAL,
-                    revoked_at REAL,
-                    UNIQUE(owner_id, device_id)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_devices_owner
-                    ON devices(owner_id);
-
-                CREATE INDEX IF NOT EXISTS idx_pairing_owner
-                    ON pairing_codes(owner_id);
-
-               CREATE TABLE IF NOT EXISTS rate_limit_events (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   scope TEXT NOT NULL,
-                   identifier_hash TEXT NOT NULL,
-                   attempted_at REAL NOT NULL
-               );
-
-               CREATE INDEX IF NOT EXISTS idx_rate_limit_lookup
-                   ON rate_limit_events(
-                       scope, identifier_hash, attempted_at
-                   );
-
-               CREATE INDEX IF NOT EXISTS idx_rate_limit_expiry
-                   ON rate_limit_events(attempted_at);
-
-            """)
-        finally:
-            connection.close()
     def cleanup_pairing_codes(self, retention_seconds=86400):
         if not isinstance(retention_seconds, int) or not 0 <= retention_seconds <= 2592000:
             raise ValueError("Invalid cleanup retention period")
@@ -147,8 +81,7 @@ class DeviceRegistry:
         now = time.time()
         cutoff = now - retention_seconds
 
-        connection = self._connect()
-        try:
+        with self.db.transaction() as connection:
             cursor = connection.execute(
                 """
                 DELETE FROM pairing_codes
@@ -160,8 +93,6 @@ class DeviceRegistry:
                 (now, cutoff),
             )
             return cursor.rowcount
-        finally:
-            connection.close()
 
     def _rate_limit_hash(self, scope, identifier):
         if self._rate_limit_secret is None:
@@ -204,10 +135,7 @@ class DeviceRegistry:
         now = time.time()
         cutoff = now - window_seconds
 
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-
+        with self.db.transaction() as connection:
             connection.execute(
                 """
                 DELETE FROM rate_limit_events
@@ -230,7 +158,6 @@ class DeviceRegistry:
             ).fetchone()[0]
 
             if count >= limit:
-                connection.commit()
                 return False
 
             connection.execute(
@@ -242,14 +169,7 @@ class DeviceRegistry:
                 (scope, identifier_hash, now),
             )
 
-            connection.commit()
             return True
-
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def cleanup_rate_limits(self, retention_seconds=86400):
         if (
@@ -259,8 +179,7 @@ class DeviceRegistry:
             raise ValueError("Invalid rate-limit cleanup retention")
 
         cutoff = time.time() - retention_seconds
-        connection = self._connect()
-        try:
+        with self.db.transaction() as connection:
             cursor = connection.execute(
                 """
                 DELETE FROM rate_limit_events
@@ -269,20 +188,21 @@ class DeviceRegistry:
                 (cutoff,),
             )
             return cursor.rowcount
-        finally:
-            connection.close()
 
     def create_pairing_code(self, owner_id):
         if not isinstance(owner_id, str) or not owner_id.strip():
             raise ValueError("Valid owner_id is required")
 
-        self.cleanup_pairing_codes()    
+        self.cleanup_pairing_codes()
 
         code = secrets.token_urlsafe(32)
         now = time.time()
 
-        connection = self._connect()
-        try:
+        with self.db.transaction() as connection:
+            try:
+                self.db.require_active(connection, owner_id)
+            except ValueError:
+                raise DeviceRegistryError("Inactive owner") from None
             connection.execute(
                 """
                 INSERT INTO pairing_codes
@@ -296,8 +216,7 @@ class DeviceRegistry:
                     now + self.pairing_ttl,
                 ),
             )
-        finally:
-            connection.close()
+            audit(connection, owner_id, "pairing.created", owner_id)
 
         return {
             "pairing_code": code,
@@ -320,18 +239,14 @@ class DeviceRegistry:
         if not device_name or len(device_name) > 100:
             raise DeviceRegistryError("Invalid device name")
 
-        now = time.time()
         token = secrets.token_urlsafe(32)
-        connection = self._connect()
-
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-
+        with self.db.transaction() as connection:
+            now = time.time()
             pairing = connection.execute(
                 """
-                SELECT owner_id, expires_at, used_at
-                FROM pairing_codes
-                WHERE code_hash = ?
+                SELECT p.owner_id, p.expires_at, p.used_at
+                FROM pairing_codes p JOIN customers c ON c.id=p.owner_id
+                WHERE p.code_hash = ? AND c.is_active=1
                 """,
                 (self._hash(code),),
             ).fetchone()
@@ -345,14 +260,16 @@ class DeviceRegistry:
                     "Invalid or expired pairing code"
                 )
 
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE pairing_codes
                 SET used_at = ?
-                WHERE code_hash = ? AND used_at IS NULL
+                WHERE code_hash = ? AND owner_id=? AND used_at IS NULL
                 """,
-                (now, self._hash(code)),
+                (now, self._hash(code), pairing["owner_id"]),
             )
+            if updated.rowcount != 1:
+                raise DeviceRegistryError("Invalid or expired pairing code")
 
             existing_device = connection.execute(
                 """
@@ -365,8 +282,8 @@ class DeviceRegistry:
 
             if existing_device is not None and existing_device["status"] == "revoked":
                 connection.execute(
-                    "DELETE FROM devices WHERE id = ?",
-                    (existing_device["id"],),
+                    "DELETE FROM devices WHERE id=? AND owner_id=? AND status='revoked'",
+                    (existing_device["id"], pairing["owner_id"]),
                 )
 
             device_record_id = str(uuid.uuid4())
@@ -389,7 +306,7 @@ class DeviceRegistry:
                 ),
             )
 
-            connection.commit()
+            audit(connection, pairing["owner_id"], "device.registered", device_record_id)
 
             return {
                 "device_id": canonical_device_id,
@@ -398,49 +315,34 @@ class DeviceRegistry:
                 "status": "active",
             }
 
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-
     def authenticate_device(self, token):
         if not isinstance(token, str) or not 32 <= len(token) <= 128:
             return None
 
-        connection = self._connect()
-        try:
+        with self.db.transaction() as connection:
             now = time.time()
-
-            connection.execute("BEGIN IMMEDIATE")
 
             row = connection.execute(
                 """
-                SELECT id, owner_id, device_id, device_name, status
-                FROM devices
-                WHERE token_hash = ? AND status = 'active'
+                SELECT d.id, d.owner_id, d.device_id, d.device_name, d.status
+                FROM devices d JOIN customers c ON c.id=d.owner_id
+                WHERE d.token_hash = ? AND d.status = 'active' AND c.is_active=1
                 """,
                 (self._hash(token),),
             ).fetchone()
 
             if row is None:
-                connection.rollback()
                 return None
 
             connection.execute(
-                "UPDATE devices SET last_seen = ? WHERE id = ?",
-                (now, row["id"]),
+                "UPDATE devices SET last_seen = ? WHERE id = ? AND owner_id=?",
+                (now, row["id"], row["owner_id"]),
             )
-            connection.commit()
 
             return dict(row)
 
-        finally:
-            connection.close()
-
     def list_devices(self, owner_id):
-        connection = self._connect()
-        try:
+        with self.db.read() as connection:
             rows = connection.execute(
                 """
                 SELECT id, device_id, device_name, status,
@@ -453,12 +355,9 @@ class DeviceRegistry:
             ).fetchall()
 
             return [dict(row) for row in rows]
-        finally:
-            connection.close()
 
     def revoke_device(self, owner_id, device_record_id):
-        connection = self._connect()
-        try:
+        with self.db.transaction() as connection:
             cursor = connection.execute(
                 """
                 UPDATE devices
@@ -467,6 +366,7 @@ class DeviceRegistry:
                 """,
                 (time.time(), device_record_id, owner_id),
             )
-            return cursor.rowcount == 1
-        finally:
-            connection.close()
+            if cursor.rowcount == 1:
+                audit(connection, owner_id, "device.revoked", device_record_id)
+                return True
+            return False

@@ -3,7 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="nex-api-base-url" content="">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://localhost:8000 http://127.0.0.1:8000; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>Nex AI — Control Center</title>
+    <link rel="stylesheet" href="workforce.css">
     <style>
         * {
             box-sizing: border-box;
@@ -304,11 +308,40 @@
             margin-left: 0 !important;
             width: 100% !important;
         }
+
+        .auth-card { max-width: 440px; margin: 8vh auto; padding: 32px; }
+        .auth-card .logo { padding-left: 0; }
+        .auth-card h1 { font-size: 25px; margin-bottom: 8px; }
+        .account-form { display: grid; gap: 16px; margin-top: 22px; }
+        .account-form label, .account-form small { color: #b0bdce; font-size: 14px; }
+        .account-form input, .account-form select {
+            display: block; width: 100%; background: #111822; color: inherit;
+            min-width: 0; max-width: 100%;
+            border: 1px solid #354359; border-radius: 8px; padding: 12px; margin-top: 7px;
+        }
+        .account-form label { min-width: 0; }
+        .account-form[hidden], .account-links[hidden] { display: none; }
+        .activity { max-height: 340px; overflow-y: auto; font-size: 13px; }
+        .activity h3 { margin-top: 20px; }
+        .account-links { display: flex; flex-wrap: wrap; gap: 14px; }
+        .account-links button { background: transparent; padding: 0; color: #9aafff; }
+        .feedback, .account-grid p { margin: 18px 0; color: #b5c3d5; line-height: 1.5; overflow-wrap: anywhere; }
+        .account-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,335px),1fr)); gap: 18px; }
+        .account-grid h2 { font-size: 18px; }
+        .danger { background: #922e42; }
+        button:disabled { opacity: .6; cursor: wait; }
+        .sidebar { overflow-y: auto; }
+        @media (max-width: 650px) {
+            .app { flex-direction: column; }
+            .sidebar { display: block; position: static; width: 100%; padding: 12px; }
+            .sidebar .nav { flex-direction: row; overflow-x: auto; white-space: nowrap; }
+            .sidebar .logo { padding-bottom: 12px; }
+        }
     </style>
 </head>
 
 <body>
-    <div class="app">
+    <div class="app auth-logged-out">
 
         <aside class="sidebar">
             <div class="logo">Nex<span>AI</span></div>
@@ -323,6 +356,7 @@
                 <div class="nav-item">Memory</div>
                 <div class="nav-item">Execution</div>
               <div class="nav-item">Customer Workspace</div>
+                <div class="nav-item">Account</div>
             </nav>
 
 
@@ -334,7 +368,7 @@
 </button>
 </aside>
 
-        <main class="main">
+        <main class="main" hidden>
 
             <header class="topbar">
                 <div>
@@ -377,7 +411,7 @@
                 <div class="card">
                     <div class="card-header">
                         <h2>Recent Tasks</h2>
-                        <span class="view">View all</span>
+                        <button class="wf-secondary" id="openWorkforce">View workflow</button>
                     </div>
 
                     <div id="taskList">
@@ -390,55 +424,7 @@
                         <h2>AI Employees</h2>
                     </div>
 
-                    <div class="agents">
-                        <div class="agent">
-                            <div class="agent-icon">R</div>
-                            <div>
-                                <div class="agent-name">Researcher</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">A</div>
-                            <div>
-                                <div class="agent-name">Analyst</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">W</div>
-                            <div>
-                                <div class="agent-name">Writer</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">D</div>
-                            <div>
-                                <div class="agent-name">Designer</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">E</div>
-                            <div>
-                                <div class="agent-name">Executor</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                      <div class="agent">
-                          <div class="agent-icon">R</div>
-                          <div>
-                              <div class="agent-name">Reviewer</div>
-                              <div class="agent-status">Ready</div>
-                          </div>
-                      </div>
-                    </div>
+                    <div class="agents" id="dashboardAgents"></div>
                 </div>
 
             </section>
@@ -453,6 +439,9 @@
 
         </main>
     </div>
-<script src="app.js?v=2"></script>
+<script src="session.js"></script>
+<script src="account.js"></script>
+<script src="workforce.js"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

@@ -1,9 +1,20 @@
-from source_validator import validate_sources
-from agent_executor import execute_agent, generate_plan, extract_handoff_context
+from agent_executor import execute_agent, generate_plan
 from research_report import build_research_task_plan
-from self_healing import analyze_failure, should_retry, execute_with_retries
-from auth import hash_password, verify_password, create_access_token, decode_access_token
+import accounts
+import workspace
+from workforce import api as workforce_api
+from workforce.engine import Execution, schedule
+from workforce.store import Workforce
+from auth import decode_access_token
+from database import identity
+from security import BodyLimit, allowed_browser_request, api_path, cors_origins, security_log
+from contextlib import asynccontextmanager, contextmanager
+from database import Database
+from database.repositories import Agents, Customers, History, Memory, Projects, Conflict, NotFound
+from database.tasks import Tasks, recover_interrupted
+from models import Task
 from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
@@ -11,10 +22,11 @@ import os
 import secrets
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional
 import threading
 
 from computer_agent.service import ComputerAgentService
+from computer_agent.approval_store import PersistentApprovalManager
 from computer_agent.permissions import ActionCategory, PolicyError
 from computer_agent.runtime.linux_adapter import LinuxDesktopAdapter
 from computer_agent.device_registry import DeviceRegistry, DeviceRegistryError
@@ -22,40 +34,55 @@ import sqlite3
 import uuid
 import json
 import asyncio
-import ipaddress
-from datetime import datetime, timezone
 from fastapi import WebSocket, WebSocketDisconnect
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global _device_registry, _computer_agent_service
+    db = database()
+    with db.exclusive():
+        initialize_storage(db)
+        try:
+            yield
+        finally:
+            _device_registry = None
+            _computer_agent_service = None
+
 
 app = FastAPI(
     title="Nex AI Platform",
     version="0.3.0",
+    lifespan=lifespan,
     description="Nex AI task planning and execution API"
 )
 
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    # Even the field name of an unexpected key can contain sensitive input.
+    return JSONResponse(status_code=422, content={"detail": [
+        {"type": error["type"], "loc": error["loc"][:1], "msg": "Invalid request data"}
+        for error in exc.errors()[:10]
+    ]})
+
+browser_origins = cors_origins()
+app.add_middleware(BodyLimit)
 app.add_middleware(
     CORSMiddleware,
-        allow_origins=[
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://127.0.0.1:5500",
-        "http://localhost:5500",
-        "http://127.0.0.1:5501",
-        "http://localhost:5501",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=browser_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
 @app.middleware("http")
 async def api_key_auth(request: Request, call_next):
-    if request.method == "OPTIONS" or request.url.path in {
-        "/health",
-        "/auth/register",
-        "/auth/login",
-        "/computer/agent/pair",
-    }:
+    if not allowed_browser_request(request, browser_origins):
+        return JSONResponse({"detail": "Untrusted origin"}, 403)
+    path = api_path(request.scope)
+    if request.method == "OPTIONS" or path in {"/health", "/computer/agent/pair"}:
         return await call_next(request)
 
     mode = os.getenv("NEX_ENV", "production").strip().lower()
@@ -69,23 +96,13 @@ async def api_key_auth(request: Request, call_next):
             content={"detail": "Invalid server environment configuration"},
         )
 
-    # Allow requests that carry a valid Bearer JWT (browser sessions) to
-    # bypass the API-key gate.  The downstream route handler still enforces
-    # `Depends(get_current_customer)` so an expired/forged token cannot
-    # reach protected data — but the middleware no longer blocks the
-    # request before the route is even entered.
-    auth_header = request.headers.get("authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        bearer_token = auth_header.split(" ", 1)[1]
-        try:
-            decode_access_token(bearer_token)
-            # Token is structurally valid — let the route handler do full
-            # authorisation checks (expiry, active account, ownership).
-            return await call_next(request)
-        except Exception:
-            # Token is invalid/expired; fall through to API-key check so
-            # callers that supply *both* headers can still authenticate.
-            pass
+    if path in accounts.PUBLIC_AUTH:
+        return await call_next(request)
+    if path not in {"/", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
+        # Protected routes independently authenticate the current DB session.
+        if not request.headers.get("authorization", "").lower().startswith("bearer "):
+            return JSONResponse({"detail": "Authentication required"}, 401)
+        return await call_next(request)
 
     api_key = os.getenv("NEX_API_KEY", "")
     if not api_key:
@@ -95,7 +112,7 @@ async def api_key_auth(request: Request, call_next):
         )
 
     provided_key = request.headers.get("X-API-Key", "")
-    if not secrets.compare_digest(provided_key, api_key):
+    if not secrets.compare_digest(provided_key.encode(), api_key.encode()):
         return JSONResponse(
             status_code=401,
             content={"detail": "Missing or invalid API key"},
@@ -108,23 +125,19 @@ async def api_key_auth(request: Request, call_next):
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
 
-    # NOTE: When served behind Nginx, the proxy's add_header directive
-    # replaces these values.  Keep deploy/nginx/nex-ai.conf in sync with
-    # any changes made here.
+    if response.status_code in (401, 403, 429):
+        route = getattr(request.scope.get("route"), "path", "middleware")
+        security_log.info("Access denied: status=%d route=%s", response.status_code, route)
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; "
-        "font-src 'self' data:; "
-        "connect-src 'self' http://127.0.0.1:8000 http://localhost:8000; "
-        "frame-ancestors 'none'; "
-        "base-uri 'self'; "
-        "form-action 'self'"
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     )
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
     return response
 
@@ -136,173 +149,79 @@ async def security_headers(request: Request, call_next):
 customer_bearer = HTTPBearer(auto_error=False)
 
 def get_current_customer(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(customer_bearer),
 ):
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="Authentication required")
 
     try:
-        customer_id = decode_access_token(credentials.credentials)
-    except (jwt.InvalidTokenError, RuntimeError):
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+        claims = decode_access_token(credentials.credentials)
+    except (jwt.InvalidTokenError, RuntimeError, ValueError, TypeError, OverflowError):
+        raise HTTPException(status_code=401, detail="Invalid or expired access token") from None
 
-    connection = get_db()
-    try:
-        customer = connection.execute(
-            """
-            SELECT id, email, role, is_active
-            FROM customers
-            WHERE id = ?
-            """,
-            (customer_id,),
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if customer is None or not customer["is_active"]:
-        raise HTTPException(status_code=401, detail="Invalid or inactive account")
-
-    return dict(customer)
+    with database().transaction() as connection:
+        customer = identity.authenticate(connection, claims)
+        if not customer:
+            raise HTTPException(401, "Invalid or expired session")
+        # Store the route template, never user-supplied paths or query strings.
+        connection.execute("""
+            INSERT INTO api_usage(owner_id,method,route) VALUES (?,?,?)
+            ON CONFLICT(owner_id,day,method,route) DO UPDATE SET requests=requests+1
+        """, (customer["id"], request.method, request.scope["route"].path))
+    return customer
 
 
 # =========================
 # Database
 # =========================
 
-DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workforce.db")
-
-APPROVAL_NOT_REQUIRED = "not_required"
-APPROVAL_AWAITING = "awaiting_approval"
-APPROVAL_APPROVED = "approved"
-APPROVAL_REJECTED = "rejected"
-APPROVAL_EXECUTABLE_STATUSES = (
-    APPROVAL_NOT_REQUIRED,
-    APPROVAL_APPROVED,
+DATABASE = os.getenv("NEX_DATABASE_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "workforce.db"
 )
 
 
+def database():
+    return Database(DATABASE)
+
+
 def get_db():
-    connection = sqlite3.connect(DATABASE, timeout=10)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout = 5000")
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    return database().connect()
+
+
+def create_access_token(customer_id):
+    """Issue a session-bound access token for trusted internal callers."""
+    with database().transaction() as conn:
+        return identity.start_session(conn, customer_id)["access_token"]
+
+
+def initialize_storage(db):
+    db.initialize()
+    with db.transaction() as connection:
+        return recover_interrupted(connection)
 
 
 def init_db():
-    connection = get_db()
+    db = database()
+    with db.exclusive():
+        return initialize_storage(db)
+
+
+@contextmanager
+def repository(kind, customer, *, write=False):
+    db = database()
     try:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                description TEXT DEFAULT '',
-                assigned_to TEXT,
-                status TEXT DEFAULT 'pending',
-                priority TEXT DEFAULT 'medium',
-                dependencies TEXT DEFAULT '[]',
-                result TEXT
-            )
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                goal TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'active',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS customers (
-                id TEXT PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'customer',
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-
-        project_columns = {
-            row["name"]
-            for row in connection.execute("PRAGMA table_info(projects)").fetchall()
-        }
-        if "owner_id" not in project_columns:
-            connection.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT")
-
-        task_columns = {
-            row["name"]
-            for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
-        }
-        if "project_id" not in task_columns:
-            connection.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT")
-        if "owner_id" not in task_columns:
-            connection.execute("ALTER TABLE tasks ADD COLUMN owner_id TEXT")
-        if "approval_status" not in task_columns:
-            connection.execute(
-                "ALTER TABLE tasks ADD COLUMN approval_status TEXT DEFAULT 'not_required'"
-            )
-        if "provider" not in task_columns:
-            connection.execute("ALTER TABLE tasks ADD COLUMN provider TEXT")
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS execution_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT NOT NULL,
-                agent TEXT,
-                attempt INTEGER NOT NULL,
-                provider TEXT,
-                status TEXT NOT NULL,
-                result TEXT,
-                failure_analysis TEXT,
-                recovery TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS agent_memory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                agent TEXT NOT NULL,
-                task_id TEXT,
-                memory TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id)"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id)"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_execution_history_task ON execution_history(task_id)"
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_agent_memory_task ON agent_memory(task_id)"
-        )
-
-        connection.commit()
-    finally:
-        connection.close()
-
-
-init_db()
+        with (db.transaction() if write else db.read()) as connection:
+            account = Customers(connection).get(customer["id"])
+            if not identity.enabled(account):
+                raise HTTPException(401, "Invalid or inactive account")
+            if write and "session_id" in customer:
+                accounts.recheck(connection, customer)
+            yield kind(connection, customer["id"])
+    except NotFound as exc:
+        raise HTTPException(404, exc.args[0]) from None
+    except Conflict as exc:
+        raise HTTPException(409, exc.args[0]) from None
 
 
 # =========================
@@ -310,362 +229,45 @@ init_db()
 # =========================
 
 class Employee(BaseModel):
-    name: str
-    role: str
-    goal: str
+    name: str = Field(min_length=1, max_length=100)
+    role: str = Field(min_length=1, max_length=200)
+    goal: str = Field(min_length=1, max_length=8000)
 
 
 class PlanRequest(BaseModel):
-    goal: str
-    project_id: Optional[str] = None
+    goal: str = Field(max_length=16000)
+    project_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ProjectCreate(BaseModel):
-    name: str
-    goal: str
-
-
-class CustomerRegister(BaseModel):
-    email: str = Field(min_length=5, max_length=254)
-    password: str = Field(min_length=12, max_length=1024)
-
-
-class CustomerLogin(BaseModel):
-    email: str = Field(min_length=5, max_length=254)
-    password: str = Field(min_length=1, max_length=1024)
-
-
-class Task(BaseModel):
-    id: str
-    title: str
-    description: str = ""
-    assigned_to: Optional[str] = None
-    status: str = "pending"
-    priority: str = "medium"
-    dependencies: List[str] = Field(default_factory=list)
-    result: Optional[str] = None
-    approval_status: str = "not_required"
-    provider: Optional[str] = None
-    project_id: Optional[str] = None
-    owner_id: Optional[str] = None
-
-
-
-
-# =========================
-# Customer Authentication
-# =========================
-
-@app.post("/auth/register", status_code=201)
-def register_customer(request: CustomerRegister):
-    mode = os.getenv("NEX_ENV", "production").strip().lower()
-    registration_enabled = (
-        mode == "development"
-        or os.getenv("NEX_ALLOW_PUBLIC_REGISTRATION", "").strip().lower() == "true"
-    )
-    if not registration_enabled:
-        raise HTTPException(status_code=403, detail="Registration is disabled")
-
-    email = request.email.strip().lower()
-    if (
-        len(email) > 254
-        or email.count("@") != 1
-        or email.startswith("@")
-        or email.endswith("@")
-        or "." not in email.rsplit("@", 1)[-1]
-        or any(char.isspace() for char in email)
-    ):
-        raise HTTPException(status_code=422, detail="Invalid email address")
-
-    try:
-        password_hash = hash_password(request.password)
-        customer_id = f"CUSTOMER-{uuid.uuid4().hex[:16].upper()}"
-        token = create_access_token(customer_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except RuntimeError:
-        raise HTTPException(
-            status_code=503,
-            detail="Authentication is not configured",
-        )
-
-    connection = get_db()
-    try:
-        connection.execute(
-            """
-            INSERT INTO customers (id, email, password_hash)
-            VALUES (?, ?, ?)
-            """,
-            (customer_id, email, password_hash),
-        )
-        connection.commit()
-    except sqlite3.IntegrityError:
-        connection.rollback()
-        raise HTTPException(status_code=409, detail="Email is already registered")
-    finally:
-        connection.close()
-
-    return {
-        "status": "registered",
-        "customer": {"id": customer_id, "email": email},
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_in": 1800,
-    }
-
-
-@app.post("/auth/login")
-def login_customer(request: CustomerLogin):
-    email = request.email.strip().lower()
-    connection = get_db()
-    try:
-        customer = connection.execute(
-            """
-            SELECT id, email, password_hash, is_active
-            FROM customers
-            WHERE email = ?
-            """,
-            (email,),
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if (
-        customer is None
-        or not customer["is_active"]
-        or not verify_password(request.password, customer["password_hash"])
-    ):
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-
-    try:
-        token = create_access_token(customer["id"])
-    except RuntimeError:
-        raise HTTPException(
-            status_code=503,
-            detail="Authentication is not configured",
-        )
-
-    return {
-        "status": "authenticated",
-        "customer": {"id": customer["id"], "email": customer["email"]},
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_in": 1800,
-    }
-
-# =========================
-# AI Employees
-# =========================
-
-employees_db = [
-    Employee(
-        name="Researcher",
-        role="Research AI",
-        goal="Find and organize useful information"
-    ),
-    Employee(
-        name="Analyst",
-        role="Analysis AI",
-        goal="Analyze information and identify insights"
-    ),
-    Employee(
-        name="Writer",
-        role="Writing AI",
-        goal="Create clear and personalized content"
-    ),
-    Employee(
-        name="Designer",
-        role="Design AI",
-        goal="Create layouts, UX concepts, and design specifications"
-    ),
-    Employee(
-        name="Executor",
-        role="Execution AI",
-        goal="Execute approved actions"
-    ),
-    Employee(
-        name="Reviewer",
-        role="Review AI",
-        goal="Review results and identify improvements"
-    )
-]
+    name: str = Field(max_length=200)
+    goal: str = Field(max_length=16000)
 
 
 # =========================
 # Helper Functions
 # =========================
 
-def row_to_task(row):
-    dependencies_raw = row["dependencies"]
-    try:
-        dependencies = json.loads(dependencies_raw)
-        if not isinstance(dependencies, list) or not all(
-            isinstance(item, str) for item in dependencies
-        ):
-            dependencies = []
-    except (TypeError, json.JSONDecodeError):
-        dependencies = []
-
-    return Task(
-        id=row["id"],
-        title=row["title"],
-        description=row["description"],
-        assigned_to=row["assigned_to"],
-        status=row["status"],
-        priority=row["priority"],
-        dependencies=dependencies,
-        result=row["result"],
-        approval_status=row["approval_status"],
-        provider=row["provider"],
-        project_id=row["project_id"] if "project_id" in row.keys() else None,
-        owner_id=row["owner_id"] if "owner_id" in row.keys() else None,
-    )
-
-
 def save_task(task: Task):
-    connection = get_db()
+    with database().transaction() as connection:
+        Tasks(connection, task.owner_id).create(task)
 
-    try:
-        with connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO tasks
-                (id, title, description, assigned_to, status,
-                 priority, dependencies, result, approval_status, provider, project_id, owner_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                    description = excluded.description,
-                    assigned_to = excluded.assigned_to,
-                    status = excluded.status,
-                    priority = excluded.priority,
-                    dependencies = excluded.dependencies,
-                    result = excluded.result,
-                    approval_status = excluded.approval_status,
-                    provider = excluded.provider,
-                    project_id = excluded.project_id
-                WHERE tasks.owner_id = excluded.owner_id
-                """,
-                (
-                    task.id,
-                    task.title,
-                    task.description,
-                    task.assigned_to,
-                    task.status,
-                    task.priority,
-                    json.dumps(task.dependencies),
-                    task.result,
-                    task.approval_status,
-                    task.provider,
-                    task.project_id,
-                    task.owner_id,
-                ),
-            )
-
-            if cursor.rowcount != 1:
-                raise sqlite3.IntegrityError(
-                    "Task identifier conflicts with another owner"
-                )
-    finally:
-        connection.close()
-
-
-def get_task_from_db(task_id: str):
-    connection = get_db()
-
-    row = connection.execute(
-        "SELECT * FROM tasks WHERE id = ?",
-        (task_id,)
-    ).fetchone()
-
-    connection.close()
-
-    if row:
-        return row_to_task(row)
-
-    return None
 
 def get_task_from_db_for_owner(task_id: str, owner_id: str):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, owner_id),
-        ).fetchone()
-    finally:
-        connection.close()
+    with database().read() as connection:
+        try:
+            return Tasks(connection, owner_id).get(task_id)
+        except NotFound:
+            return None
 
-    if row:
-        return row_to_task(row)
-
-    return None
 
 def get_agent_memory(
     agent: str,
     owner_id: str,
     limit: int = 5,
 ):
-    connection = get_db()
-    try:
-        rows = connection.execute(
-            """
-            SELECT am.task_id, am.memory, am.created_at
-            FROM agent_memory am
-            INNER JOIN tasks t ON t.id = am.task_id
-            WHERE am.agent = ?
-              AND t.owner_id = ?
-            ORDER BY am.id DESC
-            LIMIT ?
-            """,
-            (agent, owner_id, limit),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        connection.close()
-
-
-def save_agent_memory(agent: str, task_id: str, memory: str):
-    if not memory:
-        return
-
-    connection = get_db()
-    try:
-        with connection:
-            connection.execute(
-                """
-                INSERT INTO agent_memory
-                (agent, task_id, memory)
-                VALUES (?, ?, ?)
-                """,
-                (agent, task_id, memory),
-            )
-    finally:
-        connection.close()
-
-
-def save_execution_history(task_id: str, execution: dict):
-    connection = get_db()
-    try:
-        with connection:
-            connection.execute(
-                """
-                INSERT INTO execution_history
-                (task_id, agent, attempt, provider, status, result, failure_analysis, recovery)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task_id,
-                    execution.get("agent"),
-                    execution.get("attempts", 1),
-                    execution.get("provider"),
-                    execution.get("status", "unknown"),
-                    execution.get("result"),
-                    json.dumps(execution.get("failure_analysis")) if execution.get("failure_analysis") else None,
-                    execution.get("recovery"),
-                ),
-            )
-    finally:
-        connection.close()
+    with database().read() as connection:
+        return Memory(connection, owner_id).recent(agent, limit)
 
 
 # =========================
@@ -694,9 +296,11 @@ def health():
 
 @app.get("/employees")
 def get_employees(customer: dict = Depends(get_current_customer)):
+    with repository(Agents, customer) as agents:
+        employees = agents.list()
     return {
-        "total_employees": len(employees_db),
-        "employees": employees_db
+        "total_employees": len(employees),
+        "employees": employees
     }
 
 
@@ -705,7 +309,16 @@ def create_employee(
     employee: Employee,
     customer: dict = Depends(get_current_customer),
 ):
-    employees_db.append(employee)
+    employee.name = employee.name.strip()
+    if not all(field.strip() for field in (employee.name, employee.role, employee.goal)):
+        raise HTTPException(422, "Employee name, role and goal are required")
+    try:
+        with repository(Agents, customer, write=True) as agents:
+            if len(agents.list()) >= 100:
+                raise HTTPException(409, "Workspace agent limit reached")
+            agents.create(employee.name, employee.role, employee.goal)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Employee already exists") from None
 
     return {
         "message": "AI Employee created successfully",
@@ -732,53 +345,16 @@ def create_project(
         )
 
     project_id = f"PROJECT-{uuid.uuid4().hex[:12].upper()}"
-    connection = get_db()
-    try:
-        connection.execute(
-            """
-            INSERT INTO projects (id, name, goal, status, owner_id)
-            VALUES (?, ?, ?, 'active', ?)
-            """,
-            (project_id, name, goal, customer["id"])
-        )
-        connection.commit()
-        row = connection.execute(
-            "SELECT * FROM projects WHERE id = ? AND owner_id = ?",
-            (project_id, customer["id"])
-        ).fetchone()
-    finally:
-        connection.close()
+    with repository(Projects, customer, write=True) as projects:
+        row = projects.create(project_id, name, goal)
 
-    return {"status": "project_created", "project": dict(row)}
+    return {"status": "project_created", "project": row}
 
 
 @app.get("/projects")
 def get_projects(customer: dict = Depends(get_current_customer)):
-    connection = get_db()
-    try:
-        rows = connection.execute(
-            """
-            SELECT p.*,
-                COUNT(t.id) AS total_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS completed_tasks
-            FROM projects p
-            LEFT JOIN tasks t
-              ON t.project_id = p.id
-             AND t.owner_id = p.owner_id
-            WHERE p.owner_id = ?
-            GROUP BY p.id
-            ORDER BY p.created_at DESC
-            """,
-            (customer["id"],)
-        ).fetchall()
-    finally:
-        connection.close()
-
-    projects = []
-    for row in rows:
-        project = dict(row)
-        project["completed_tasks"] = project["completed_tasks"] or 0
-        projects.append(project)
+    with repository(Projects, customer) as repo:
+        projects = repo.list()
 
     return {"total_projects": len(projects), "projects": projects}
 
@@ -788,32 +364,9 @@ def get_project(
     project_id: str,
     customer: dict = Depends(get_current_customer)
 ):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM projects WHERE id = ? AND owner_id = ?",
-            (project_id, customer["id"])
-        ).fetchone()
-
-        if row is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-
-        task_rows = connection.execute(
-            """
-            SELECT t.*
-            FROM tasks t
-            INNER JOIN projects p ON p.id = t.project_id
-            WHERE t.project_id = ?
-              AND t.owner_id = ?
-              AND p.owner_id = ?
-            ORDER BY t.rowid
-            """,
-            (project_id, customer["id"], customer["id"]),
-        ).fetchall()
-    finally:
-        connection.close()
-
-    tasks = [row_to_task(task_row) for task_row in task_rows]
+    with repository(Projects, customer) as projects:
+        row = projects.get(project_id)
+        tasks = Tasks(projects.conn, customer["id"]).list(project_id)
     completed = sum(task.status == "completed" for task in tasks)
 
     return {
@@ -823,6 +376,20 @@ def get_project(
         "progress_percent": round(completed / len(tasks) * 100) if tasks else 0,
         "tasks": tasks
     }
+
+
+def persist_plan(customer, items, project_id, label):
+    try:
+        with repository(Tasks, customer, write=True) as tasks:
+            plan = tasks.create_plan(items, project_id)
+            workforce = Workforce(tasks.conn, tasks.owner_id)
+            for task in plan:
+                workforce.message(task.id, "Planner", task.assigned_to, "assignment", task.title)
+            return plan
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(500, f"Unable to create the {label} plan") from None
 
 
 @app.post("/research/report-plan")
@@ -835,82 +402,7 @@ def create_research_report_plan(
         raise HTTPException(status_code=422, detail="Research goal cannot be empty")
 
     planned_tasks = build_research_task_plan(goal)
-    connection = get_db()
-    created_tasks = []
-
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-
-        if request.project_id:
-            project = connection.execute(
-                "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
-                (request.project_id, customer["id"])
-            ).fetchone()
-            if project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-
-        rows = connection.execute(
-            "SELECT id FROM tasks WHERE id LIKE 'TASK-%'"
-        ).fetchall()
-
-        numbers = []
-        for row in rows:
-            try:
-                numbers.append(int(row["id"].split("-")[1]))
-            except (IndexError, ValueError):
-                continue
-
-        first_number = max(numbers, default=0) + 1
-        task_id_map = {
-            i: f"TASK-{first_number + i - 1:03d}"
-            for i in range(1, len(planned_tasks) + 1)
-        }
-
-        for index, item in enumerate(planned_tasks, start=1):
-            dependencies = [
-                task_id_map[int(dep)] for dep in item["dependencies"]
-            ]
-            task = Task(
-                id=task_id_map[index],
-                title=item["title"],
-                description=item["description"],
-                assigned_to=item["assigned_to"],
-                status="pending",
-                priority="medium",
-                dependencies=dependencies,
-                project_id=request.project_id,
-                owner_id=customer["id"],
-            )
-
-            connection.execute(
-                """
-                INSERT INTO tasks
-                (id, title, description, assigned_to, status, priority,
-                 dependencies, result, approval_status, provider,
-                 project_id, owner_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task.id, task.title, task.description, task.assigned_to,
-                    task.status, task.priority, json.dumps(task.dependencies),
-                    task.result, task.approval_status, task.provider,
-                    task.project_id, task.owner_id,
-                ),
-            )
-            created_tasks.append(task)
-
-        connection.commit()
-    except HTTPException:
-        connection.rollback()
-        raise
-    except Exception:
-        connection.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to create the research report plan",
-        )
-    finally:
-        connection.close()
+    created_tasks = persist_plan(customer, planned_tasks, request.project_id, "research report")
 
     return {
         "goal": goal,
@@ -970,22 +462,19 @@ def create_plan(
     if not goal:
         raise HTTPException(status_code=422, detail="Goal cannot be empty")
 
-    if request.project_id:
-        connection = get_db()
-        try:
-            project = connection.execute(
-                "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
-                (request.project_id, customer["id"])
-            ).fetchone()
-        finally:
-            connection.close()
-
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
+    if request.project_id is not None:
+        with repository(Projects, customer) as projects:
+            projects.get(request.project_id)
 
     try:
-        raw_plan = generate_plan(goal)
+        def observe(info):
+            with repository(Workforce, customer, write=True) as repo:
+                repo.call("Planner", info)
+
+        raw_plan = generate_plan(goal, observe=observe)
         planned_tasks = json.loads(_strip_json_code_fences(raw_plan))
+    except HTTPException:
+        raise
     except Exception:
         return {
             "goal": goal,
@@ -1022,7 +511,7 @@ def create_plan(
 
         dep_numbers: list[int] = []
         for dep in deps_raw:
-            if isinstance(dep, bool):
+            if type(dep) not in (int, str):
                 return {"goal": goal, "status": "planning_failed", "error": "AI planner returned invalid dependency references"}
             try:
                 dep_num = int(dep)
@@ -1046,80 +535,7 @@ def create_plan(
     if _has_dependency_cycle(parsed_deps):
         return {"goal": goal, "status": "planning_failed", "error": "AI planner returned cyclic task dependencies"}
 
-    connection = get_db()
-    created_tasks = []
-
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-
-        if request.project_id:
-            project = connection.execute(
-                "SELECT id FROM projects WHERE id = ? AND owner_id = ?",
-                (request.project_id, customer["id"])
-            ).fetchone()
-            if project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-
-        existing_task_ids = connection.execute(
-            "SELECT id FROM tasks WHERE id LIKE 'TASK-%'"
-        ).fetchall()
-
-        existing_numbers = []
-        for row in existing_task_ids:
-            try:
-                existing_numbers.append(int(row["id"].split("-")[1]))
-            except (IndexError, ValueError):
-                continue
-
-        next_task_number = max(existing_numbers, default=0) + 1
-        task_id_map = {
-            index: f"TASK-{next_task_number + index - 1:03d}"
-            for index in range(1, task_count + 1)
-        }
-
-        for index, item in enumerate(normalized_items, start=1):
-            dependencies = [task_id_map[dep] for dep in item["dependencies"]]
-            task = Task(
-                id=task_id_map[index],
-                title=item["title"],
-                description=item["description"],
-                assigned_to=item["assigned_to"],
-                status="pending",
-                priority="medium",
-                dependencies=dependencies,
-                project_id=request.project_id,
-                owner_id=customer["id"],
-            )
-
-            connection.execute(
-                """
-                INSERT INTO tasks
-                (id, title, description, assigned_to, status, priority,
-                 dependencies, result, approval_status, provider,
-                 project_id, owner_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task.id, task.title, task.description, task.assigned_to,
-                    task.status, task.priority, json.dumps(task.dependencies),
-                    task.result, task.approval_status, task.provider,
-                    task.project_id, task.owner_id,
-                ),
-            )
-            created_tasks.append(task)
-
-        connection.commit()
-    except HTTPException:
-        connection.rollback()
-        raise
-    except Exception:
-        connection.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to create the workforce plan",
-        )
-    finally:
-        connection.close()
+    created_tasks = persist_plan(customer, normalized_items, request.project_id, "workforce")
 
     return {
         "goal": goal,
@@ -1132,16 +548,8 @@ def create_plan(
 
 @app.get("/tasks")
 def get_tasks(customer: dict = Depends(get_current_customer)):
-    connection = get_db()
-    try:
-        rows = connection.execute(
-            "SELECT * FROM tasks WHERE owner_id = ? ORDER BY rowid",
-            (customer["id"],)
-        ).fetchall()
-    finally:
-        connection.close()
-
-    tasks = [row_to_task(row) for row in rows]
+    with repository(Tasks, customer) as repo:
+        tasks = repo.list()
 
     return {
         "total_tasks": len(tasks),
@@ -1154,19 +562,8 @@ def get_task(
     task_id: str,
     customer: dict = Depends(get_current_customer)
 ):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, customer["id"])
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if row is None:
-        raise HTTPException(status_code=404, detail="Task not found")
-
-    return row_to_task(row)
+    with repository(Tasks, customer) as repo:
+        return repo.get(task_id)
 
 
 @app.get("/tasks/{task_id}/history")
@@ -1174,33 +571,13 @@ def get_task_history(
     task_id: str,
     customer: dict = Depends(get_current_customer)
 ):
-    connection = get_db()
-    try:
-        task = connection.execute(
-            "SELECT id FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, customer["id"])
-        ).fetchone()
-
-        if task is None:
-            raise HTTPException(status_code=404, detail="Task not found")
-
-        rows = connection.execute(
-            """
-            SELECT id, task_id, agent, attempt, provider, status,
-                   result, failure_analysis, recovery, created_at
-            FROM execution_history
-            WHERE task_id = ?
-            ORDER BY id DESC
-            """,
-            (task_id,),
-        ).fetchall()
-    finally:
-        connection.close()
+    with repository(History, customer) as history:
+        rows = history.for_task(task_id)
 
     return {
         "task_id": task_id,
         "total_executions": len(rows),
-        "history": [dict(row) for row in rows],
+        "history": rows,
     }
 
 
@@ -1209,27 +586,13 @@ def get_agent_history(
     agent: str,
     customer: dict = Depends(get_current_customer),
 ):
-    connection = get_db()
-
-    rows = connection.execute(
-        """
-        SELECT eh.id, eh.task_id, eh.agent, eh.attempt, eh.provider,
-               eh.status, eh.result, eh.failure_analysis, eh.recovery, eh.created_at
-        FROM execution_history eh
-        INNER JOIN tasks t ON t.id = eh.task_id
-        WHERE LOWER(eh.agent) = LOWER(?)
-          AND t.owner_id = ?
-        ORDER BY eh.id DESC
-        """,
-        (agent, customer["id"]),
-    ).fetchall()
-
-    connection.close()
+    with repository(History, customer) as history:
+        rows = history.for_agent(agent)
 
     return {
         "agent": agent,
         "total_executions": len(rows),
-        "history": [dict(row) for row in rows],
+        "history": rows,
     }
 
 
@@ -1253,187 +616,11 @@ def execute_task(
     task_id: str,
     customer: dict = Depends(get_current_customer),
 ):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, customer["id"]),
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Task not found")
-
-    task = row_to_task(row)
-
-    # Approval is enforced on the server. Unknown approval states also fail
-    # closed rather than being treated as permission to execute.
-    if task.approval_status == APPROVAL_AWAITING:
-        raise HTTPException(
-            status_code=409,
-            detail="Task requires approval before execution",
-        )
-
-    if task.approval_status not in APPROVAL_EXECUTABLE_STATUSES:
-        raise HTTPException(
-            status_code=409,
-            detail="Task approval state does not permit execution",
-        )
-
-    # Fail closed if a dependency is missing, inaccessible, or incomplete.
-    for dependency_id in task.dependencies:
-        dependency = get_task_from_db_for_owner(
-            dependency_id,
-            customer["id"],
-        )
-
-        if dependency is None:
-            raise HTTPException(
-                status_code=409,
-                detail="Task cannot execute because a dependency is unavailable",
-            )
-
-        if dependency.status != "completed":
-            raise HTTPException(
-                status_code=409,
-                detail="Task is waiting for a dependency to complete",
-            )
-
-    # Atomically claim pending or failed tasks before starting AI execution.
-    connection = get_db()
-    try:
-        with connection:
-            cursor = connection.execute(
-                """
-                UPDATE tasks
-                SET status = 'running'
-                WHERE id = ?
-                  AND owner_id = ?
-                  AND status IN ('pending', 'failed')
-                  AND approval_status IN (?, ?)
-                """,
-                (
-                    task_id,
-                    customer["id"],
-                    APPROVAL_NOT_REQUIRED,
-                    APPROVAL_APPROVED,
-                ),
-            )
-            claimed = cursor.rowcount == 1
-    finally:
-        connection.close()
-
-    if not claimed:
-        latest_task = get_task_from_db_for_owner(task_id, customer["id"])
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": "Task is already running or is not eligible for execution",
-                "task_id": task_id,
-                "status": latest_task.status if latest_task else "not_found",
-            },
-        )
-
-    try:
-        task.status = "running"
-
-        # Gather completed dependency results for agent-to-agent context.
-        previous_results = []
-
-        # Retrieve recent memory for the assigned agent.
-        agent_memories = get_agent_memory(
-            task.assigned_to,
-            owner_id=customer["id"],
-        )
-
-        memory_context = ""
-        if agent_memories:
-            memory_context = "\n\nRelevant previous agent memory:\n" + "\n\n".join(
-                f"Memory from task {item['task_id']} ({item['created_at']}):\n{item['memory']}"
-                for item in agent_memories
-            )
-        for dependency_id in task.dependencies:
-            dependency = get_task_from_db_for_owner(dependency_id, customer["id"])
-
-            if dependency and dependency.result:
-                dependency_execution = {}
-                try:
-                    parsed_execution = json.loads(dependency.result)
-                    if isinstance(parsed_execution, dict):
-                        dependency_execution = parsed_execution
-                        dependency_output = parsed_execution.get("result", dependency.result)
-                    else:
-                        dependency_output = dependency.result
-                except (TypeError, json.JSONDecodeError):
-                    dependency_output = dependency.result
-
-                handoff_context = extract_handoff_context(dependency_output)
-
-                # Pass Researcher source accessibility results downstream.
-                if isinstance(dependency_execution, dict):
-                    source_validation = dependency_execution.get("source_validation")
-                    if source_validation:
-                        handoff_context += (
-                            "\n\nResearcher source accessibility validation (not factual verification):\n"
-                            + json.dumps(source_validation, ensure_ascii=False, indent=2)
-                        )
-
-                previous_results.append(
-                    f"Previous task {dependency.id} ({dependency.title}) handoff:\n"
-                    f"{handoff_context}"
-                )
-
-        # Phase 3 agent execution.
-        execution = execute_agent(
-            task.assigned_to,
-            task.title,
-            task.description
-            + ("\n\nContext from completed previous tasks:\n" + "\n\n".join(previous_results) if previous_results else "")
-            + memory_context,
-        )
-
-        # Validate sources only for successfully completed Researcher tasks.
-        if (
-            execution.get("status") == "completed"
-            and str(execution.get("agent", task.assigned_to)).strip().lower() == "researcher"
-        ):
-            execution["source_validation"] = validate_sources(
-                execution.get("result", "")
-            )
-
-        task.result = json.dumps(execution)
-        task.provider = execution.get("provider")
-        save_execution_history(task.id, execution)
-        if execution.get("status") == "completed":
-            save_agent_memory(execution.get("agent", task.assigned_to), task.id, execution.get("result", ""))
-
-        if execution["status"] == "completed":
-            task.status = "completed"
-        else:
-            task.status = "failed"
-        save_task(task)
-
-        return {
-            "message": "Task executed successfully" if task.status == "completed" else "Task execution failed",
-            "task": task,
-            "result": task.result
-        }
-    except Exception:
-        task.status = "failed"
-        task.result = json.dumps({
-            "status": "failed",
-            "result": "Task execution failed due to an internal error.",
-        })
-        save_task(task)
-        raise HTTPException(
-            status_code=500,
-            detail="Task execution failed due to an internal error.",
-        )
+    with repository(Workforce, customer, write=True) as repo:
+        work = repo.start(task_id)
+    return Execution(database(), customer, work, execute_agent, _agent_connections.connected).execute()
 
 
-
-# =========================
 # ============================
 # Human Approval
 # ============================
@@ -1443,51 +630,12 @@ def approve_task(
     task_id: str,
     customer: dict = Depends(get_current_customer),
 ):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, customer["id"]),
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Task not found")
-
-    task = row_to_task(row)
-
-    if task.approval_status != "awaiting_approval" or task.status != "pending":
-        raise HTTPException(
-            status_code=409,
-            detail="Task is not awaiting approval",
-        )
-
-    connection = get_db()
-    try:
-        with connection:
-            cursor = connection.execute(
-                """
-                UPDATE tasks
-                SET approval_status = 'approved'
-                WHERE id = ?
-                  AND owner_id = ?
-                  AND approval_status = 'awaiting_approval'
-                  AND status = 'pending'
-                """,
-                (task_id, customer["id"]),
-            )
-            if cursor.rowcount != 1:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Task state changed; approval was not applied",
-                )
-    finally:
-        connection.close()
+    with repository(Tasks, customer, write=True) as tasks:
+        task = tasks.decide(task_id, approve=True)
 
     return {
         "message": "Task approved",
-        "task": get_task_from_db_for_owner(task_id, customer["id"]),
+        "task": task,
     }
 
 
@@ -1496,51 +644,12 @@ def reject_task(
     task_id: str,
     customer: dict = Depends(get_current_customer),
 ):
-    connection = get_db()
-    try:
-        row = connection.execute(
-            "SELECT * FROM tasks WHERE id = ? AND owner_id = ?",
-            (task_id, customer["id"]),
-        ).fetchone()
-    finally:
-        connection.close()
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Task not found")
-
-    task = row_to_task(row)
-
-    if task.approval_status != "awaiting_approval" or task.status != "pending":
-        raise HTTPException(
-            status_code=409,
-            detail="Task is not awaiting approval",
-        )
-
-    connection = get_db()
-    try:
-        with connection:
-            cursor = connection.execute(
-                """
-                UPDATE tasks
-                SET approval_status = 'rejected', status = 'failed'
-              WHERE id = ?
-  AND owner_id = ?
-  AND approval_status = 'awaiting_approval'
-  AND status = 'pending'
-                """,
-                (task_id, customer["id"]),
-            )
-            if cursor.rowcount != 1:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Task state changed; rejection was not applied",
-                )
-    finally:
-        connection.close()
+    with repository(Tasks, customer, write=True) as tasks:
+        task = tasks.decide(task_id, approve=False)
 
     return {
         "message": "Task rejected",
-        "task": get_task_from_db_for_owner(task_id, customer["id"]),
+        "task": task,
     }
 
 
@@ -1552,140 +661,20 @@ def workforce_status(
     customer: dict = Depends(get_current_customer),
 ):
 
-    connection = get_db()
-
-    total = connection.execute(
-        "SELECT COUNT(*) FROM tasks WHERE owner_id = ?",
-        (customer["id"],),
-    ).fetchone()[0]
-
-    pending = connection.execute(
-        "SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'pending'",
-        (customer["id"],),
-    ).fetchone()[0]
-
-    completed = connection.execute(
-        "SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'completed'",
-        (customer["id"],),
-    ).fetchone()[0]
-
-    running = connection.execute(
-        "SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status = 'running'",
-        (customer["id"],),
-    ).fetchone()[0]
-
-    connection.close()
+    with repository(Tasks, customer) as tasks:
+        counts = tasks.counts()
+        employees = Agents(tasks.conn, customer["id"]).list()
 
     return {
-        "employees": len(employees_db),
-        "tasks": {
-            "total": total,
-            "pending": pending,
-            "running": running,
-            "completed": completed
-        },
+        "employees": len(employees),
+        "tasks": counts,
         "database": "SQLite"
     }
+
+
 @app.post("/workforce/run")
-def run_workforce(customer: dict = Depends(get_current_customer)):
-    executed = []
-    failed = []
-    blocked = []
-
-    while True:
-        progress = False
-        tasks = get_tasks(customer)["tasks"]
-
-        for task in tasks:
-            if task.status != "pending":
-                continue
-
-            dependencies_ready = True
-
-            for dependency_id in task.dependencies:
-                dependency = get_task_from_db_for_owner(
-                    dependency_id,
-                    customer["id"],
-                )
-
-                if not dependency or dependency.status != "completed":
-                    dependencies_ready = False
-                    break
-
-            if not dependencies_ready:
-                continue
-
-            execution_error_status = None
-
-            try:
-                execute_task(task.id, customer)
-            except HTTPException as exc:
-                execution_error_status = exc.status_code
-            except Exception:
-                execution_error_status = 500
-
-            updated_task = get_task_from_db_for_owner(
-                task.id,
-                customer["id"],
-            )
-
-            if (
-                execution_error_status is not None
-                and updated_task
-                and updated_task.status == "pending"
-            ):
-                approval_blocked = (
-                    execution_error_status == 409
-                    and updated_task.approval_status
-                    not in APPROVAL_EXECUTABLE_STATUSES
-                )
-
-                if approval_blocked:
-                    # A fail-closed approval gate must leave the task pending
-                    # so it can be approved later.
-                    continue
-
-                connection = get_db()
-                try:
-                    connection.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'failed'
-                        WHERE id = ? AND owner_id = ? AND status = 'pending'
-                        """,
-                        (task.id, customer["id"]),
-                    )
-                    connection.commit()
-                finally:
-                    connection.close()
-
-                updated_task = get_task_from_db_for_owner(
-                    task.id,
-                    customer["id"],
-                )
-
-            if updated_task:
-                if updated_task.status == "completed":
-                    executed.append(task.id)
-                elif updated_task.status == "failed":
-                    failed.append(task.id)
-
-                if updated_task.status != "pending":
-                    progress = True
-
-        if not progress:
-            break
-
-    for task in get_tasks(customer)["tasks"]:
-        if task.status == "pending":
-            blocked.append(task.id)
-
-    return {
-        "message": "Workforce execution completed",
-        "executed": executed,
-        "failed": failed,
-        "blocked": blocked,
-    }
+def run_workforce(customer: dict = Depends(get_current_customer), options: workforce_api.Run | None = None):
+    return schedule(database(), customer, execute_task, **(options or workforce_api.Run()).model_dump())
 
 
 # NEX_COMPUTER_AGENT_API_V1
@@ -1721,16 +710,9 @@ def get_device_registry():
                         detail="Device pairing service is not configured",
                     )
 
-                database_path = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)),
-                    "computer_agent",
-                    "device_data",
-                    "devices.db",
-                )
-
                 try:
                     _device_registry = DeviceRegistry(
-                        db_path=database_path,
+                        database=database(),
                         pairing_ttl=300,
                         rate_limit_secret=rate_limit_secret,
                     )
@@ -1750,7 +732,9 @@ def get_computer_agent_service():
     if _computer_agent_service is None:
         with _computer_agent_lock:
             if _computer_agent_service is None:
-                _computer_agent_service = ComputerAgentService()
+                _computer_agent_service = ComputerAgentService(
+                    approval_manager=PersistentApprovalManager(database=database())
+                )
 
     return _computer_agent_service
 
@@ -1892,6 +876,8 @@ def create_agent_pairing_code(
 
         return registry.create_pairing_code(customer["id"])
 
+    except DeviceRegistryError:
+        raise HTTPException(401, "Invalid or inactive account") from None
     except HTTPException:
         raise
     except (RuntimeError, sqlite3.Error, OSError):
@@ -2000,9 +986,14 @@ class AgentConnectionManager:
 
     def __init__(self):
         self._connections = {}
+        self._online = frozenset()
         self._send_locks = {}
         self._pending = {}
         self._lock = asyncio.Lock()
+
+    def connected(self, device_record_id):
+        """Read-only presence snapshot for workers; command dispatch stays on the event loop."""
+        return device_record_id in self._online
 
     @staticmethod
     def _validate_command(command):
@@ -2075,6 +1066,7 @@ class AgentConnectionManager:
             self._connections.setdefault(
                 device_record_id, set()
             ).add(websocket)
+            self._online = frozenset(self._connections)
 
             self._send_locks.setdefault(websocket, asyncio.Lock())
 
@@ -2095,6 +1087,7 @@ class AgentConnectionManager:
 
                 if not connections:
                     self._connections.pop(device_record_id, None)
+                    self._online = frozenset(self._connections)
 
             self._send_locks.pop(websocket, None)
 
@@ -2251,6 +1244,7 @@ class AgentConnectionManager:
             connections = list(
                 self._connections.pop(device_record_id, set())
             )
+            self._online = frozenset(self._connections)
 
             for websocket in connections:
                 self._send_locks.pop(websocket, None)
@@ -2285,6 +1279,9 @@ class AgentConnectionManager:
 
 
 _agent_connections = AgentConnectionManager()
+app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
+app.include_router(workspace.router(database, get_current_customer))
+app.include_router(workforce_api.router(repository, get_current_customer))
 
 
 

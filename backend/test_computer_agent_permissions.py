@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 from computer_agent.permissions import (
     ActionCategory,
@@ -11,7 +13,9 @@ from computer_agent.permissions import (
 class PermissionEngineTests(unittest.TestCase):
     def setUp(self):
         self.policy = PermissionEngine()
-        self.approvals = ApprovalManager(ttl_seconds=120)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.approvals = ApprovalManager(ttl_seconds=120, db_path=Path(directory.name) / "local.db")
 
     def test_read_action_allowed_without_approval(self):
         result = self.policy.check(

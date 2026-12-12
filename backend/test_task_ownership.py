@@ -1,6 +1,5 @@
 
 import inspect
-import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -18,38 +17,11 @@ def setup_database():
     original_database = main.DATABASE
     main.DATABASE = str(db_path)
 
-    connection = sqlite3.connect(main.DATABASE)
-    connection.row_factory = sqlite3.Row
-
-    connection.execute(
-        """
-        CREATE TABLE tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            assigned_to TEXT,
-            status TEXT DEFAULT 'pending',
-            priority TEXT DEFAULT 'medium',
-            dependencies TEXT DEFAULT '[]',
-            result TEXT,
-            project_id TEXT,
-            owner_id TEXT,
-            approval_status TEXT DEFAULT 'not_required',
-            provider TEXT
-        )
-        """
-    )
-
-    connection.execute(
-        """
-        CREATE TABLE agent_memory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            agent TEXT NOT NULL,
-            task_id TEXT,
-            memory TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
+    main.init_db()
+    connection = main.get_db()
+    connection.executemany(
+        "INSERT INTO customers(id, email, password_hash) VALUES (?, ?, 'unused')",
+        [(account["id"], account["email"]) for account in (CUSTOMER_A, CUSTOMER_B)],
     )
     connection.execute(
         """
@@ -180,19 +152,19 @@ def test_agent_memory_ownership():
         connection.execute(
             """
             INSERT INTO agent_memory
-            (agent, task_id, memory)
-            VALUES (?, ?, ?)
+            (agent, task_id, memory, owner_id)
+            VALUES (?, ?, ?, ?)
             """,
-            ("Researcher", "TASK-A", "Memory belonging to Customer A"),
+            ("Researcher", "TASK-A", "Memory belonging to Customer A", CUSTOMER_A["id"]),
         )
 
         connection.execute(
             """
             INSERT INTO agent_memory
-            (agent, task_id, memory)
-            VALUES (?, ?, ?)
+            (agent, task_id, memory, owner_id)
+            VALUES (?, ?, ?, ?)
             """,
-            ("Researcher", "TASK-B", "Memory belonging to Customer B"),
+            ("Researcher", "TASK-B", "Memory belonging to Customer B", CUSTOMER_B["id"]),
         )
 
         connection.commit()
@@ -306,6 +278,9 @@ def test_execute_rejects_unavailable_dependencies():
 
         try:
             connection = main.get_db()
+            # Inject corrupted edges into this fixture only, to exercise the
+            # application gate independently from the composite foreign keys.
+            connection.execute("PRAGMA foreign_keys=OFF")
 
             if dependency_type == "other_customer":
                 connection.execute(
@@ -340,7 +315,7 @@ def test_execute_rejects_unavailable_dependencies():
                 )
 
             connection.execute(
-                "UPDATE tasks SET dependencies = ? WHERE id = ?",
+                "UPDATE tasks SET dependencies = ?, approval_status='not_required' WHERE id = ?",
                 (main.json.dumps([dependency_id]), "TASK-A"),
             )
             connection.commit()

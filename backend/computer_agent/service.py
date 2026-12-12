@@ -148,10 +148,7 @@ class ComputerAgentService:
             self._ensure_running()
 
             if self.adapter is None:
-                from computer_agent.runtime.linux_adapter import (
-                    LinuxDesktopAdapter,
-                )
-                self.adapter = LinuxDesktopAdapter()
+                raise PolicyError("Desktop execution is not configured.")
 
             adapter = self.adapter
 

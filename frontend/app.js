@@ -1,54 +1,3 @@
-const API_BASE = "http://127.0.0.1:8000";
-let authToken = null;
-
-async function api(path, options = {}) {
-    const fetchOptions = { ...options };
-
-        if (authToken) {
-        fetchOptions.headers = {
-            ...fetchOptions.headers,
-            "Authorization": `Bearer ${authToken}`
-        };
-    }
-
-    if (fetchOptions.body && typeof fetchOptions.body !== "string") {
-        fetchOptions.headers = {
-            "Content-Type": "application/json",
-            ...fetchOptions.headers
-        };
-        fetchOptions.body = JSON.stringify(fetchOptions.body);
-    }
-
-    const response = await fetch(`${API_BASE}${path}`, fetchOptions);
-
-    if (!response.ok) {
-        if (response.status === 401 && authToken && !path.startsWith("/auth/")) {
-            authToken = null;
-            showLoginScreen();
-            throw new Error("Your session has expired. Please sign in again.");
-        }
-
-        let errorMessage = `API ${response.status}: ${response.statusText}`;
-
-        try {
-            const errorData = await response.json();
-            if (typeof errorData.detail === "string") {
-                errorMessage = errorData.detail;
-            } else if (errorData.detail?.error) {
-                errorMessage = errorData.detail.error;
-            } else if (typeof errorData.message === "string") {
-                errorMessage = errorData.message;
-            }
-        } catch {
-            // Keep the HTTP status message when the response is not JSON.
-        }
-
-        throw new Error(errorMessage);
-    }
-
-    return response.json();
-}
-
 function setText(id, value) {
     const element = document.getElementById(id);
     if (element) {
@@ -57,6 +6,8 @@ function setText(id, value) {
 }
 
 async function loadDashboard() {
+    const people = document.getElementById("dashboardAgents");
+    if (!people) return;
     try {
         const health = await api("/health");
 
@@ -77,15 +28,20 @@ async function loadDashboard() {
             }
         }
 
-        if (authToken) {
-            const workforce = await api("/workforce");
-            setText("employeeCount", workforce.employees ?? 0);
-            setText("taskCount", workforce.tasks?.total ?? 0);
-            await loadTasks();
+        if (customerSession.active()) {
+            const workforce = await api("/workforce/status");
+            if (!people.isConnected) return;
+            setText("employeeCount", workforce.agents.length);
+            setText("taskCount", workforce.statistics.total);
+            people.innerHTML = workforce.agents.map(agent => `
+                <div class="agent">
+                    <div class="agent-icon">${escapeHtml(agent.name.charAt(0))}</div>
+                    <div><div class="agent-name">${escapeHtml(agent.name)}</div>
+                    <div class="agent-status">${escapeHtml(agent.state)} · ${agent.workload} active</div></div>
+                </div>`).join("");
+            loadTasks(workforce.tasks);
         }
     } catch (error) {
-        console.error("Dashboard API error:", error);
-
         setText("backendStatus", "Backend Offline");
 
         const dot = document.getElementById("statusDot");
@@ -95,17 +51,14 @@ async function loadDashboard() {
     }
 }
 
-async function loadTasks() {
+function loadTasks(tasks) {
     try {
-        const data = await api("/tasks");
-        const tasks = data.tasks || [];
-
         const completed = tasks.filter(
-            task => task.status === "completed"
+            task => task.state === "completed"
         ).length;
 
         const failed = tasks.filter(
-            task => task.status === "failed"
+            task => task.state === "failed"
         ).length;
 
         setText("completedCount", completed);
@@ -127,7 +80,7 @@ async function loadTasks() {
             item.innerHTML = `
                 <div class="task-top">
                     <span class="task-name">${escapeHtml(task.title)}</span>
-                    <span class="badge">${escapeHtml(task.status)}</span>
+                    <span class="badge">${escapeHtml(task.state)}</span>
                 </div>
                 <div class="task-meta">
                     ${escapeHtml(task.id)} ·
@@ -143,7 +96,7 @@ async function loadTasks() {
                 '<div class="task-meta">No tasks yet.</div>';
         }
     } catch (error) {
-        console.error("Task API error:", error);
+        setText("taskList", "Unable to load recent tasks.");
     }
 }
 
@@ -233,8 +186,6 @@ async function createWorkforceGoal() {
             throw new Error(data.error || "Planning failed");
         }
 
-        console.log("Workforce created:", data);
-
         setText(
             "backendStatus",
             `Workforce created — ${data.plan.tasks.length} tasks`
@@ -243,8 +194,6 @@ async function createWorkforceGoal() {
         await loadDashboard();
 
     } catch (error) {
-        console.error("Planning error:", error);
-
         setText(
             "backendStatus",
             `Planning failed: ${error.message}`
@@ -258,191 +207,9 @@ async function createWorkforceGoal() {
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    setTimeout(showLoginScreen, 0);
-
-    const button = document.getElementById("createGoalBtn");
-
-    if (button) {
-        button.addEventListener("click", createWorkforceGoal);
-    } else {
-        console.error("createGoalBtn not found");
-    }
-});
-
 /* Nex AI Workforce Control */
 (function setupWorkforceNavigation() {
     let dashboardHTML = "";
-
-    function renderWorkforce() {
-        const main = document.querySelector(".main");
-        if (!main) return;
-
-        main.innerHTML = `
-            <header class="topbar">
-                <div>
-                    <h1>Workforce</h1>
-                    <div class="subtitle">Create, inspect, and execute autonomous AI workflows.</div>
-                </div>
-                <div class="status">
-                    <span class="dot online"></span>
-                    Nex AI Online
-                </div>
-            </header>
-
-            <section class="card" style="margin-bottom:18px;">
-                <div class="card-header">
-                    <h2>Create Workforce Plan</h2>
-                </div>
-
-                <p style="color:#7d8899;font-size:13px;margin-bottom:14px;">
-                    Give Nex AI a goal. The planner will create a multi-agent task workflow.
-                </p>
-
-                <textarea
-                    id="workforceGoal"
-                    placeholder="Example: Research the AI market, analyze the findings, review the analysis, and prepare a final report."
-                    style="width:100%;min-height:110px;padding:14px;border-radius:10px;border:1px solid #263143;background:#111822;color:#f4f7fb;resize:vertical;font-family:inherit;"
-                ></textarea>
-
-                <div style="display:flex;gap:10px;margin-top:14px;">
-                    <button id="planWorkforceBtn">Create Plan</button>
-                    <button id="runWorkforceBtn" style="background:#192236;">Run Workforce</button>
-                </div>
-
-                <div id="workforceMessage" style="margin-top:14px;color:#8f9bad;font-size:13px;"></div>
-            </section>
-
-            <section class="card">
-                <div class="card-header">
-                    <h2>Workflow Tasks</h2>
-                    <span id="workforceTaskCount" class="view">0 tasks</span>
-                </div>
-                <div id="workforceTasks">
-                    <div class="task-meta">Create a plan to generate tasks.</div>
-                </div>
-            </section>
-        `;
-
-        document
-            .getElementById("planWorkforceBtn")
-            ?.addEventListener("click", createWorkforcePlan);
-
-        document
-            .getElementById("runWorkforceBtn")
-            ?.addEventListener("click", runWorkforce);
-
-        loadWorkforceTasks();
-    }
-
-    async function createWorkforcePlan() {
-        const input = document.getElementById("workforceGoal");
-        const message = document.getElementById("workforceMessage");
-        const button = document.getElementById("planWorkforceBtn");
-
-        const goal = input?.value.trim();
-
-        if (!goal) {
-            message.textContent = "Please enter a workforce goal.";
-            return;
-        }
-
-        button.disabled = true;
-        button.textContent = "Planning...";
-        message.textContent = "Nex AI is generating the multi-agent workflow...";
-
-        try {
-            const data = await api("/plan", {
-                method: "POST",
-                body: { goal }
-            });
-
-            if (data.status !== "plan_created" || !data.plan?.tasks) {
-                throw new Error(data.error || "Planning failed");
-            }
-
-            message.textContent =
-                `Plan created successfully — ${data.plan.tasks.length} tasks generated.`;
-
-            await loadWorkforceTasks();
-        } catch (error) {
-            console.error("Workforce planning error:", error);
-            message.textContent = `Planning failed: ${error.message}`;
-        } finally {
-            button.disabled = false;
-            button.textContent = "Create Plan";
-        }
-    }
-
-    async function runWorkforce() {
-        const message = document.getElementById("workforceMessage");
-        const button = document.getElementById("runWorkforceBtn");
-
-        button.disabled = true;
-        button.textContent = "Running...";
-        message.textContent = "Nex AI is executing the available workflow tasks...";
-
-        try {
-            const data = await api("/workforce/run", {
-                method: "POST"
-            });
-
-            message.textContent =
-                `Execution finished — ${data.executed?.length ?? 0} completed, ` +
-                `${data.failed?.length ?? 0} failed, ` +
-                `${data.blocked?.length ?? 0} blocked.`;
-
-            await loadWorkforceTasks();
-        } catch (error) {
-            console.error("Workforce execution error:", error);
-            message.textContent = `Execution failed: ${error.message}`;
-        } finally {
-            button.disabled = false;
-            button.textContent = "Run Workforce";
-        }
-    }
-
-    async function loadWorkforceTasks() {
-        const container = document.getElementById("workforceTasks");
-        const count = document.getElementById("workforceTaskCount");
-
-        if (!container) return;
-
-        try {
-            const data = await api("/tasks");
-            const tasks = data.tasks || [];
-
-            count.textContent = `${tasks.length} tasks`;
-            container.innerHTML = "";
-
-            tasks.slice().reverse().slice(0, 12).forEach(task => {
-                const item = document.createElement("div");
-                item.className = "task";
-
-                item.innerHTML = `
-                    <div class="task-top">
-                        <span class="task-name">${escapeHtml(task.title)}</span>
-                        <span class="badge">${escapeHtml(task.status)}</span>
-                    </div>
-                    <div class="task-meta">
-                        ${escapeHtml(task.id)} ·
-                        ${escapeHtml(task.assigned_to || "Unassigned")}
-                    </div>
-                `;
-
-                container.appendChild(item);
-            });
-
-            if (tasks.length === 0) {
-                container.innerHTML =
-                    '<div class="task-meta">No workflow tasks yet.</div>';
-            }
-        } catch (error) {
-            console.error("Workforce task loading error:", error);
-            container.innerHTML =
-                `<div class="task-meta">Unable to load workflow tasks: ${escapeHtml(error.message)}</div>`;
-        }
-    }
 
     async function renderAllTasks() {
         const main = document.querySelector(".main");
@@ -488,18 +255,17 @@ document.addEventListener("DOMContentLoaded", () => {
                 <div class="task" style="padding:14px 0;border-bottom:1px solid #202938;">
                     <div class="task-top">
                         <span class="task-name">${escapeHtml(task.title || "Untitled task")}</span>
-                        <span class="badge">${escapeHtml(task.status || "pending")}</span>
+                        <span class="badge">${escapeHtml(task.state)}</span>
                     </div>
                     <div class="task-meta">
                         ${escapeHtml(task.id ?? "")} ·
                         ${escapeHtml(task.assigned_to || "Unassigned")} ·
-                        Priority: ${escapeHtml(task.priority || "medium")}
+                        Priority: ${escapeHtml(task.priority)}
                     </div>
                     ${task.description ? `<p class="task-meta" style="margin-top:8px;">${escapeHtml(task.description)}</p>` : ""}
                 </div>
             `).join("");
         } catch (error) {
-            console.error("Tasks page loading error:", error);
             container.innerHTML = `
                 <div class="task-meta">
                     Unable to load tasks: ${escapeHtml(error.message)}
@@ -517,6 +283,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         document.querySelectorAll(".nav-item").forEach(item => {
             item.addEventListener("click", () => {
+                if (!customerSession.active()) return;
                 document.querySelectorAll(".nav-item")
                     .forEach(nav => nav.classList.remove("active"));
 
@@ -534,8 +301,13 @@ document.addEventListener("DOMContentLoaded", () => {
                     renderExecution();
                 } else if (item.textContent.trim() === "Customer Workspace") {
                   renderCustomerWorkspace();
-              } else if (item.textContent.trim() === "Dashboard") {
+                } else if (item.textContent.trim() === "Account") {
+                    renderAccount();
+                } else if (item.textContent.trim() === "Dashboard") {
                     main.innerHTML = dashboardHTML;
+                    document.getElementById("createGoalBtn").addEventListener("click", createWorkforceGoal);
+                    document.getElementById("openWorkforce").onclick = () =>
+                        document.querySelectorAll(".nav-item")[1].click();
                     loadDashboard();
                 } else {
                     main.innerHTML = `
@@ -564,19 +336,16 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-   function setupLogout() {
-    const logoutButton = document.getElementById("logoutButton");
-
-    if (!logoutButton) return;
-
-    logoutButton.addEventListener("click", () => {
-        authToken = null;
-        showLoginScreen();
-    });
-}
     document.addEventListener("DOMContentLoaded", () => {
         setupNavigation();
-        setupLogout();
+        document.getElementById("logoutButton").addEventListener("click", () => customerSession.logout());
+        startAccountFlow();
+        window.addEventListener("hashchange", startAccountFlow);
+        window.addEventListener("pagehide", () => {
+            // A back-forward cached document must not restore a signed-in UI.
+            customerSession.clear();
+            showLoginScreen();
+        });
     });
 })();
 
@@ -679,7 +448,7 @@ async function renderCustomerWorkspace() {
             <div class="task" style="margin-bottom:10px;">
                 <div class="task-top">
                     <span class="task-name">${escapeHtml(task.title || task.id || "Untitled task")}</span>
-                    <span class="badge">${escapeHtml(task.status || "pending")}</span>
+                    <span class="badge">${escapeHtml(task.state || task.status)}</span>
                 </div>
                 <div class="task-meta" style="margin-top:8px;">
                     ${escapeHtml(task.id || "No task ID")}
@@ -690,6 +459,8 @@ async function renderCustomerWorkspace() {
                     <button
                         type="button"
                         class="btn customer-execute-task"
+                        ${["completed", "running", "paused", "waiting", "cancelled"].includes(task.state)
+                            || ["rejected", "awaiting_approval"].includes(task.approval_status) ? "disabled" : ""}
                         data-task-id="${escapeHtml(task.id || "")}"
                         style="margin-top:12px;"
                     >
@@ -908,15 +679,6 @@ async function renderExecution() {
     const main = document.querySelector(".main");
     if (!main) return;
 
-    const agents = [
-        "researcher",
-        "analyst",
-        "writer",
-        "designer",
-        "reviewer",
-        "executor"
-    ];
-
     main.innerHTML = `
         <header class="topbar">
             <div>
@@ -961,25 +723,9 @@ async function renderExecution() {
     `;
 
     try {
-        const tasksData = await api("/tasks");
-        const tasks = tasksData.tasks || [];
-
-        const historyResponses = await Promise.all(
-            agents.map(async agent => {
-                const data = await api(`/agents/${encodeURIComponent(agent)}/history`);
-                return data.history || [];
-            })
-        );
-
-        const executions = historyResponses
-            .flat()
-            .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
-
-        const completed = executions.filter(item => item.status === "completed").length;
-        const failed = executions.filter(item => item.status === "failed").length;
-        const running = executions.filter(item => item.status === "running").length;
-
-        document.getElementById("executionTotalCount").textContent = executions.length;
+        const { history: executions, total, completed, failed, running } = await api("/workforce/history");
+        if (!document.getElementById("executionTotalCount")) return;
+        document.getElementById("executionTotalCount").textContent = total;
         document.getElementById("executionCompletedCount").textContent = completed;
         document.getElementById("executionFailedCount").textContent = failed;
         document.getElementById("executionRunningCount").textContent = running;
@@ -995,8 +741,6 @@ async function renderExecution() {
         }
 
         container.innerHTML = executions.slice(0, 20).map(execution => {
-            const task = tasks.find(item => item.id === execution.task_id);
-
             return `
                 <div class="task" data-workspace-execution-id="${escapeHtml(String(execution.id ?? ""))}" style="margin-bottom:10px;cursor:pointer;">
                     <div class="task-top">
@@ -1009,7 +753,7 @@ async function renderExecution() {
                     </div>
 
                     <div style="font-weight:600;margin-top:8px;">
-                        ${escapeHtml(task?.title || execution.task_id || "Unknown task")}
+                        ${escapeHtml(execution.title || execution.task_id || "Unknown task")}
                     </div>
 
                     <div class="task-meta" style="margin-top:6px;">
@@ -1037,8 +781,7 @@ async function renderExecution() {
             });
         });
     } catch (error) {
-        console.error("Execution workspace error:", error);
-
+        if (!document.getElementById("executionWorkspaceList")) return;
         document.getElementById("executionWorkspaceList").innerHTML =
             `<div class="task-meta">Unable to load executions: ${escapeHtml(error.message)}</div>`;
 
@@ -1050,14 +793,7 @@ async function renderMemory() {
     const main = document.querySelector(".main");
     if (!main) return;
 
-    const agents = [
-        "researcher",
-        "analyst",
-        "writer",
-        "designer",
-        "reviewer",
-        "executor"
-    ];
+    let agents = [];
 
     main.innerHTML = `
         <header class="topbar">
@@ -1076,9 +812,6 @@ async function renderMemory() {
                 <select id="memoryAgentFilter"
                         style="padding:12px;border-radius:8px;border:1px solid #263044;background:#111722;color:#fff;">
                     <option value="all">All Agents</option>
-                    ${agents.map(agent => `
-                        <option value="${agent}">${agent.charAt(0).toUpperCase() + agent.slice(1)}</option>
-                    `).join("")}
                 </select>
             </div>
 
@@ -1093,18 +826,12 @@ async function renderMemory() {
         const workspace = document.getElementById("memoryWorkspace");
 
         try {
-            const responses = await Promise.all(
-                agents.map(async agent => {
-                    const data = await api(`/agents/${encodeURIComponent(agent)}/memory`);
-                    const memories = data.memory || data.memories || [];
-                    return memories.map(memory => ({
-                        ...memory,
-                        agent: memory.agent || agent
-                    }));
-                })
-            );
-
-            allMemory = responses.flat();
+            const data = await api("/workforce/memory");
+            if (!workspace.isConnected) return;
+            agents = data.agents;
+            const filter = document.getElementById("memoryAgentFilter");
+            for (const agent of agents) filter.add(new Option(agent, agent));
+            allMemory = data.memories;
             renderMemoryList();
         } catch (error) {
             workspace.innerHTML =
@@ -1168,176 +895,8 @@ async function renderMemory() {
 }
 
 
-async function renderAgents() {
-    const main = document.querySelector(".main");
-    if (!main) return;
-
-    const agents = [
-        {
-            key: "researcher",
-            name: "Researcher",
-            description: "Investigates tasks, gathers evidence, identifies assumptions and information gaps."
-        },
-        {
-            key: "analyst",
-            name: "Analyst",
-            description: "Analyzes information, identifies patterns, risks, trade-offs and practical conclusions."
-        },
-        {
-            key: "writer",
-            name: "Writer",
-            description: "Transforms information into clear, structured and professional deliverables."
-        },
-        {
-            key: "designer",
-            name: "Designer",
-            description: "Creates layouts, UX concepts, design specifications and implementation guidance."
-        },
-        {
-            key: "reviewer",
-            name: "Reviewer",
-            description: "Reviews work for accuracy, completeness, consistency, risks and missing requirements."
-        },
-        {
-            key: "executor",
-            name: "Executor",
-            description: "Turns approved work into actionable execution steps and final deliverables."
-        }
-    ];
-
-    main.innerHTML = `
-        <header class="topbar">
-            <div>
-                <h1>AI Agents</h1>
-                <div class="subtitle">Your autonomous Nex AI workforce.</div>
-            </div>
-            <div class="status">
-                <span class="dot online"></span>
-                Nex AI Online
-            </div>
-        </header>
-
-        <section class="stats" id="agentOverviewStats">
-            <div class="card">
-                <div class="stat-label">AI Employees</div>
-                <div class="stat-value" id="agentTotalCount">—</div>
-            </div>
-            <div class="card">
-                <div class="stat-label">Assigned Tasks</div>
-                <div class="stat-value" id="agentTaskCount">—</div>
-            </div>
-            <div class="card">
-                <div class="stat-label">Completed</div>
-                <div class="stat-value" id="agentCompletedCount">—</div>
-            </div>
-            <div class="card">
-                <div class="stat-label">Failed</div>
-                <div class="stat-value" id="agentFailedCount">—</div>
-            </div>
-        </section>
-
-        <section class="card">
-            <div class="card-header">
-                <h2>Workforce Agents</h2>
-                <span class="view">Live backend data</span>
-            </div>
-
-            <div id="agentCards"
-                 style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">
-                ${agents.map(agent => `
-                    <div class="task agent-card"
-                         data-agent="${agent.key}"
-                         style="cursor:pointer;min-height:190px;padding:18px;border:1px solid #1d2633;border-radius:12px;background:#101722;">
-                        <div style="display:flex;align-items:center;gap:12px;">
-                            <div style="width:42px;height:42px;border-radius:10px;background:#18233a;display:flex;align-items:center;justify-content:center;color:#8da2ff;font-weight:700;font-size:18px;">
-                                ${agent.name.charAt(0)}
-                            </div>
-                            <div>
-                                <div class="task-name">${agent.name}</div>
-                                <div class="task-meta">${agent.key}</div>
-                            </div>
-                        </div>
-
-                        <p style="color:#8d98aa;line-height:1.5;margin:16px 0 12px;">
-                            ${agent.description}
-                        </p>
-
-                        <div class="agent-live-stats"
-                             data-agent-stats="${agent.key}"
-                             style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;">
-                            <div style="background:#0b111a;border-radius:8px;padding:8px;">
-                                <div class="task-meta">Tasks</div>
-                                <div style="font-weight:700;margin-top:3px;">—</div>
-                            </div>
-                            <div style="background:#0b111a;border-radius:8px;padding:8px;">
-                                <div class="task-meta">Done</div>
-                                <div style="font-weight:700;margin-top:3px;">—</div>
-                            </div>
-                            <div style="background:#0b111a;border-radius:8px;padding:8px;">
-                                <div class="task-meta">Failed</div>
-                                <div style="font-weight:700;margin-top:3px;">—</div>
-                            </div>
-                        </div>
-
-                        <div class="badge">Open Agent Dashboard →</div>
-                    </div>
-                `).join("")}
-            </div>
-        </section>
-    `;
-
-    try {
-        const data = await api("/tasks");
-        const tasks = data.tasks || [];
-
-        const agentStats = agents.map(agent => {
-            const assigned = tasks.filter(
-                task => String(task.assigned_to || "").toLowerCase() === agent.key
-            );
-
-            return {
-                ...agent,
-                total: assigned.length,
-                completed: assigned.filter(task => task.status === "completed").length,
-                failed: assigned.filter(task => task.status === "failed").length
-            };
-        });
-
-        const totalTasks = agentStats.reduce((sum, agent) => sum + agent.total, 0);
-        const totalCompleted = agentStats.reduce((sum, agent) => sum + agent.completed, 0);
-        const totalFailed = agentStats.reduce((sum, agent) => sum + agent.failed, 0);
-
-        setText("agentTotalCount", agents.length);
-        setText("agentTaskCount", totalTasks);
-        setText("agentCompletedCount", totalCompleted);
-        setText("agentFailedCount", totalFailed);
-
-        agentStats.forEach(agent => {
-            const card = document.querySelector(
-                `[data-agent-stats="${agent.key}"]`
-            );
-
-            if (!card) return;
-
-            const values = card.querySelectorAll(
-                "div > div:last-child"
-            );
-
-            if (values.length >= 3) {
-                values[0].textContent = agent.total;
-                values[1].textContent = agent.completed;
-                values[2].textContent = agent.failed;
-            }
-        });
-    } catch (error) {
-        console.error("Unable to load agent statistics:", error);
-    }
-
-    main.querySelectorAll("[data-agent]").forEach(card => {
-        card.addEventListener("click", () => {
-            showAgentMemory(card.dataset.agent, agents);
-        });
-    });
+function renderAgents() {
+    renderWorkforce(true);
 }
 
 async function showAgentMemory(agentKey, agents) {
@@ -1420,7 +979,7 @@ async function showAgentMemory(agentKey, agents) {
 
     try {
         const [tasksData, historyData, memoryData] = await Promise.all([
-            api("/tasks"),
+            api("/workforce/status"),
             api(`/agents/${encodeURIComponent(agentKey)}/history`),
             api(`/agents/${encodeURIComponent(agentKey)}/memory`)
         ]);
@@ -1433,25 +992,21 @@ async function showAgentMemory(agentKey, agents) {
             task => String(task.assigned_to || "").toLowerCase() === agentKey.toLowerCase()
         );
 
-        const running = assignedTasks.some(
-            task => task.status === "running"
-        );
-
         const statusElement = document.getElementById("agentStatus");
         if (statusElement) {
-            statusElement.textContent = running ? "Working" : "Idle";
+            statusElement.textContent = tasksData.agents.find(a => a.name === agentKey)?.state || "Unknown";
         }
 
         const completed = assignedTasks.filter(
-            task => task.status === "completed"
+            task => task.state === "completed"
         ).length;
 
         const failed = assignedTasks.filter(
-            task => task.status === "failed"
+            task => task.state === "failed"
         ).length;
 
-        const successRate = assignedTasks.length
-            ? Math.round((completed / assignedTasks.length) * 100)
+        const successRate = completed + failed
+            ? Math.round((completed / (completed + failed)) * 100)
             : 0;
 
         const stats = document.querySelectorAll("#agentDashboardStats .stat-value");
@@ -1483,7 +1038,7 @@ async function showAgentMemory(agentKey, agents) {
                                 ${escapeHtml(task.id || "Unknown task")}
                             </span>
                             <span class="badge">
-                                ${escapeHtml(task.status || "unknown")}
+                                ${escapeHtml(task.state)}
                             </span>
                         </div>
 
@@ -1492,7 +1047,7 @@ async function showAgentMemory(agentKey, agents) {
                         </div>
 
                         <div class="task-meta" style="margin-top:6px;">
-                            Priority: ${escapeHtml(task.priority || "—")}
+                            ${escapeHtml(task.phase || task.tool || "Model task")}
                         </div>
                     </div>
                 `).join("");
@@ -1535,7 +1090,7 @@ async function showAgentMemory(agentKey, agents) {
                                     </div>
                                 </div>
                                 <span class="badge">
-                                    ${escapeHtml(task.status || "unknown")}
+                                    ${escapeHtml(task.state || task.status)}
                                 </span>
                             </div>
 
@@ -1837,6 +1392,7 @@ async function showAgentMemory(agentKey, agents) {
             `).join("");
         }
     } catch (error) {
+        if (!document.getElementById("agentExecutions")) return;
         document.getElementById("agentExecutions").innerHTML =
             `<div class="task-meta">Unable to load agent dashboard: ${escapeHtml(error.message)}</div>`;
 
@@ -1937,105 +1493,6 @@ async function showExecutionDetails(execution, backAction) {
     document.getElementById("backFromExecutionDetails").addEventListener("click", () => {
         if (typeof backAction === "function") {
             backAction();
-        }
-    });
-}
-
-
-function showLoginScreen() {
-    const app = document.querySelector(".app");
-    const main = document.querySelector(".main");
-    if (!main) return;
-
-    app?.classList.add("auth-logged-out");
-
-    main.innerHTML = `
-        <div style="max-width:460px;margin:80px auto;">
-            <section class="card">
-                <div style="font-size:30px;font-weight:750;margin-bottom:8px;">
-                    Nex<span style="color:#35d07f;">AI</span>
-                </div>
-
-                <div class="subtitle" style="margin-bottom:24px;">
-                    Sign in to your customer workspace.
-                </div>
-
-                <form id="loginForm">
-                    <label style="display:block;color:#aab5c5;font-size:13px;margin-bottom:7px;">
-                        Email
-                    </label>
-
-                    <input
-                        id="loginEmail"
-                        type="email"
-                        autocomplete="email"
-                        required
-                        style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #263143;background:#111822;color:#f4f7fb;margin-bottom:16px;"
-                    >
-
-                    <label style="display:block;color:#aab5c5;font-size:13px;margin-bottom:7px;">
-                        Password
-                    </label>
-
-                    <input
-                        id="loginPassword"
-                        type="password"
-                        autocomplete="current-password"
-                        required
-                        style="width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #263143;background:#111822;color:#f4f7fb;margin-bottom:16px;"
-                    >
-
-                    <button
-                        type="submit"
-                        id="loginButton"
-                        style="width:100%;padding:12px;border:0;border-radius:8px;background:#35d07f;color:#08110c;font-weight:700;cursor:pointer;"
-                    >
-                        Sign In
-                    </button>
-
-                    <div
-                        id="loginMessage"
-                        style="margin-top:14px;color:#8f9bad;font-size:13px;"
-                    ></div>
-                </form>
-            </section>
-        </div>
-    `;
-        document.getElementById("loginForm").addEventListener("submit", async event => {
-        event.preventDefault();
-
-        const email = document.getElementById("loginEmail").value.trim();
-        const password = document.getElementById("loginPassword").value;
-        const message = document.getElementById("loginMessage");
-
-        try {
-            const response = await fetch(`${API_BASE}/auth/login`, {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({ email, password })
-            });
-
-            const data = await response.json();
-
-            if (!response.ok) {
-                throw new Error(data.detail || "Login failed.");
-            }
-
-            authToken = data.access_token;
-            document.querySelector(".app")?.classList.remove("auth-logged-out");
-            message.textContent = "Signed in successfully.";
-
-            const dashboardItem = [...document.querySelectorAll(".nav-item")]
-                .find(item => item.textContent.trim() === "Dashboard");
-
-            if (dashboardItem) {
-                dashboardItem.click();
-            } else {
-                message.textContent =
-                    "Signed in, but the Dashboard navigation item was not found. Reload the page.";
-            }
-        } catch (error) {
-            message.textContent = error.message;
         }
     });
 }

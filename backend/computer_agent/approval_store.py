@@ -2,11 +2,8 @@
 
 import hashlib
 import json
-import os
 import secrets
-import sqlite3
 import time
-from contextlib import closing
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,9 +11,9 @@ from pathlib import Path
 from computer_agent.permissions import (
     ActionCategory,
     PermissionEngine,
-    PolicyDecision,
     PolicyError,
 )
+from database import Database
 
 
 @dataclass(frozen=True)
@@ -30,18 +27,21 @@ class StoredApprovalRequest:
 
 class PersistentApprovalManager:
 
-    def __init__(self, db_path=None, ttl_seconds=120):
+    def __init__(self, db_path=None, ttl_seconds=120, *, database=None):
         if type(ttl_seconds) is not int or ttl_seconds <= 0:
             raise ValueError("TTL must be a positive integer.")
 
         default_path = Path(__file__).resolve().parent / "runtime" / "approvals.db"
-        self.db_path = Path(db_path) if db_path else default_path
+        self.db = database or Database(db_path or default_path, standalone=True)
+        self.db_path = self.db.path
         self.ttl_seconds = ttl_seconds
         self.policy = PermissionEngine()
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-        self._initialize()
+        if database is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if self.db_path.exists() and self.db_path.stat().st_mode & 0o077:
+                raise PolicyError("Unsafe approval database permissions.")
+            self.db.initialize()
 
     @staticmethod
     def _validate_owner(owner_id):
@@ -69,61 +69,6 @@ class PersistentApprovalManager:
             raise PolicyError("Action payload is not safely serializable.") from exc
 
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-    def _connect(self):
-        connection = sqlite3.connect(
-            str(self.db_path),
-            timeout=10,
-            isolation_level=None,
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
-
-    def _initialize(self):
-        with closing(self._connect()) as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS approval_requests (
-                    request_id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (
-                        status IN (
-                            'pending', 'approved', 'denied',
-                            'consumed', 'expired'
-                        )
-                    ),
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_approval_owner
-                ON approval_requests(owner_id, created_at);
-
-                CREATE TABLE IF NOT EXISTS approval_audit (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    request_id TEXT NOT NULL,
-                    owner_id TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    event TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    FOREIGN KEY(request_id)
-                        REFERENCES approval_requests(request_id)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_approval_audit_owner
-                ON approval_audit(owner_id, id);
-            """)
-
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError as exc:
-            raise PolicyError("Could not secure approval database permissions.") from exc
 
     @staticmethod
     def _record(connection, request_id, owner_id, action, event):
@@ -166,37 +111,18 @@ class PersistentApprovalManager:
         now = time.time()
         expires_at = now + self.ttl_seconds
 
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-
+        with self.db.transaction() as connection:
             try:
-                connection.execute(
-                    """
-                    INSERT INTO approval_requests (
-                        request_id, owner_id, action, category,
-                        fingerprint, status, created_at, expires_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-                    """,
-                    (
-                        request_id,
-                        owner_id,
-                        action,
-                        category.value,
-                        fingerprint,
-                        now,
-                        expires_at,
-                    ),
-                )
-
-                self._record(
-                    connection, request_id, owner_id, action, "pending"
-                )
-                connection.commit()
-
-            except Exception:
-                connection.rollback()
-                raise
+                self.db.require_active(connection, owner_id)
+            except ValueError:
+                raise PolicyError("Approval request unavailable.") from None
+            connection.execute("""
+                INSERT INTO approval_requests (
+                    request_id, owner_id, action, category,
+                    fingerprint, status, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            """, (request_id, owner_id, action, category.value, fingerprint, now, expires_at))
+            self._record(connection, request_id, owner_id, action, "pending")
 
         return StoredApprovalRequest(
             request_id=request_id,
@@ -206,106 +132,40 @@ class PersistentApprovalManager:
             expires_at=expires_at,
         )
 
-    def _get_valid_request(self, connection, request_id, owner_id):
-        row = connection.execute(
-            """
-            SELECT * FROM approval_requests
-            WHERE request_id = ? AND owner_id = ?
-            """,
-            (request_id, owner_id),
-        ).fetchone()
+    def _transition(self, request_id, owner_id, target, fingerprint=None):
+        owner_id = self._validate_owner(owner_id)
+        with self.db.transaction() as connection:
+            row = connection.execute("""
+                SELECT r.* FROM approval_requests r JOIN customers c ON c.id=r.owner_id
+                WHERE r.request_id=? AND r.owner_id=? AND c.is_active=1
+            """, (request_id, owner_id)).fetchone()
+            if row is None:
+                raise PolicyError("Approval request unavailable.")
+            if row["status"] in ("pending", "approved") and time.time() >= row["expires_at"]:
+                target = "expired"
+            elif target == "consumed":
+                if row["status"] != "approved":
+                    raise PolicyError("Action has not been approved.")
+                if not secrets.compare_digest(row["fingerprint"], fingerprint):
+                    raise PolicyError("Action, customer or payload differs from approval.")
+            elif row["status"] != "pending":
+                raise PolicyError("Approval request is not pending.")
 
-        if row is None:
-            raise PolicyError("Approval request unavailable.")
-
-        if time.time() >= row["expires_at"]:
-            if row["status"] in ("pending", "approved"):
-                connection.execute(
-                    """
-                    UPDATE approval_requests
-                    SET status = 'expired'
-                    WHERE request_id = ? AND owner_id = ?
-                    """,
-                    (request_id, owner_id),
-                )
-                self._record(
-                    connection,
-                    request_id,
-                    owner_id,
-                    row["action"],
-                    "expired",
-                )
-
-            connection.commit()
+            if not connection.execute("""
+                UPDATE approval_requests SET status=?
+                WHERE request_id=? AND owner_id=? AND status=?
+            """, (target, request_id, owner_id, row["status"])).rowcount:
+                raise PolicyError("Approval state changed.")
+            self._record(connection, request_id, owner_id, row["action"], target)
+        # Persist expiry and its audit event before reporting the denial.
+        if target == "expired":
             raise PolicyError("Approval request has expired.")
 
-        return row
-
     def approve(self, request_id, owner_id):
-        owner_id = self._validate_owner(owner_id)
-
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-
-            try:
-                row = self._get_valid_request(
-                    connection, request_id, owner_id
-                )
-
-                if row["status"] != "pending":
-                    raise PolicyError("Approval request is not pending.")
-
-                connection.execute(
-                    """
-                    UPDATE approval_requests
-                    SET status = 'approved'
-                    WHERE request_id = ? AND owner_id = ?
-                    """,
-                    (request_id, owner_id),
-                )
-
-                self._record(
-                    connection, request_id, owner_id,
-                    row["action"], "approved"
-                )
-                connection.commit()
-
-            except Exception:
-                connection.rollback()
-                raise
+        self._transition(request_id, owner_id, "approved")
 
     def deny(self, request_id, owner_id):
-        owner_id = self._validate_owner(owner_id)
-
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-
-            try:
-                row = self._get_valid_request(
-                    connection, request_id, owner_id
-                )
-
-                if row["status"] != "pending":
-                    raise PolicyError("Approval request is not pending.")
-
-                connection.execute(
-                    """
-                    UPDATE approval_requests
-                    SET status = 'denied'
-                    WHERE request_id = ? AND owner_id = ?
-                    """,
-                    (request_id, owner_id),
-                )
-
-                self._record(
-                    connection, request_id, owner_id,
-                    row["action"], "denied"
-                )
-                connection.commit()
-
-            except Exception:
-                connection.rollback()
-                raise
+        self._transition(request_id, owner_id, "denied")
 
     def consume(self, request_id, owner_id, action, category, payload):
         owner_id = self._validate_owner(owner_id)
@@ -320,48 +180,13 @@ class PersistentApprovalManager:
             owner_id, action, category, payload
         )
 
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-
-            try:
-                row = self._get_valid_request(
-                    connection, request_id, owner_id
-                )
-
-                if row["status"] != "approved":
-                    raise PolicyError("Action has not been approved.")
-
-                if not secrets.compare_digest(
-                    row["fingerprint"], fingerprint
-                ):
-                    raise PolicyError(
-                        "Action, customer or payload differs from approval."
-                    )
-
-                connection.execute(
-                    """
-                    UPDATE approval_requests
-                    SET status = 'consumed'
-                    WHERE request_id = ? AND owner_id = ?
-                    """,
-                    (request_id, owner_id),
-                )
-
-                self._record(
-                    connection, request_id, owner_id,
-                    action, "consumed"
-                )
-                connection.commit()
-                return True
-
-            except Exception:
-                connection.rollback()
-                raise
+        self._transition(request_id, owner_id, "consumed", fingerprint)
+        return True
 
     def audit_events(self, owner_id):
         owner_id = self._validate_owner(owner_id)
 
-        with closing(self._connect()) as connection:
+        with self.db.read() as connection:
             rows = connection.execute(
                 """
                 SELECT id, request_id, action, event, created_at

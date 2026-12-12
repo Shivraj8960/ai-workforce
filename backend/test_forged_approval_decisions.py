@@ -15,6 +15,9 @@ from computer_agent.approval_store import PersistentApprovalManager
 class ForgedDecisionTests(unittest.TestCase):
 
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "approvals.db"
         self.owner = "customer-A"
         self.payload = {"text": "Hello"}
         self.forged = PolicyDecision(
@@ -22,7 +25,7 @@ class ForgedDecisionTests(unittest.TestCase):
         )
 
     def test_secure_manager_rejects_unknown_action(self):
-        manager = SecureApprovalManager()
+        manager = SecureApprovalManager(db_path=self.db_path)
 
         with self.assertRaises(PolicyError):
             manager.create_request(
@@ -34,7 +37,7 @@ class ForgedDecisionTests(unittest.TestCase):
             )
 
     def test_secure_manager_rejects_read_approval(self):
-        manager = SecureApprovalManager()
+        manager = SecureApprovalManager(db_path=self.db_path)
 
         with self.assertRaises(PolicyError):
             manager.create_request(

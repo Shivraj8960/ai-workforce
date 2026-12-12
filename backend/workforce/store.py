@@ -1,0 +1,295 @@
+"""Tenant-scoped workforce projections and transactional transitions."""
+
+import json
+import re
+import uuid
+from dataclasses import dataclass
+
+from fastapi import HTTPException
+
+import providers
+from agent_executor import AGENT_CONFIG, extract_handoff_context
+from database.repositories import Agents, Conflict, History, NotFound, Owned, Projects
+from database.tasks import Claim, Tasks
+from models import Task
+from . import tools
+
+
+CAPABILITIES = {
+    "researcher": "research sources evidence search verify investigate findings",
+    "analyst": "analyze analysis metrics statistics data reason calculate forecast solve",
+    "writer": "write draft report documentation content article summarize",
+    "designer": "design designer ui ux layout wireframe prototype visual creative",
+    "executor": "implement code coding automate automation execute script build",
+    "reviewer": "review audit validate qa errors critique quality correctness",
+}
+
+
+@dataclass
+class Work:
+    claim: Claim
+    profile: dict
+    reviewer: dict | None
+    context: str
+    arguments: dict
+
+
+def text_result(raw):
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return str(parsed.get("result", raw))
+    except (ValueError, TypeError):
+        pass
+    return raw or ""
+
+
+class Workforce(Owned):
+    def agent(self, name):
+        row = self.conn.execute("""
+            SELECT * FROM agent_status WHERE owner_id=? AND name=? COLLATE NOCASE
+        """, (self.owner_id, name)).fetchone()
+        if not row:
+            raise NotFound("Agent not found")
+        return dict(row)
+
+    def configure(self, name, changes):
+        current = self.agent(name)
+        if current["running_task"]:
+            raise Conflict("Cannot configure a busy agent")
+        if changes.get("provider") and changes["provider"] not in providers.allowed():
+            raise HTTPException(403, "Provider is not authorized")
+        updated = {**current, **changes}
+        self.conn.execute("""
+            UPDATE agents SET instructions=?,provider=?,timeout_seconds=?,retries=?,role=?,goal=?
+            WHERE owner_id=? AND name=?
+        """, (updated["instructions"], updated["provider"], updated["timeout_seconds"], updated["retries"],
+              updated["role"], updated["goal"], self.owner_id, name))
+        self.record("agent.configured", name)
+
+    def register(self, name, specialty, changes):
+        if len(Agents(self.conn, self.owner_id).list()) >= 100:
+            raise Conflict("Workspace agent limit reached")
+        Agents(self.conn, self.owner_id).create(name, changes["role"], changes["goal"])
+        self.conn.execute("UPDATE agents SET specialty=? WHERE owner_id=? AND name=?",
+                          (specialty, self.owner_id, name))
+        self.configure(name, changes)
+
+    def select(self, title, description, tool=None, assigned_to=None, review=False):
+        if assigned_to:
+            choices = [self.agent(assigned_to)]
+        else:
+            choices = [dict(row) for row in self.conn.execute(
+                "SELECT * FROM agent_status WHERE owner_id=? AND paused=0", (self.owner_id,)
+            )]
+        if tool:
+            if tool not in tools.REGISTRY:
+                raise HTTPException(403, "Unknown tool")
+            choices = [a for a in choices if tool in tools.permissions(a["specialty"])]
+            if not choices:
+                raise HTTPException(403, "No permitted agent for this tool")
+        if review:
+            choices = [a for a in choices if a["specialty"] != "reviewer"]
+        if not choices:
+            raise Conflict("No eligible agent")
+        terms = set(re.findall("[a-z]+", (title + " " + description).lower()))
+
+        def rank(agent):
+            specialty = agent["specialty"]
+            matches = len(terms.intersection(CAPABILITIES[specialty].split()))
+            return (-matches, bool(agent["running_task"]), agent["workload"], specialty != "writer", agent["name"])
+
+        return min(choices, key=rank)
+
+    def message(self, task_id, sender, recipient, kind, body, run_id=None):
+        self.conn.execute("""
+            INSERT INTO agent_messages(owner_id,task_id,run_id,sender,recipient,kind,body)
+            VALUES (?,?,?,?,?,?,?)
+        """, (self.owner_id, task_id, run_id, sender, recipient, kind, body[:8192]))
+
+    def enqueue(self, body):
+        tasks = Tasks(self.conn, self.owner_id)
+        if body.project_id is not None:
+            Projects(self.conn, self.owner_id).get(body.project_id)
+        if len(set(body.dependencies)) != len(body.dependencies):
+            raise Conflict("Duplicate dependency")
+        for dep in body.dependencies:
+            parent = tasks.get(dep)
+            if parent.project_id != body.project_id or parent.control == "cancelled":
+                raise Conflict("Dependency must be in the same project and not cancelled")
+        agent = self.select(body.title, body.description, body.tool, body.assigned_to, body.review)
+        approval, args = "not_required", {}
+        if body.tool:
+            args = tools.prepare(self.conn, self.owner_id, agent["specialty"], body.tool, body.arguments)
+            if tools.REGISTRY[body.tool].approval:
+                approval = "awaiting_approval"
+        task = Task(id="TASK-" + uuid.uuid4().hex, owner_id=self.owner_id, assigned_to=agent["name"],
+                    title=body.title, description=body.description, project_id=body.project_id,
+                    dependencies=body.dependencies, approval_status=approval, tool=body.tool, review=body.review)
+        tasks.create(task, arguments=args, automatic=not body.assigned_to and not body.tool)
+        self.message(task.id, "Manager", agent["name"], "assignment", body.title)
+        return tasks.get(task.id)
+
+    def assign(self, task_id, name):
+        tasks = Tasks(self.conn, self.owner_id)
+        task = tasks.get(task_id)
+        if task.tool or task.control != "active" or task.approval_status != "not_required":
+            raise Conflict("Only active, unrestricted model tasks can be reassigned")
+        agent = self.select(task.title, task.description, assigned_to=name, review=task.review)
+        task.assigned_to = agent["name"]
+        tasks.update(task)
+        self.conn.execute("UPDATE tasks SET automatic=? WHERE owner_id=? AND id=?",
+                          (not name, self.owner_id, task_id))
+        self.message(task.id, "Manager", agent["name"], "assignment", task.title)
+        return task
+
+    def control(self, task_id, action):
+        row = self.conn.execute("""
+            SELECT * FROM workflow_tasks WHERE owner_id=? AND id=?
+        """, (self.owner_id, task_id)).fetchone()
+        if not row:
+            raise NotFound("Task not found")
+        valid = {"pause": {"assigned", "waiting", "running"}, "resume": {"paused"},
+                 "cancel": {"assigned", "waiting", "running", "paused"}}
+        if row["state"] not in valid[action]:
+            raise Conflict("Invalid task state transition")
+        control = {"cancel": "cancelled", "pause": "paused", "resume": "active"}[action]
+        status = "failed" if action == "cancel" else "pending"
+        if row["status"] == "running":
+            History(self.conn, self.owner_id).append(task_id, {
+                "agent": row["assigned_to"], "status": control, "result": "Execution " + control
+            }, row["run_id"])
+        self.conn.execute("""
+            UPDATE tasks SET control=?,status=?,run_id=NULL,phase='',progress=0,started_at=NULL,
+                approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
+                    ELSE approval_status END
+            WHERE owner_id=? AND id=?
+        """, (control, status, self.owner_id, task_id))
+        self.record("task." + action, task_id)
+        self.message(task_id, "Manager", row["assigned_to"] or "Queue", "control", action, row["run_id"])
+
+    def agent_control(self, name, pause):
+        agent = self.agent(name)
+        if bool(agent["paused"]) == pause:
+            raise Conflict("Invalid agent state transition")
+        if pause and agent["running_task"]:
+            self.control(agent["running_task"], "pause")
+        self.conn.execute("UPDATE agents SET paused=? WHERE owner_id=? AND name=?", (pause, self.owner_id, name))
+        self.record("agent.paused" if pause else "agent.resumed", name)
+
+    def start(self, task_id):
+        tasks = Tasks(self.conn, self.owner_id)
+        task = tasks.get(task_id)
+        if not task.assigned_to and task.approval_status == "not_required":
+            task = self.assign(task_id, None)
+        elif task.status == "pending" and self.conn.execute(
+            "SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND automatic=1 AND control='active'",
+            (self.owner_id, task_id)
+        ).fetchone():
+            # An automatic assignment may move to an equivalent free specialist.
+            # Explicit assignments and immutable tool requests never move.
+            assigned = self.agent(task.assigned_to)
+            if assigned["paused"] or assigned["running_task"]:
+                alternate = self.conn.execute("""
+                    SELECT name FROM agent_status WHERE owner_id=? AND specialty=?
+                    AND paused=0 AND running_task IS NULL ORDER BY workload,name LIMIT 1
+                """, (self.owner_id, assigned["specialty"])).fetchone()
+                if alternate:
+                    task.assigned_to = alternate["name"]
+                    tasks.update(task)
+                    self.message(task_id, "Manager", task.assigned_to, "assignment", "Rebalanced: " + task.title)
+        claim = tasks.claim(task_id)
+        agent = self.agent(task.assigned_to)
+        reviewer = self.agent("Reviewer") if task.review else None
+        args = {}
+        if task.tool:
+            if task.review:
+                raise Conflict("Tool execution cannot enter a correction loop")
+            raw = self.conn.execute("SELECT arguments FROM tasks WHERE owner_id=? AND id=?",
+                                    (self.owner_id, task_id)).fetchone()[0]
+            args = tools.prepare(self.conn, self.owner_id, agent["specialty"], task.tool,
+                                 json.loads(raw), replay=True)
+            if tools.REGISTRY[task.tool].approval and task.approval_status != "approved":
+                raise Conflict("Tool approval required")
+        context = []
+        if task.project_id:
+            project = Projects(self.conn, self.owner_id).get(task.project_id)
+            context.append({"project": project["name"], "goal": project["goal"][:4000]})
+            recent = self.conn.execute("""
+                SELECT id,assigned_to,result FROM tasks WHERE owner_id=? AND project_id=? AND status='completed'
+                ORDER BY started_at DESC,rowid DESC LIMIT 4
+            """, (self.owner_id, task.project_id))
+            for row in recent:
+                if row["id"] not in task.dependencies:
+                    context.append({"task": row["id"], "agent": row["assigned_to"],
+                                    "summary": extract_handoff_context(text_result(row["result"]))[:1200]})
+        for dep in claim.dependencies:
+            handoff = extract_handoff_context(text_result(dep.result))[:4000]
+            try:
+                evidence = json.loads(dep.result).get("source_validation")
+            except (ValueError, TypeError, AttributeError):
+                evidence = None
+            if evidence:
+                handoff += "\nSource accessibility, not factual verification: " + json.dumps(evidence)[:1500]
+            self.message(task_id, dep.assigned_to or "Queue", agent["name"], "handoff",
+                         f"{dep.id}: {handoff}", claim.run_id)
+            context.append({"dependency": dep.id, "from": dep.assigned_to, "handoff": handoff})
+        memory = self.conn.execute("""
+            SELECT m.task_id,m.memory FROM agent_memory m JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
+            WHERE m.owner_id=? AND m.agent=? AND t.project_id IS ? ORDER BY m.id DESC LIMIT 5
+        """, (self.owner_id, agent["name"], task.project_id))
+        context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in memory)
+        shared = json.dumps(context, ensure_ascii=False)[:30000] if context else ""
+        if shared:
+            self.message(task_id, "Manager", agent["name"], "context", shared, claim.run_id)
+        return Work(claim, agent, reviewer, shared, args)
+
+    def call(self, agent, info, claim=None):
+        self.conn.execute("""
+            INSERT INTO agent_calls(owner_id,task_id,run_id,agent,provider,model,outcome,duration_ms,
+                                    input_tokens,output_tokens,estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """, (self.owner_id, claim.task.id if claim else None, claim.run_id if claim else None,
+              agent, info.get("provider"), info.get("model"), info["outcome"], info["duration_ms"],
+              info.get("input_tokens", 0), info.get("output_tokens", 0), info.get("estimated", False)))
+
+    def profiles(self):
+        metrics = {r["agent"].lower(): dict(r) for r in self.conn.execute("""
+            SELECT agent,count(*) calls,sum(outcome='completed') successful,
+                sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
+                sum(estimated) estimated_calls,round(avg(duration_ms)) avg_ms
+            FROM agent_calls WHERE owner_id=? GROUP BY agent COLLATE NOCASE
+        """, (self.owner_id,))}
+        profiles = []
+        for row in self.conn.execute("SELECT * FROM agent_status WHERE owner_id=? ORDER BY name", (self.owner_id,)):
+            agent = dict(row)
+            del agent["owner_id"]
+            specialty = agent["specialty"]
+            stats = metrics.get(agent["name"].lower(), {})
+            stats.pop("agent", None)
+            profiles.append({
+                **agent, "available": not agent["paused"] and agent["running_task"] is None,
+                "capabilities": CAPABILITIES[specialty].split(),
+                "base_instructions": AGENT_CONFIG[specialty]["instruction"],
+                "permissions": tools.permissions(specialty),
+                "metrics": {"calls": 0, "successful": 0, "input_tokens": 0, "output_tokens": 0,
+                            "estimated_calls": 0, "avg_ms": 0, **stats},
+            })
+        return profiles
+
+    def snapshot(self):
+        rows = self.conn.execute("""
+            SELECT id,title,project_id,assigned_to,state,phase,progress,dependencies,
+                effective_approval AS approval_status,review,tool,started_at
+            FROM workflow_tasks WHERE owner_id=? ORDER BY queue_position
+        """, (self.owner_id,))
+        tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
+        agents = self.profiles()
+        completed = sum(t["state"] == "completed" for t in tasks)
+        return {"agents": agents, "tasks": tasks, "providers": providers.allowed(),
+                "tools": {k: {"approval": v.approval, "fields": list(v.inputs.model_fields)}
+                          for k, v in tools.REGISTRY.items()},
+                "statistics": {"total": len(tasks), "completed": completed,
+                               "running": sum(t["state"] == "running" for t in tasks),
+                               "failed": sum(t["state"] == "failed" for t in tasks),
+                               "available": sum(a["available"] for a in agents),
+                               "progress": round(100*completed/len(tasks)) if tasks else 0}}
