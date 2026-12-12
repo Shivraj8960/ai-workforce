@@ -51,6 +51,10 @@ CREATE VIEW workflow_tasks AS
 SELECT t.*, t.rowid AS queue_position, CASE
     WHEN t.control<>'active' THEN t.control
     WHEN t.status<>'pending' THEN t.status
+    WHEN EXISTS (
+        SELECT 1 FROM agents a WHERE a.owner_id=t.owner_id AND a.paused=1 AND
+            (a.name=t.assigned_to OR (a.name='Reviewer' AND t.review=1))
+    ) THEN 'waiting'
     WHEN t.approval_status='awaiting_approval' OR
         (t.tool IS NOT NULL AND t.approval_status='approved' AND coalesce(t.grant_until,0)<=unixepoch())
         OR EXISTS (

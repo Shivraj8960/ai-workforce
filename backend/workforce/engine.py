@@ -1,7 +1,14 @@
 """Claim under SQLite's writer lock, perform bounded I/O outside it, publish once."""
 
+import base64
+import binascii
+import csv
+import hashlib
+import io
 import json
 import threading
+import uuid
+import zipfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -12,12 +19,23 @@ from database import identity
 from database.repositories import Conflict, Customers
 from database.tasks import Tasks
 from source_validator import extract_urls
-from workspace import store_file
+from workspace import Upload, store_file
 from . import tools
 from .store import Workforce, text_result
+from .workflows import Workflows
 
 
 MAX_CORRECTIONS = 2
+ARTIFACT_FORMATS = {
+    "md": "text/markdown",
+    "txt": "text/plain",
+    "pdf": "application/pdf",
+    "csv": "text/csv",
+    "json": "application/json",
+    "py": "text/x-python",
+    "js": "text/javascript",
+    "zip": "application/zip",
+}
 _workers = ThreadPoolExecutor(max_workers=12, thread_name_prefix="agent-io")
 _capacity = threading.BoundedSemaphore(12)
 _schedulers = set()
@@ -45,6 +63,7 @@ class Execution:
         with self.db.transaction() as conn:
             if not conn.execute("""
                 SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND run_id=? AND status='running'
+                  AND lease_until>unixepoch()
             """, (self.owner, self.task.id, self.claim.run_id)).fetchone():
                 raise Conflict("Execution no longer owns this task")
             if require_session and not authorized(conn, self.customer):
@@ -54,10 +73,39 @@ class Execution:
     def update(self, phase, progress, message=None):
         with self.current() as repo:
             repo.conn.execute("""
-                UPDATE tasks SET phase=?,progress=? WHERE owner_id=? AND id=? AND run_id=?
+                UPDATE tasks SET phase=?,progress=?,heartbeat_at=unixepoch(),lease_until=unixepoch()+30
+                WHERE owner_id=? AND id=? AND run_id=?
             """, (phase, progress, self.owner, self.task.id, self.claim.run_id))
+            workflow_id = repo.conn.execute(
+                "SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?",
+                (self.owner, self.task.id),
+            ).fetchone()[0]
+            if workflow_id:
+                repo.conn.execute("""
+                    UPDATE workflow_queue SET lease_until=unixepoch()+30,heartbeat_at=unixepoch(),
+                        updated_at=unixepoch() WHERE owner_id=? AND task_id=? AND lease_token=?
+                """, (self.owner, self.task.id, self.claim.run_id))
+                Workflows(repo.conn, self.owner).record_progress(
+                    workflow_id, self.task.id, phase=phase, progress=progress
+                )
             if message:
                 repo.message(self.task.id, *message, self.claim.run_id)
+
+    def heartbeat(self):
+        with self.db.transaction() as conn:
+            if not authorized(conn, self.customer):
+                raise HTTPException(401, "Session expired")
+            changed = conn.execute("""
+                UPDATE tasks SET heartbeat_at=unixepoch(),lease_until=unixepoch()+30
+                WHERE owner_id=? AND id=? AND run_id=? AND status='running'
+                  AND lease_until>unixepoch()
+            """, (self.owner, self.task.id, self.claim.run_id)).rowcount
+            if changed != 1:
+                raise Conflict("Execution lease expired or was fenced")
+            conn.execute("""
+                UPDATE workflow_queue SET heartbeat_at=unixepoch(),lease_until=unixepoch()+30,
+                    updated_at=unixepoch() WHERE owner_id=? AND task_id=? AND lease_token=?
+            """, (self.owner, self.task.id, self.claim.run_id))
 
     def bounded(self, fn, stop, deadline, streamed):
         # A timed-out worker cannot publish a result or consume another slot
@@ -75,6 +123,7 @@ class Execution:
         future.add_done_callback(lambda _: _capacity.release())
         last_count = 0
         last_check = time.monotonic()
+        last_heartbeat = last_check
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -88,8 +137,12 @@ class Execution:
                 with self.db.read() as conn:
                     if not conn.execute("""
                         SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND run_id=? AND status='running'
+                          AND lease_until>unixepoch()
                     """, (self.owner, self.task.id, self.claim.run_id)).fetchone():
                         raise Conflict("Execution stopped")
+                if time.monotonic() - last_heartbeat >= 5:
+                    self.heartbeat()
+                    last_heartbeat = time.monotonic()
                 if streamed[0] != last_count and time.monotonic() - last_check >= 0.5:
                     last_count, last_check = streamed[0], time.monotonic()
                     self.update(f"Streaming · {last_count} characters", 45)
@@ -103,6 +156,10 @@ class Execution:
         deadline = min(self.deadline, time.monotonic() + agent["timeout_seconds"])
         for attempt in range(retries + 1):
             self.attempts += 1
+            token_limit, budget_error = self.resource_allowance(agent, description, context, tool)
+            if budget_error:
+                return {"status": "failed", "result": budget_error,
+                        "failure_analysis": {"failure_type": "resource_limit"}}
             self.update("Reviewing" if review else (tool or "Generating"), 75 if review else 25)
             start = time.monotonic()
             observed, streamed, stop = [], [0], threading.Event()
@@ -128,6 +185,7 @@ class Execution:
                     "specialty": agent["specialty"], "provider": agent["provider"],
                     "timeout": max(0, deadline-time.monotonic()), "review": review,
                     "instructions": "\n".join([agent["role"], agent["goal"], agent["instructions"]]),
+                    "token_limit": token_limit,
                     "observe": observed.append, "stopped": stop.is_set, "on_delta": count, "authorize": authorize,
                 })
 
@@ -152,6 +210,52 @@ class Execution:
             self.update("Retrying", 15, ("Manager", agent["name"], "retry", f"Retry {attempt+1}"))
             context += "\nPrevious provider call failed. Retry the same request."
             time.sleep(min(0.1 * (2**attempt), max(0, deadline-time.monotonic())))
+
+    def resource_allowance(self, agent, description, context, tool):
+        """Reserve a conservative input envelope and hard-cap provider output."""
+        if tool:
+            return 1, None
+        with self.db.read() as conn:
+            row = conn.execute("""
+                SELECT t.token_budget,t.tokens_used,t.cost_budget_micros task_cost_budget,
+                    t.cost_used_micros task_cost_used,t.workflow_id,
+                    w.token_budget workflow_budget,w.tokens_used workflow_used,
+                    w.cost_budget_micros workflow_cost_budget,w.cost_used_micros workflow_cost_used
+                FROM tasks t LEFT JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
+                WHERE t.owner_id=? AND t.id=? AND t.run_id=?
+            """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
+        if not row:
+            return 0, "Execution lease expired."
+        available = row["token_budget"] - row["tokens_used"]
+        if row["workflow_id"]:
+            available = min(available, row["workflow_budget"] - row["workflow_used"])
+        input_reserve = max(256, (len(description) + len(context) + len(agent["instructions"]) + 6000) // 3)
+        if available <= input_reserve:
+            return 0, "Execution token budget exhausted."
+        output_limit = min(2048, available - input_reserve)
+        if row["workflow_id"] and row["workflow_cost_budget"] is not None:
+            from decimal import Decimal, InvalidOperation, ROUND_CEILING
+            import os
+            try:
+                input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
+                output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+                if not input_rate.is_finite() or not output_rate.is_finite() or input_rate < 0 or output_rate < 0:
+                    raise InvalidOperation
+                remaining_cost = row["workflow_cost_budget"] - row["workflow_cost_used"]
+                if row["task_cost_budget"] is not None:
+                    remaining_cost = min(
+                        remaining_cost, row["task_cost_budget"] - row["task_cost_used"]
+                    )
+                input_cost = int((input_rate * input_reserve * 1000).to_integral_value(rounding=ROUND_CEILING))
+                if remaining_cost < 0 or input_cost >= remaining_cost:
+                    return 0, "Execution cost budget exhausted."
+                if output_rate:
+                    output_limit = min(output_limit, max(
+                        1, int((Decimal(remaining_cost-input_cost) / (output_rate * 1000)).to_integral_value())
+                    ))
+            except (InvalidOperation, ValueError):
+                return 0, "Execution cost rates are unavailable; refusing a budgeted model call."
+        return output_limit, None
 
     def collaborate(self):
         author = self.work.profile
@@ -191,9 +295,130 @@ class Execution:
                     args = self.work.arguments
                     file_id = store_file(conn, self.owner, args["name"], args["text"].encode())
                     output.update(file_id=file_id, result=f"Generated {args['name']} · file {file_id}")
+            workflow_id = conn.execute(
+                "SELECT workflow_id,deliverable_spec FROM tasks WHERE owner_id=? AND id=?",
+                (self.owner, self.task.id),
+            ).fetchone()
+            artifact_specs = json.loads(workflow_id["deliverable_spec"]) if workflow_id else []
+            published = []
+            if workflow_id and artifact_specs and output["status"] == "completed":
+                if not active:
+                    output = {
+                        "status": "failed",
+                        "result": "Authorization expired before artifact publication.",
+                    }
+                else:
+                    accepted = (
+                        not self.task.review
+                        or isinstance(output.get("review"), dict)
+                        and output["review"].get("verdict") == "accept"
+                    )
+                    artifacts = []
+                    try:
+                        if not accepted:
+                            raise ValueError("review_not_accepted")
+                        text = output["result"]
+                        for spec in artifact_specs:
+                            name, fmt = spec["name"], spec["format"]
+                            Upload.safe_name(name)
+                            if fmt not in ARTIFACT_FORMATS:
+                                raise ValueError("unsupported_format")
+                            content = text.encode("utf-8")
+                            if fmt in {"pdf", "zip"} and text.startswith("BASE64:"):
+                                try:
+                                    content = base64.b64decode(text[7:].strip(), validate=True)
+                                except (ValueError, binascii.Error):
+                                    raise ValueError("invalid_binary_format") from None
+                            if not content or len(content) > 1024 * 1024:
+                                raise ValueError("invalid_size")
+                            if fmt in {"md", "txt", "csv", "json", "py", "js"}:
+                                content.decode("utf-8", errors="strict")
+                            if fmt == "json":
+                                json.loads(content, parse_constant=lambda _v: (_ for _ in ()).throw(ValueError()))
+                            elif fmt == "csv":
+                                reader = csv.reader(io.StringIO(content.decode("utf-8"), newline=""))
+                                first = next(reader, None)
+                                if not first or len(first) > 256 or any(len(row) > 256 for row in reader):
+                                    raise ValueError("invalid_csv")
+                            elif fmt == "pdf" and not (content.startswith(b"%PDF-") and b"%%EOF" in content[-1024:]):
+                                raise ValueError("invalid_pdf")
+                            elif fmt == "zip":
+                                with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                                    members = archive.infolist()
+                                    if (not members or len(members) > 1000
+                                            or any(name.startswith(("/", "\\")) or "\\" in name
+                                                   or ".." in name.split("/")
+                                                   for name in (member.filename for member in members))):
+                                        raise ValueError("invalid_zip")
+                            artifacts.append({
+                                "name": name, "format": fmt, "content_type": ARTIFACT_FORMATS[fmt],
+                                "content": content, "criteria": spec.get("criteria", []),
+                                "qa": [
+                                    {"check": "non_empty", "passed": bool(content)},
+                                    {"check": "size_limit", "passed": len(content) <= 1024 * 1024},
+                                    {"check": "declared_format", "passed": True},
+                                    {"check": "reviewer_acceptance", "passed": accepted},
+                                ],
+                            })
+                    except (ValueError, TypeError, KeyError, UnicodeError, zipfile.BadZipFile, csv.Error):
+                        output = {
+                            "status": "failed",
+                            "result": "Deliverable did not pass format and reviewer QA.",
+                            "failure_analysis": {"failure_type": "deliverable_qa"},
+                        }
+                    else:
+                        conn.execute("SAVEPOINT publish_workflow_artifacts")
+                        try:
+                            for artifact in artifacts:
+                                file_id = store_file(
+                                    conn, self.owner, artifact["name"], artifact["content"]
+                                )
+                                deliverable_id = "DEL-" + uuid.uuid4().hex
+                                digest = hashlib.sha256(artifact["content"]).hexdigest()
+                                conn.execute("""
+                                    INSERT INTO workflow_deliverables(
+                                        id,owner_id,workflow_id,task_id,file_id,agent,format,content_type,
+                                        size,sha256,criteria_json,qa_json,accepted
+                                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)
+                                """, (
+                                    deliverable_id, self.owner, workflow_id["workflow_id"], self.task.id,
+                                    file_id, self.task.assigned_to, artifact["format"],
+                                    artifact["content_type"], len(artifact["content"]), digest,
+                                    json.dumps(artifact["criteria"], ensure_ascii=False),
+                                    json.dumps(artifact["qa"], separators=(",", ":")),
+                                ))
+                                published.append({
+                                    "id": deliverable_id, "name": artifact["name"],
+                                    "format": artifact["format"], "size": len(artifact["content"]),
+                                    "sha256": digest, "accepted": True,
+                                })
+                                Workflows(conn, self.owner).event(
+                                    workflow_id["workflow_id"], "deliverable.created",
+                                    {**published[-1], "task_id": self.task.id}, self.task.id,
+                                )
+                            conn.execute("RELEASE publish_workflow_artifacts")
+                        except Exception:
+                            conn.execute("ROLLBACK TO publish_workflow_artifacts")
+                            conn.execute("RELEASE publish_workflow_artifacts")
+                            published.clear()
+                            output = {
+                                "status": "failed",
+                                "result": "Deliverable could not be stored within workspace limits.",
+                                "failure_analysis": {"failure_type": "deliverable_storage"},
+                            }
+            if published:
+                output["deliverables"] = published
             output.update(agent=self.task.assigned_to, attempts=max(1, self.attempts))
             task = Tasks(conn, self.owner).finish(self.task.id, self.claim.run_id, output)
             repo.message(self.task.id, self.task.assigned_to, "Manager", "result", output["result"], self.claim.run_id)
+            if workflow_id and workflow_id["workflow_id"]:
+                workflows = Workflows(conn, self.owner)
+                workflows.event(workflow_id["workflow_id"], "task." + output["status"], {
+                    "task_id": self.task.id, "agent": self.task.assigned_to,
+                    "status": output["status"], "attempts": output.get("attempts", 1),
+                    "deliverables": output.get("deliverables", []),
+                }, self.task.id)
+                workflows.reconcile(workflow_id["workflow_id"], self.task.id)
         return task, active
 
     def execute(self):

@@ -73,6 +73,8 @@ def test_profiles_settings_load_balancing_and_isolation(team, monkeypatch):
     team("/agents/Analyst/pause")
     team("/agents/Analyst/pause", status=409)
     assert not profile(team, "Analyst")["available"]
+    paused_work = next(task for task in team.snapshot()["tasks"] if task["assigned_to"] == "Analyst")
+    assert paused_work["state"] == "waiting"
     seen = []
 
     def generate(prompt, **options):

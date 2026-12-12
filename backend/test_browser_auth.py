@@ -132,6 +132,92 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         browser.close()
 
 
+def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, monkeypatch):
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("workflow-user", "workflow@test.invalid", digest)
+        conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id='workflow-user'")
+
+    previous_executor = main.execute_agent
+
+    def invoke(agent, title, description, context, options):
+        if options["review"]:
+            return {"status": "completed", "provider": "synthetic",
+                    "result": '{"verdict":"accept","feedback":"Ready for delivery"}'}
+        return {"status": "completed", "provider": "synthetic",
+                "result": f"Reviewed deliverable for {title}\nNEXT AGENT CONTEXT\nEvidence-backed handoff"}
+
+    main.execute_agent = invoke
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+                args=["--disable-background-networking"],
+            )
+            page = browser.new_page()
+            page.set_default_timeout(8000)
+            page.goto(browser_origin)
+            page.locator("#loginEmail").fill("workflow@test.invalid")
+            page.locator("#loginPassword").fill(password)
+            page.locator("#loginButton").click()
+            expect(page.locator("#employeeCount")).to_have_text("6")
+
+            page.get_by_text("Agents", exact=True).click()
+            expect(page.locator("[data-wf-agent]")).to_have_count(6)
+            expect(page.locator("[data-wf-agent=Writer]")).to_contain_text("writer")
+            page.locator("[data-wf-agent=Writer] [data-wf-configure]").click()
+            settings = page.locator("#wfSettings")
+            expect(settings.locator("[name=provider] option")).to_have_count(2)
+            settings.locator("[name=provider]").select_option("ollama")
+            settings.locator("button").click()
+            expect(settings.locator(".wf-message")).to_have_text("Settings saved.")
+            page.get_by_text("Add specialist", exact=True).click()
+            form = page.locator("#wfAgentForm")
+            form.locator("[name=name]").fill("Data coach")
+            form.locator("[name=specialty]").select_option("analyst")
+            form.locator("[name=role]").fill("Data coach")
+            form.locator("[name=goal]").fill("Explain data clearly")
+            form.locator("button").click()
+            expect(page.locator("[data-wf-agent='Data coach']")).to_be_visible()
+
+            page.get_by_text("Workforce", exact=True).click()
+            task = page.locator("#wfTaskForm")
+            task.locator("[name=title]").fill("Write browser test report")
+            task.locator("[name=description]").fill("Summarize verified results.")
+            task.locator("[name=assigned_to]").select_option("Writer")
+            task.locator("[name=review]").check()
+            task.locator("#wfCreateTask").click()
+            expect(page.get_by_text("Task delegated to the workspace.")).to_be_visible()
+            card = page.locator(".wf-task").filter(has_text="Write browser test report")
+            expect(card).to_contain_text("Reviewer enabled")
+            page.locator("#wfRun").click()
+            expect(page.locator("#wfRunMessage")).to_contain_text("1 completed")
+            expect(card).to_contain_text("completed")
+            card.get_by_text("View handoffs and history").click()
+            expect(page.locator("#wfActivity")).to_contain_text("feedback")
+            expect(page.locator("#wfActivity")).to_contain_text("Ready for delivery")
+
+            task.locator("[name=title]").fill("Pause and cancel browser task")
+            task.locator("[name=assigned_to]").select_option("Designer")
+            task.locator("[name=review]").uncheck()
+            task.locator("#wfCreateTask").click()
+            second = page.locator(".wf-task").filter(has_text="Pause and cancel browser task")
+            second.get_by_text("Pause", exact=True).click()
+            expect(second).to_contain_text("paused")
+            second.get_by_text("Resume", exact=True).click()
+            expect(second).to_contain_text("assigned")
+            second.get_by_text("Cancel", exact=True).click()
+            expect(second).to_contain_text("cancelled")
+            expect(page.locator("#wfAvailable")).to_have_text("7")
+            assert not page.evaluate("localStorage.length || sessionStorage.length || document.cookie")
+            browser.close()
+    finally:
+        main.execute_agent = previous_executor
+
+
 def test_admin_console_requires_reauthentication_and_respects_role_changes(browser_origin):
     password = secrets.token_urlsafe(18)
     with main.database().transaction() as conn:

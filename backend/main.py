@@ -5,6 +5,7 @@ import workspace
 from workforce import api as workforce_api
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
+from workforce.worker import WorkflowWorker
 from auth import decode_access_token
 from database import identity
 from security import BodyLimit, allowed_browser_request, api_path, cors_origins, security_log
@@ -39,13 +40,17 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 @asynccontextmanager
 async def lifespan(app):
-    global _device_registry, _computer_agent_service
+    global _device_registry, _computer_agent_service, _workflow_worker
     db = database()
     with db.exclusive():
         initialize_storage(db)
+        _workflow_worker = WorkflowWorker(database, execute_agent, _agent_connections.connected)
+        _workflow_worker.start()
         try:
             yield
         finally:
+            _workflow_worker.stop()
+            _workflow_worker = None
             _device_registry = None
             _computer_agent_service = None
 
@@ -56,6 +61,8 @@ app = FastAPI(
     lifespan=lifespan,
     description="Nex AI task planning and execution API"
 )
+
+_workflow_worker = None
 
 
 @app.exception_handler(RequestValidationError)

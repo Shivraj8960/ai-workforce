@@ -44,12 +44,18 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 | Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification` |
 | Single-use grant | `POST /auth/refresh` (`refresh_token`), `POST /auth/verify-email` (`token`), `POST /auth/reset-password` (`token`, `new_password`), `POST /computer/agent/pair` (pairing code and device details) |
 | Customer session | `GET /auth/me`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate` |
-| Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject}`, `GET /agents/{name}/{history,memory}`, `GET /workforce`, `POST /workforce/run` |
+| Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET, POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject,pause,resume,cancel,assign}`, `GET /tasks/{id}/messages`, `GET, POST /agents`, `POST /agents/{name}/{configure,pause,resume}`, `GET /agents/{name}/{history,memory,activity}`, `GET /workforce`, `GET /workforce/{status,history,memory}`, `POST /workforce/run` |
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
 | Verified workspace or platform administrator | `GET /workspace/audit`, `DELETE /employees/{name}` for unused, non-built-in employees in the caller's workspace |
 | Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean) |
 | Dedicated device credential | The existing Local Agent uses its device bearer at `/computer/agent/ws`, then sends `agent_hello` with the matching device ID. The dashboard does not open this socket. |
+
+Workforce provider authorization, environment settings, built-in provider
+models, and the locally restricted Ollama endpoint are documented in
+[backend storage](backend-storage.md#workforce-providers). Workforce endpoints
+use the same customer-session authentication and owner scoping; approving a
+task does not grant computer/device access.
 
 Register and sign in with JSON `email` and `password`. New passwords must
 contain at least 12 characters and fit within bcrypt's 72 UTF-8 bytes. New

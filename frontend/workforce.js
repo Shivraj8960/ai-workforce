@@ -49,14 +49,19 @@ function renderWorkforce(agentOnly = false) {
 
     const stop = new AbortController();
     let timer;
+    let authorizedProviders = [];
+    let refreshing = false;
     const current = () => main.querySelector("#wfAgents")?.isConnected && customerSession.active();
     const say = (element, text) => { if (element?.isConnected) element.textContent = text; };
     const fail = error => { if (error.status === 401) return; return error.message || "Request failed."; };
     const display = async () => {
+        if (refreshing) return;
+        refreshing = true;
         try {
             const data = await api("/workforce/status", { background: true });
             if (!current() || !data) return;
             const { agents, tasks, statistics, tools: toolCatalog } = data;
+            authorizedProviders = data.providers || [];
             document.getElementById("wfConnection").textContent = "Session connected · refreshed live";
             for (const [id, value] of Object.entries({
                 wfAvailable: statistics.available, wfTotal: statistics.total,
@@ -84,9 +89,11 @@ function renderWorkforce(agentOnly = false) {
                     `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("");
                 projectSelect.value = selected;
             }
-            const oldDeps = new Set([...depSelect?.selectedOptions || []].map(o => o.value));
+            const oldDeps = new Set([...(depSelect?.selectedOptions || [])].map(o => o.value));
             if (depSelect) {
-                depSelect.innerHTML = tasks.map(task =>
+                const allowedDependencies = tasks.filter(task =>
+                    task.project_id === (projectSelect?.value || null));
+                depSelect.innerHTML = allowedDependencies.map(task =>
                     `<option value="${escapeHtml(task.id)}">${escapeHtml(task.title)} · ${escapeHtml(task.state)}</option>`
                 ).join("");
                 for (const option of depSelect.options) option.selected = oldDeps.has(option.value);
@@ -152,6 +159,8 @@ function renderWorkforce(agentOnly = false) {
             }
         } catch (error) {
             say(document.getElementById("wfConnection"), fail(error) || "Session ended");
+        } finally {
+            refreshing = false;
         }
     };
     const loadActivity = async name => {
@@ -200,6 +209,7 @@ function renderWorkforce(agentOnly = false) {
         body.dependencies = [...form.elements.dependencies.selectedOptions].map(option => option.value);
         body.project_id ||= null;
         body.assigned_to ||= null;
+        body.tool ||= null;
         body.review = form.elements.review.checked;
         if (body.tool) {
             try { body.arguments = JSON.parse(body.arguments); }
@@ -218,6 +228,7 @@ function renderWorkforce(agentOnly = false) {
         finally { if (button.isConnected) button.disabled = false; }
     });
     document.getElementById("wfAssignee")?.addEventListener("change", () => display());
+    document.getElementById("wfProject")?.addEventListener("change", () => display());
     document.getElementById("wfTool")?.addEventListener("change", event =>
         document.getElementById("wfArgumentsLabel").hidden = !event.target.value);
     document.getElementById("wfRun")?.addEventListener("click", async event => {
@@ -247,9 +258,9 @@ function renderWorkforce(agentOnly = false) {
                     <label>Role<input name="role" value="${escapeHtml(agent.role)}" maxlength="200"></label>
                     <label>Goal<input name="goal" value="${escapeHtml(agent.goal)}" maxlength="8000"></label>
                     <label>Instructions<textarea name="instructions" maxlength="4000">${escapeHtml(agent.instructions)}</textarea></label>
-                    <label>Provider<select name="provider"><option value="">Automatic</option>${agent.provider ?
-                        `<option selected value="${escapeHtml(agent.provider)}">${escapeHtml(agent.provider)}</option>` : ""}
-                        ${agent.provider ? "" : '<option disabled>Configure providers on the server</option>'}</select></label>
+                    <label>Provider<select name="provider"><option value="">Automatic</option>${authorizedProviders
+                        .map(provider => `<option value="${escapeHtml(provider)}" ${agent.provider === provider ? "selected" : ""}>${escapeHtml(provider)}</option>`)
+                        .join("")}</select></label>
                     <div class="wf-form-grid"><label>Timeout (seconds)<input name="timeout_seconds" type="number" min="1" max="300" value="${agent.timeout_seconds}"></label>
                     <label>Retries<input name="retries" type="number" min="0" max="2" value="${agent.retries}"></label></div>
                     <button>Save settings</button><span class="wf-message" role="status"></span></form>`;

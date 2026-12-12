@@ -60,8 +60,16 @@ def model_for(name):
     return model
 
 
-def _packets(response, stream, protocol):
+def _packets(response, stream, protocol, connection, deadline):
+    sock = getattr(connection, "sock", None)
+    def remaining():
+        value = deadline - time.monotonic()
+        if value <= 0:
+            raise ProviderError("timeout")
+        if sock:
+            sock.settimeout(value)
     if not stream:
+        remaining()
         raw = response.read(MAX_WIRE + 1)
         if len(raw) > MAX_WIRE:
             raise ProviderError("output_limit")
@@ -69,6 +77,11 @@ def _packets(response, stream, protocol):
         return
     remaining = MAX_WIRE
     while True:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            raise ProviderError("timeout")
+        if sock:
+            sock.settimeout(remaining_time)
         line = response.readline(min(65537, remaining + 1))
         if not line:
             return
@@ -115,19 +128,19 @@ def _decode(packet, protocol, stream):
             usage.get("output_tokens", usage.get("completion_tokens")), done)
 
 
-def _request(name, model, prompt, timeout, stream, on_delta, stopped):
+def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limit):
     spec = ENDPOINTS[name]
     target = urlsplit(spec.url)
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": stream}
     headers = {"Content-Type": "application/json"}
     if spec.protocol == "ollama":
-        payload["options"] = {"num_predict": 2048}
+        payload["options"] = {"num_predict": token_limit}
         connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
     else:
         key = os.getenv(spec.key)
         if not key:
             raise ProviderError("configuration")
-        payload["max_tokens"] = 2048
+        payload["max_tokens"] = token_limit
         if spec.protocol == "anthropic":
             headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
         else:
@@ -149,7 +162,7 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped):
             if response.status in (408, 429) or response.status >= 500:
                 raise ProviderError("temporary")
             raise ProviderError("request_rejected")
-        for packet in _packets(response, stream, spec.protocol):
+        for packet in _packets(response, stream, spec.protocol, connection, deadline):
             if stopped() or time.monotonic() >= deadline:
                 raise ProviderError("timeout")
             text, i, o, done = _decode(packet, spec.protocol, stream)
@@ -182,7 +195,7 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped):
 
 
 def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
-             observe=None, stopped=lambda: False, authorize=None):
+             observe=None, stopped=lambda: False, authorize=None, token_limit=2048):
     """Stream text through on_delta and return the validated aggregate and usage.
 
     Fallback is explicit. Once text has been emitted it cannot be spliced
@@ -193,8 +206,10 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
         raise ProviderError("configuration")
     if len(prompt) > 100000:
         raise ProviderError("input_limit")
+    if type(token_limit) is not int or not 1 <= token_limit <= 2048:
+        raise ProviderError("configuration")
     if provider:
-        order = [provider, *(name for name in order[1:] if name != provider)]
+        order = [provider, *(name for name in order if name != provider)]
     if stream is None:
         stream = os.getenv("NEX_AI_STREAM", "").lower() == "true"
     emitted = False
@@ -215,7 +230,7 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
         try:
             seconds = max(1, min(120, int(os.getenv("NEX_AI_TIMEOUT", "30"))))
             output = _request(name, info["model"], prompt, min(seconds, deadline-start),
-                              stream, emit if on_delta else None, stopped)
+                              stream, emit if on_delta else None, stopped, token_limit)
         except ProviderError as exc:
             outcome = str(exc)
         except TimeoutError:

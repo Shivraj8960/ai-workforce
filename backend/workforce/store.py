@@ -1,7 +1,9 @@
 """Tenant-scoped workforce projections and transactional transitions."""
 
 import json
+import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -135,6 +137,11 @@ class Workforce(Owned):
         task = tasks.get(task_id)
         if task.tool or task.control != "active" or task.approval_status != "not_required":
             raise Conflict("Only active, unrestricted model tasks can be reassigned")
+        workflow_id = self.conn.execute(
+            "SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?", (self.owner_id, task_id)
+        ).fetchone()[0]
+        if workflow_id:
+            raise Conflict("Workflow task assignments are controlled by the approved plan")
         agent = self.select(task.title, task.description, assigned_to=name, review=task.review)
         task.assigned_to = agent["name"]
         tasks.update(task)
@@ -161,10 +168,22 @@ class Workforce(Owned):
             }, row["run_id"])
         self.conn.execute("""
             UPDATE tasks SET control=?,status=?,run_id=NULL,phase='',progress=0,started_at=NULL,
+                lease_until=NULL,heartbeat_at=NULL,
                 approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
                     ELSE approval_status END
             WHERE owner_id=? AND id=?
         """, (control, status, self.owner_id, task_id))
+        workflow_id = row["workflow_id"]
+        if workflow_id:
+            queue_state = "cancelled" if action == "cancel" else "pending"
+            self.conn.execute("""
+                UPDATE workflow_queue SET state=?,available_at=unixepoch(),lease_token=NULL,lease_until=NULL,
+                    heartbeat_at=NULL,updated_at=unixepoch() WHERE owner_id=? AND task_id=?
+            """, (queue_state, self.owner_id, task_id))
+            from .workflows import Workflows
+            Workflows(self.conn, self.owner_id).event(
+                workflow_id, "task." + action, {"task_id": task_id}, task_id
+            )
         self.record("task." + action, task_id)
         self.message(task_id, "Manager", row["assigned_to"] or "Queue", "control", action, row["run_id"])
 
@@ -180,6 +199,44 @@ class Workforce(Owned):
     def start(self, task_id):
         tasks = Tasks(self.conn, self.owner_id)
         task = tasks.get(task_id)
+        stored = self.conn.execute("""
+            SELECT workflow_id,deadline_at,token_budget,tokens_used,tool_invocations,
+                   completion_criteria
+            FROM tasks WHERE owner_id=? AND id=?
+        """, (self.owner_id, task_id)).fetchone()
+        controls = self.conn.execute("""
+            SELECT c.emergency_stop,coalesce(p.emergency_stop,0) project_stop
+            FROM account_controls c LEFT JOIN projects p
+              ON p.owner_id=c.owner_id AND p.id=?
+            WHERE c.owner_id=?
+        """, (task.project_id, self.owner_id)).fetchone()
+        if not controls or controls["emergency_stop"] or controls["project_stop"]:
+            raise Conflict("Execution is stopped by an emergency control")
+        if stored["deadline_at"] is not None and stored["deadline_at"] <= time.time():
+            raise Conflict("Task deadline has expired")
+        if stored["workflow_id"]:
+            workflow = self.conn.execute("""
+                SELECT status,deadline_at,tokens_used,token_budget,tool_calls,tool_budget
+                FROM workflows WHERE owner_id=? AND id=?
+            """, (self.owner_id, stored["workflow_id"])).fetchone()
+            queue = self.conn.execute("""
+                SELECT state,available_at FROM workflow_queue WHERE owner_id=? AND task_id=?
+            """, (self.owner_id, task_id)).fetchone()
+            if (not workflow or workflow["status"] not in ("queued", "running") or not queue
+                    or queue["state"] != "pending" or queue["available_at"] > time.time()):
+                raise Conflict("Workflow task is not queued for execution")
+            if workflow["deadline_at"] <= time.time():
+                raise Conflict("Workflow deadline has expired")
+            if workflow["tokens_used"] >= workflow["token_budget"] or stored["tokens_used"] >= stored["token_budget"]:
+                raise Conflict("Workflow token budget exhausted")
+            if task.tool:
+                if workflow["tool_calls"] >= workflow["tool_budget"]:
+                    raise Conflict("Workflow tool budget exhausted")
+                if not self.conn.execute("""
+                    UPDATE workflows SET tool_calls=tool_calls+1,updated_at=unixepoch()
+                    WHERE owner_id=? AND id=? AND tool_calls<tool_budget
+                """, (self.owner_id, stored["workflow_id"])).rowcount:
+                    raise Conflict("Workflow tool budget exhausted")
         if not task.assigned_to and task.approval_status == "not_required":
             task = self.assign(task_id, None)
         elif task.status == "pending" and self.conn.execute(
@@ -198,6 +255,17 @@ class Workforce(Owned):
                     task.assigned_to = alternate["name"]
                     tasks.update(task)
                     self.message(task_id, "Manager", task.assigned_to, "assignment", "Rebalanced: " + task.title)
+        if stored["workflow_id"]:
+            criteria = json.loads(stored["completion_criteria"])
+            if criteria:
+                task.description += "\n\nCompletion criteria:\n- " + "\n- ".join(criteria)
+            deliverables = json.loads(stored["deliverable_spec"])
+            if deliverables:
+                output_spec = [
+                    f"{item['name']} ({item['format']}): " + "; ".join(item.get("criteria", []))
+                    for item in deliverables
+                ]
+                task.description += "\n\nRequired deliverables and QA criteria:\n- " + "\n- ".join(output_spec)
         claim = tasks.claim(task_id)
         agent = self.agent(task.assigned_to)
         reviewer = self.agent("Reviewer") if task.review else None
@@ -251,6 +319,34 @@ class Workforce(Owned):
         """, (self.owner_id, claim.task.id if claim else None, claim.run_id if claim else None,
               agent, info.get("provider"), info.get("model"), info["outcome"], info["duration_ms"],
               info.get("input_tokens", 0), info.get("output_tokens", 0), info.get("estimated", False)))
+        if claim:
+            input_tokens = int(info.get("input_tokens") or 0)
+            output_tokens = int(info.get("output_tokens") or 0)
+            self.conn.execute("""
+                UPDATE tasks SET tokens_used=tokens_used+?
+                WHERE owner_id=? AND id=? AND run_id=?
+            """, (input_tokens + output_tokens, self.owner_id, claim.task.id, claim.run_id))
+            workflow = self.conn.execute("""
+                SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?
+            """, (self.owner_id, claim.task.id)).fetchone()
+            if workflow and workflow["workflow_id"]:
+                cost = 0
+                try:
+                    from decimal import Decimal
+                    in_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
+                    out_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+                    if in_rate.is_finite() and out_rate.is_finite():
+                        cost = int((in_rate * input_tokens + out_rate * output_tokens) * 1000)
+                except Exception:
+                    cost = 0
+                self.conn.execute("""
+                    UPDATE workflows SET tokens_used=tokens_used+?,cost_used_micros=cost_used_micros+?,
+                        updated_at=unixepoch() WHERE owner_id=? AND id=?
+                """, (input_tokens + output_tokens, cost, self.owner_id, workflow["workflow_id"]))
+                self.conn.execute("""
+                    UPDATE tasks SET cost_used_micros=cost_used_micros+?
+                    WHERE owner_id=? AND id=? AND run_id=?
+                """, (cost, self.owner_id, claim.task.id, claim.run_id))
 
     def profiles(self):
         metrics = {r["agent"].lower(): dict(r) for r in self.conn.execute("""

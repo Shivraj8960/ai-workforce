@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, model_validator
 from accounts import Input
 from database.tasks import Tasks
 from .store import Workforce
+from .workflow_api import router as workflow_router
 
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -154,12 +155,6 @@ def router(repository, current_customer):
         with repository(Workforce, customer, write=True) as workforce:
             return {"task": workforce.assign(task_id, body.assigned_to)}
 
-    @api.post("/tasks/{task_id}/{action}")
-    def control(task_id: str, action: Literal["pause", "resume", "cancel"], customer=current):
-        with repository(Workforce, customer, write=True) as workforce:
-            workforce.control(task_id, action)
-            return {"task": Tasks(workforce.conn, workforce.owner_id).get(task_id)}
-
     @api.get("/tasks/{task_id}/messages")
     def messages(task_id: str, customer=current):
         with repository(Workforce, customer) as workforce:
@@ -174,4 +169,11 @@ def router(repository, current_customer):
             """, (workforce.owner_id, task.id))
             return {"task": task, "arguments": args, "messages": [dict(r) for r in rows][::-1]}
 
+    @api.post("/tasks/{task_id}/{action}")
+    def control(task_id: str, action: Literal["pause", "resume", "cancel"], customer=current):
+        with repository(Workforce, customer, write=True) as workforce:
+            workforce.control(task_id, action)
+            return {"task": Tasks(workforce.conn, workforce.owner_id).get(task_id)}
+
+    api.include_router(workflow_router(repository, current_customer))
     return api
