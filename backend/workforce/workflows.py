@@ -53,6 +53,10 @@ class Workflows(Owned):
         value["progress"] = round(100 * counts["completed"] / counts["total"]) if counts["total"] else 0
         value["task_counts"] = dict(counts)
         value["approval_required"] = value["status"] in ("draft", "needs_clarification")
+        value["approval_expired"] = (
+            value["status"] == "approved"
+            and (not value["approved_until"] or value["approved_until"] <= int(time.time()))
+        )
         return value
 
     def create(self, objective, analysis, plan, *, project_id=None, parallelism=2,
@@ -221,8 +225,9 @@ class Workflows(Owned):
                 UPDATE tasks SET title=?,description=?,assigned_to=?,priority=?,dependencies=?,
                     review=?,tool=?,arguments=?,approval_status=?,control='active',status='pending',
                     result=NULL,provider=NULL,run_id=NULL,started_at=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,progress=0,phase='awaiting plan approval',available_at=unixepoch(),
-                    attempt_count=0,tokens_used=0,tool_invocations=0,checkpoint='{}',
+                    heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
+                    progress=0,phase='awaiting plan approval',available_at=unixepoch(),
+                    attempt_count=0,tokens_used=0,cost_used_micros=0,tool_invocations=0,checkpoint='{}',
                     completion_criteria=?,deliverable_spec=?
                 WHERE owner_id=? AND id=? AND workflow_id=? AND status IN ('pending','failed')
             """, (item.title, item.description, item.assigned_to, item.priority,
@@ -234,7 +239,7 @@ class Workflows(Owned):
         text = planning.plan_json(plan)
         self.conn.execute("""
             UPDATE workflows SET plan_json=?,version=version+1,status='draft',approved_digest=NULL,
-                approved_until=NULL,replans=replans+1,updated_at=unixepoch()
+                approved_until=NULL,replans=replans+1,completed_at=NULL,updated_at=unixepoch()
             WHERE owner_id=? AND id=? AND replans<max_replans AND status IN ('failed','paused')
         """, (text, self.owner_id, workflow_id))
         self.event(workflow_id, "workflow.replanned", {
@@ -309,7 +314,8 @@ class Workflows(Owned):
                     UPDATE tasks SET title=?,description=?,assigned_to=?,priority=?,dependencies=?,
                         review=?,tool=?,arguments=?,approval_status=?,control='active',status='pending',
                         result=NULL,provider=NULL,run_id=NULL,started_at=NULL,lease_until=NULL,
-                        heartbeat_at=NULL,progress=0,phase='approved',priority_rank=?,deadline_at=?,
+                        heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
+                        progress=0,phase='approved',priority_rank=?,deadline_at=?,
                         token_budget=?,retry_limit=?,cost_budget_micros=?,cost_used_micros=0,
                         completion_criteria=?,deliverable_spec=?,
                         available_at=unixepoch()
@@ -366,7 +372,7 @@ class Workflows(Owned):
         if row["deadline_at"] <= int(time.time()):
             raise Conflict("Workflow deadline has expired")
         tasks = self.conn.execute("""
-            SELECT id,available_at FROM tasks WHERE owner_id=? AND workflow_id=? ORDER BY rowid
+            SELECT id,status,available_at FROM tasks WHERE owner_id=? AND workflow_id=? ORDER BY rowid
         """, (self.owner_id, workflow_id)).fetchall()
         if not tasks or len(tasks) > planning.MAX_TASKS:
             raise Conflict("Workflow has no valid tasks")
@@ -395,7 +401,8 @@ class Workflows(Owned):
         if action == "pause":
             self.conn.execute("""
                 UPDATE tasks SET control='paused',status='pending',run_id=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,phase='paused',progress=0,
+                    heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
+                    phase='paused',progress=0,
                     approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
                                          ELSE approval_status END
                 WHERE owner_id=? AND workflow_id=? AND control='active' AND status IN ('pending','running')
@@ -418,7 +425,8 @@ class Workflows(Owned):
         else:
             self.conn.execute("""
                 UPDATE tasks SET control='cancelled',status='failed',run_id=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,phase='',progress=0,
+                    heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
+                    phase='',progress=0,
                     approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
                                          ELSE approval_status END
                 WHERE owner_id=? AND workflow_id=? AND control<>'cancelled'
@@ -465,7 +473,8 @@ class Workflows(Owned):
             row = self._row(workflow_id)
             self.conn.execute("""
                 UPDATE tasks SET control='cancelled',status='failed',run_id=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,phase='',progress=0,
+                    heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
+                    phase='',progress=0,
                     approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
                                          ELSE approval_status END
                 WHERE owner_id=? AND workflow_id=? AND control<>'cancelled'
@@ -539,34 +548,37 @@ class Workflows(Owned):
                 self.event(workflow_id, "task.retry", {"task_id": task_id, "attempt": queue["attempts"],
                                                        "delay_seconds": delay}, task_id)
                 return
-        blocked = self.conn.execute("""
-            SELECT t.id,t.assigned_to FROM tasks t JOIN workflow_queue q
-              ON q.owner_id=t.owner_id AND q.task_id=t.id
-            WHERE t.owner_id=? AND t.workflow_id=? AND t.status='pending' AND q.state='pending'
-              AND EXISTS (
-                SELECT 1 FROM task_dependencies d JOIN tasks p
-                  ON p.owner_id=d.owner_id AND p.id=d.depends_on
-                WHERE d.owner_id=t.owner_id AND d.task_id=t.id
-                  AND (p.status='failed' OR p.control='cancelled')
-              )
-        """, (self.owner_id, workflow_id)).fetchall()
-        for item in blocked:
-            reason = "Blocked because a required dependency failed."
-            self.conn.execute("""
-                UPDATE tasks SET status='failed',result=?,phase='',progress=100
-                WHERE owner_id=? AND id=? AND status='pending'
-            """, (json.dumps({"status": "failed", "result": reason, "recovery": "dependency_failed"}),
-                  self.owner_id, item["id"]))
-            self.conn.execute("""
-                UPDATE workflow_queue SET state='failed',last_error='dependency_failed',
-                    updated_at=unixepoch() WHERE owner_id=? AND task_id=?
-            """, (self.owner_id, item["id"]))
-            History(self.conn, self.owner_id).append(item["id"], {
-                "agent": item["assigned_to"], "status": "failed", "result": reason,
-                "recovery": "dependency_failed",
-            })
-            self.event(workflow_id, "task.blocked", {"task_id": item["id"],
-                                                     "reason": "dependency_failed"}, item["id"])
+        while True:
+            blocked = self.conn.execute("""
+                SELECT t.id,t.assigned_to FROM tasks t JOIN workflow_queue q
+                  ON q.owner_id=t.owner_id AND q.task_id=t.id
+                WHERE t.owner_id=? AND t.workflow_id=? AND t.status='pending' AND q.state='pending'
+                  AND EXISTS (
+                    SELECT 1 FROM task_dependencies d JOIN tasks p
+                      ON p.owner_id=d.owner_id AND p.id=d.depends_on
+                    WHERE d.owner_id=t.owner_id AND d.task_id=t.id
+                      AND (p.status='failed' OR p.control='cancelled')
+                  )
+            """, (self.owner_id, workflow_id)).fetchall()
+            if not blocked:
+                break
+            for item in blocked:
+                reason = "Blocked because a required dependency failed."
+                self.conn.execute("""
+                    UPDATE tasks SET status='failed',result=?,phase='',progress=100
+                    WHERE owner_id=? AND id=? AND status='pending'
+                """, (json.dumps({"status": "failed", "result": reason, "recovery": "dependency_failed"}),
+                      self.owner_id, item["id"]))
+                self.conn.execute("""
+                    UPDATE workflow_queue SET state='failed',last_error='dependency_failed',
+                        updated_at=unixepoch() WHERE owner_id=? AND task_id=?
+                """, (self.owner_id, item["id"]))
+                History(self.conn, self.owner_id).append(item["id"], {
+                    "agent": item["assigned_to"], "status": "failed", "result": reason,
+                    "recovery": "dependency_failed",
+                })
+                self.event(workflow_id, "task.blocked", {"task_id": item["id"],
+                                                         "reason": "dependency_failed"}, item["id"])
         summary = self.conn.execute("""
             SELECT count(*) total,
                 sum(t.status='completed') completed,
@@ -582,6 +594,8 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.completed", {"task_count": summary["total"]})
+            from knowledge import record_workflow_template
+            record_workflow_template(self.conn, self.owner_id, workflow_id)
         elif summary["failed"] and not summary["running"] and not summary["pending"]:
             self.conn.execute("""
                 UPDATE workflows SET status='failed',completed_at=unixepoch(),updated_at=unixepoch()

@@ -95,9 +95,12 @@ def router(database, current_customer):
     def delete(file_id: str, customer=current):
         with database().transaction() as conn:
             recheck(conn, customer)
-            if not conn.execute("DELETE FROM customer_files WHERE id=? AND owner_id=?",
-                                (file_id, customer["id"])).rowcount:
-                raise HTTPException(404, "File not found")
+            try:
+                if not conn.execute("DELETE FROM customer_files WHERE id=? AND owner_id=?",
+                                    (file_id, customer["id"])).rowcount:
+                    raise HTTPException(404, "File not found")
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, "Delete the linked knowledge document before its source file") from None
             audit(conn, customer["id"], "file.deleted", file_id)
         return {"status": "deleted"}
 

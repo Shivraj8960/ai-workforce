@@ -42,6 +42,16 @@ const customerSession = (() => {
         "/auth/login", "/auth/register", "/auth/verify-email", "/auth/resend-verification",
         "/auth/forgot-password", "/auth/reset-password"
     ]);
+    const backgroundRoutes = new Set([
+        "/workforce/status", "/workflows", "/projects", "/knowledge/bases",
+        "/knowledge/memories", "/knowledge/usage", "/knowledge/settings"
+    ]);
+    function isBackgroundRoute(path) {
+        return backgroundRoutes.has(path)
+            || /^\/workflows\/WF-[a-f0-9]{32}$/.test(path)
+            || /^\/workflows\/WF-[a-f0-9]{32}\/(?:deliverables|events\/after\/[0-9]{1,18})$/.test(path)
+            || /^\/knowledge\/bases\/[a-f0-9]{32}(?:\/documents|\/permissions)?$/.test(path);
+    }
 
     function clear() {
         generation++;
@@ -145,7 +155,7 @@ const customerSession = (() => {
         // the tab lock while a dashboard is sitting unattended.
         const poll = options?.background === true;
         if (poll) {
-            if (path !== "/workforce/status" || options.method || options.body) throw new Error("Invalid poll.");
+            if (!isBackgroundRoute(path) || options.method || options.body) throw new Error("Invalid poll.");
             if (credentials.until - Date.now() < 60000 || rotating) return null;
         }
         const start = generation;
@@ -165,6 +175,38 @@ const customerSession = (() => {
         }
     }
 
+    async function download(path) {
+        if (!active() || !/^\/workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-[a-f0-9]{32}$/.test(path)) {
+            throw new Error(expired);
+        }
+        const start = generation;
+        if (credentials.until - Date.now() < 60000 || rotating) await rotate();
+        if (generation !== start) throw new Error(expired);
+        const access = credentials.access;
+        try {
+            const response = await fetch(new URL(buildApiUrl(path)), {
+                method: "GET", headers: { Authorization: "Bearer " + access },
+                credentials: "omit", redirect: "error", cache: "no-store",
+                referrerPolicy: "no-referrer"
+            });
+            if (!response.ok) {
+                const data = await response.json().catch(() => null);
+                const detail = data?.detail;
+                const error = new Error(typeof detail === "string" ? detail : `Request failed (${response.status}).`);
+                error.status = response.status;
+                throw error;
+            }
+            if (generation !== start || !active()) throw new Error(expired);
+            const blob = await response.blob();
+            if (generation !== start || !active()) throw new Error(expired);
+            touch();
+            return blob;
+        } catch (error) {
+            if (error.status === 401 && generation === start && access === credentials?.access) expire();
+            throw error;
+        }
+    }
+
     async function logout(all = false) {
         const start = generation;
         let message = "Signed out.";
@@ -180,7 +222,7 @@ const customerSession = (() => {
         }
     }
 
-    return { request, submit, logout, clear, active };
+    return { request, download, submit, logout, clear, active };
 })();
 
 const api = customerSession.request;

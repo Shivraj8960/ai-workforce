@@ -76,7 +76,9 @@ class BodyLimit:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = api_path(scope)
-        limit = 2 * 1024**2 if path == "/files" else 256 * 1024
+        limit = 2 * 1024**2 if (
+            path == "/files" or path.startswith("/knowledge/bases/") and path.endswith("/documents")
+        ) else 256 * 1024
         if path.startswith(("/auth/", "/admin/")):
             limit = 16 * 1024
         lengths = [v for k, v in scope["headers"] if k == b"content-length"]

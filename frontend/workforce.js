@@ -20,6 +20,33 @@ function renderWorkforce(agentOnly = false) {
         </section>
         ${agentOnly ? "" : `
         <section class="card wf-gap">
+            <div class="card-header"><div><h2>Autonomous objective</h2>
+                <span class="task-meta">Review and approve the generated plan before execution begins.</span></div></div>
+            <form class="wf-form" id="wfObjectiveForm">
+                <label>Objective<input name="objective" maxlength="8000" required
+                    placeholder="Research, analyze, and prepare a reviewed market report"></label>
+                <div class="wf-form-grid">
+                    <label>Token budget<input name="token_budget" type="number" min="1" max="1000000" value="50000"></label>
+                    <label>Parallel tasks<input name="parallelism" type="number" min="1" max="6" value="2"></label>
+                    <label>Maximum replans<input name="max_replans" type="number" min="0" max="5" value="2"></label>
+                    <label>Deadline (seconds)<input name="deadline_seconds" type="number" min="60" max="604800" value="86400"></label>
+                    <label>Project<select name="project_id" id="wfObjectiveProject"><option value="">No project</option></select></label>
+                </div>
+                <button id="wfAnalyzeObjective">Analyze and create plan</button>
+                <span class="wf-message" id="wfObjectiveMessage" role="status" aria-live="polite"></span>
+            </form>
+            <div class="wf-buttons" id="wfEmergencyControls">
+                <button type="button" class="wf-secondary" data-wf-emergency="account-stop">Emergency stop all</button>
+                <button type="button" class="wf-secondary" data-wf-emergency="project-stop">Stop selected workflow project</button>
+                <button type="button" class="wf-secondary" data-wf-emergency="project-release">Release selected project stop (admin)</button>
+                <button type="button" class="wf-secondary" data-wf-emergency="account-release">Release account stop (admin)</button>
+                <span class="wf-message" id="wfEmergencyMessage" role="status" aria-live="polite"></span>
+            </div>
+            <div class="wf-agent-grid" id="wfAutonomousList"></div>
+            <div id="wfAutonomousDetail"></div>
+        </section>`}
+        ${agentOnly ? "" : `
+        <section class="card wf-gap">
             <div class="card-header"><h2>Delegate a task</h2><span class="view">Dependencies and project context are shared automatically</span></div>
             <form class="wf-form" id="wfTaskForm">
                 <label>Title<input name="title" maxlength="200" required placeholder="Describe the deliverable"></label>
@@ -51,9 +78,102 @@ function renderWorkforce(agentOnly = false) {
     let timer;
     let authorizedProviders = [];
     let refreshing = false;
+    let selectedWorkflow = null;
+    let workflowCursor = 0;
     const current = () => main.querySelector("#wfAgents")?.isConnected && customerSession.active();
     const say = (element, text) => { if (element?.isConnected) element.textContent = text; };
     const fail = error => { if (error.status === 401) return; return error.message || "Request failed."; };
+    const loadAutonomous = async (background = false) => {
+        if (agentOnly || !current()) return;
+        try {
+            const options = background ? { background: true } : {};
+            const data = await api("/workflows", options);
+            if (!data) return;
+            if (!current()) return;
+            const list = document.getElementById("wfAutonomousList");
+            const workflows = data.workflows || [];
+            if (!selectedWorkflow || !workflows.some(item => item.id === selectedWorkflow)) {
+                selectedWorkflow = workflows[0]?.id || null;
+                workflowCursor = 0;
+            }
+            list.innerHTML = workflows.length ? workflows.map(item => `
+                <article class="wf-task">
+                    <div class="wf-task-top"><div><h3>${escapeHtml(item.objective)}</h3>
+                        <span class="task-meta">${escapeHtml(item.id)} · ${item.task_counts.total} tasks · ${item.progress}%</span></div>
+                        <span class="badge wf-state-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></div>
+                    <div class="wf-progress"><span style="width:${item.progress}%"></span></div>
+                    <button class="wf-secondary" data-wf-select="${escapeHtml(item.id)}">Review workflow</button>
+                </article>`).join("") : '<div class="task-meta">No autonomous plans yet.</div>';
+            const projectSelect = document.getElementById("wfObjectiveProject");
+            const existingProjects = await api("/projects", options);
+            if (!existingProjects) return;
+            if (!current()) return;
+            const projectId = projectSelect.value;
+            projectSelect.innerHTML = '<option value="">No project</option>' + existingProjects.projects.map(project =>
+                `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join("");
+            if (projectId && [...projectSelect.options].some(option => option.value === projectId)) {
+                projectSelect.value = projectId;
+            }
+            if (!selectedWorkflow) {
+                document.getElementById("wfAutonomousDetail").innerHTML = "";
+                return;
+            }
+            const id = selectedWorkflow;
+            const [detail, eventData, artifacts] = await Promise.all([
+                api(`/workflows/${encodeURIComponent(id)}`, options),
+                api(`/workflows/${encodeURIComponent(id)}/events/after/${workflowCursor}`, options),
+                api(`/workflows/${encodeURIComponent(id)}/deliverables`, options)
+            ]);
+            if (!detail || !eventData || !artifacts || !current() || selectedWorkflow !== id) return;
+            const item = detail.workflow;
+            const events = eventData.events || [];
+            if (events.length) workflowCursor = eventData.last_event_id;
+            const status = item.status;
+            const draft = status === "draft" || status === "needs_clarification";
+            const controls = [];
+            if (status === "draft") controls.push('<button data-wf-workflow-action="approve">Approve this exact plan</button>');
+            if (status === "approved" && item.approval_expired)
+                controls.push('<button data-wf-workflow-action="approve">Renew plan approval</button>');
+            if (status === "approved" && !item.approval_expired)
+                controls.push('<button data-wf-workflow-action="start">Start approved workflow</button>');
+            if (status === "queued" || status === "running") controls.push('<button class="wf-secondary" data-wf-workflow-action="pause">Pause</button>');
+            if (status === "paused") controls.push('<button data-wf-workflow-action="resume">Resume</button>');
+            if (["draft", "needs_clarification", "approved", "queued", "running", "paused"].includes(status))
+                controls.push('<button class="wf-secondary" data-wf-workflow-action="cancel">Cancel</button>');
+            if (["failed", "paused"].includes(status) && item.replans < item.max_replans)
+                controls.push('<button class="wf-secondary" data-wf-workflow-action="replan">Prepare bounded replan</button>');
+            const planText = escapeHtml(JSON.stringify(item.plan, null, 2));
+            const missing = (item.analysis.missing_information || []).map(text => `<li>${escapeHtml(text)}</li>`).join("");
+            const files = (artifacts.deliverables || []).map(file => `
+                <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
+                    ${file.accepted ? "QA accepted" : "pending review"} · SHA-256 ${escapeHtml(file.sha256)}
+                    <a href="#" data-wf-download="${escapeHtml(file.download)}"
+                       data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a></div>`).join("");
+            document.getElementById("wfAutonomousDetail").innerHTML = `
+                <article class="wf-task" data-wf-workflow="${escapeHtml(id)}">
+                    <div class="wf-task-top"><div><h3>Plan review · ${escapeHtml(status)}</h3>
+                        <span class="task-meta">${item.task_counts.completed} completed · ${item.task_counts.failed} failed ·
+                            ${item.task_counts.running} running · ${item.task_counts.pending} pending ·
+                            ${item.tokens_used}/${item.token_budget} tokens</span></div>
+                        <span class="badge wf-state-${escapeHtml(status)}">${item.progress}%</span></div>
+                    <div class="wf-progress"><span style="width:${item.progress}%"></span></div>
+                    ${missing ? `<p class="task-meta">Clarification needed:</p><ul>${missing}</ul>
+                        <form class="wf-form" id="wfClarifyForm"><label>Clarify the objective
+                            <textarea name="objective" maxlength="8000" required>${escapeHtml(item.objective)}</textarea></label>
+                            <button>Update analysis and plan</button></form>` : ""}
+                    <label class="wf-form">Reviewable plan JSON<textarea id="wfPlanJson" rows="14">${planText}</textarea></label>
+                    ${draft ? '<button class="wf-secondary" data-wf-save-plan>Save plan edits</button>' : ""}
+                    <div class="wf-buttons">${controls.join("")}</div>
+                    <h3>Deliverables</h3>${files || '<p class="task-meta">No artifacts published yet.</p>'}
+                    <h3>Recent execution events</h3>
+                    ${(events.slice(-12).reverse()).map(event => `<div class="wf-event"><b>${escapeHtml(event.kind)}</b>
+                        · ${escapeHtml(event.created_at)}<div>${escapeHtml(JSON.stringify(event.payload))}</div></div>`).join("") ||
+                        '<p class="task-meta">No new events.</p>'}
+                </article>`;
+        } catch (error) {
+            say(document.getElementById("wfObjectiveMessage"), fail(error));
+        }
+    };
     const display = async () => {
         if (refreshing) return;
         refreshing = true;
@@ -61,6 +181,19 @@ function renderWorkforce(agentOnly = false) {
             const data = await api("/workforce/status", { background: true });
             if (!current() || !data) return;
             const { agents, tasks, statistics, tools: toolCatalog } = data;
+            const emergencyMessage = document.getElementById("wfEmergencyMessage");
+            if (emergencyMessage && data.controls) {
+                const stoppedProjects = data.controls.stopped_projects || [];
+                emergencyMessage.textContent = data.controls.emergency_stop
+                    ? "Account-wide emergency stop is ACTIVE."
+                    : stoppedProjects.length
+                        ? `Project emergency stop active: ${stoppedProjects.map(item => item.name).join(", ")}.`
+                        : "Execution controls are clear.";
+                const accountStop = document.querySelector('[data-wf-emergency="account-stop"]');
+                const accountRelease = document.querySelector('[data-wf-emergency="account-release"]');
+                if (accountStop) accountStop.disabled = data.controls.emergency_stop;
+                if (accountRelease) accountRelease.disabled = !data.controls.emergency_stop;
+            }
             authorizedProviders = data.providers || [];
             document.getElementById("wfConnection").textContent = "Session connected · refreshed live";
             for (const [id, value] of Object.entries({
@@ -81,7 +214,7 @@ function renderWorkforce(agentOnly = false) {
             if (oldActivity && [...activitySelect.options].some(o => o.value === oldActivity)) activitySelect.value = oldActivity;
             const projectSelect = document.getElementById("wfProject");
             const depSelect = document.getElementById("wfDependencies");
-            const projects = projectSelect ? await api("/projects") : null;
+            const projects = projectSelect ? await api("/projects", { background: true }) : null;
             if (!current()) return;
             if (projectSelect && projects) {
                 const selected = projectSelect.value;
@@ -146,7 +279,8 @@ function renderWorkforce(agentOnly = false) {
                         ${task.state === "assigned" && task.approval_status !== "awaiting_approval" ?
                             '<button class="wf-secondary" data-wf-task-action="execute">Run this task</button>' : ""}
                         <button class="wf-secondary" data-wf-messages>View handoffs and history</button>
-                    </div></article>`).join("") : '<div class="task-meta">No tasks yet. Delegate a task above.</div>';
+                </div></article>`).join("") : '<div class="task-meta">No tasks yet. Delegate a task above.</div>';
+            await loadAutonomous(true);
             const select = document.getElementById("wfActivityAgent");
             if (select && !display.activityBound) {
                 display.activityBound = true;
@@ -227,6 +361,27 @@ function renderWorkforce(agentOnly = false) {
         } catch (error) { say(document.getElementById("wfMessage"), fail(error)); }
         finally { if (button.isConnected) button.disabled = false; }
     });
+    document.getElementById("wfObjectiveForm")?.addEventListener("submit", async event => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const body = Object.fromEntries(new FormData(form));
+        for (const key of ["token_budget", "parallelism", "max_replans", "deadline_seconds"])
+            body[key] = Number(body[key]);
+        body.project_id ||= null;
+        const button = document.getElementById("wfAnalyzeObjective");
+        button.disabled = true;
+        try {
+            const result = await api("/workflows/analyze", { method: "POST", body });
+            selectedWorkflow = result.workflow.id;
+            workflowCursor = 0;
+            say(document.getElementById("wfObjectiveMessage"),
+                result.workflow.status === "needs_clarification"
+                    ? "Plan created; clarify the missing objective before approval."
+                    : "Review the plan, edit if needed, and explicitly approve it.");
+            await loadAutonomous();
+        } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
+        finally { if (button.isConnected) button.disabled = false; }
+    });
     document.getElementById("wfAssignee")?.addEventListener("change", () => display());
     document.getElementById("wfProject")?.addEventListener("change", () => display());
     document.getElementById("wfTool")?.addEventListener("change", event =>
@@ -294,6 +449,70 @@ function renderWorkforce(agentOnly = false) {
             }
             await display();
         } catch (error) { say(document.getElementById("wfRunMessage"), fail(error)); }
+    });
+    document.getElementById("wfAutonomousList")?.addEventListener("click", async event => {
+        const button = event.target.closest("[data-wf-select]");
+        if (!button) return;
+        selectedWorkflow = button.dataset.wfSelect;
+        workflowCursor = 0;
+        await loadAutonomous();
+    });
+    document.getElementById("wfAutonomousDetail")?.addEventListener("submit", async event => {
+        if (event.target.id !== "wfClarifyForm") return;
+        event.preventDefault();
+        const id = selectedWorkflow;
+        try {
+            await api(`/workflows/${encodeURIComponent(id)}/objective`, {
+                method: "PUT", body: { objective: new FormData(event.target).get("objective") }
+            });
+            workflowCursor = 0;
+            await loadAutonomous();
+        } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
+    });
+    document.getElementById("wfAutonomousDetail")?.addEventListener("click", async event => {
+        const detail = document.getElementById("wfAutonomousDetail");
+        const link = event.target.closest("[data-wf-download]");
+        const action = event.target.closest("[data-wf-workflow-action]")?.dataset.wfWorkflowAction;
+        try {
+            if (link) {
+                event.preventDefault();
+                const blob = await customerSession.download(link.dataset.wfDownload);
+                const url = URL.createObjectURL(blob);
+                const anchor = document.createElement("a");
+                anchor.href = url;
+                anchor.download = link.dataset.wfName || "deliverable";
+                anchor.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                return;
+            } else if (event.target.closest("[data-wf-save-plan]")) {
+                let plan;
+                try { plan = JSON.parse(detail.querySelector("#wfPlanJson").value); }
+                catch { say(document.getElementById("wfObjectiveMessage"), "Plan must be valid JSON."); return; }
+                await api(`/workflows/${encodeURIComponent(selectedWorkflow)}/plan`, { method: "PUT", body: plan });
+                say(document.getElementById("wfObjectiveMessage"), "Plan edits saved. Approval is still required.");
+            } else if (action) {
+                await api(`/workflows/${encodeURIComponent(selectedWorkflow)}/${action}`, { method: "POST" });
+                say(document.getElementById("wfObjectiveMessage"),
+                    action === "start" ? "Workflow queued for bounded execution." : `Workflow ${action} request accepted.`);
+            } else if (event.target.closest("[data-wf-emergency]")) {
+                const kind = event.target.closest("[data-wf-emergency]").dataset.wfEmergency;
+                if (kind === "account-stop") {
+                    await api("/workforce/emergency-stop", { method: "POST", body: { active: true } });
+                } else if (kind === "account-release") {
+                    await api("/workforce/emergency-stop", { method: "POST", body: { active: false } });
+                } else {
+                    const currentWorkflow = selectedWorkflow
+                        ? (await api(`/workflows/${encodeURIComponent(selectedWorkflow)}`)).workflow : null;
+                    if (!currentWorkflow?.project_id) throw new Error("Select a workflow associated with a project.");
+                    await api(`/projects/${encodeURIComponent(currentWorkflow.project_id)}/emergency-stop`,
+                        { method: "POST", body: { active: kind === "project-stop" } });
+                }
+                say(document.getElementById("wfEmergencyMessage"), "Emergency control updated.");
+            } else {
+                return;
+            }
+            await loadAutonomous();
+        } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
     });
     display();
     timer = setInterval(() => { if (!current()) { clearInterval(timer); stop.abort(); return; } display(); }, 3000);

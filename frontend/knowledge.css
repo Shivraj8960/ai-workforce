@@ -1,0 +1,190 @@
+.km-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+}
+
+.km-tabs button,
+.km-actions button {
+    width: auto;
+    min-height: 38px;
+    padding: 9px 13px;
+}
+
+.km-tabs button.active {
+    background: #4356a8;
+}
+
+.km-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+    gap: 18px;
+}
+
+.km-panel {
+    min-width: 0;
+    padding: 18px;
+    margin: 10px 0;
+    border: 1px solid #263143;
+    border-radius: 12px;
+    background: #0d131d;
+}
+
+.km-panel h2,
+.km-panel h3 {
+    margin: 7px 0 14px;
+}
+
+.km-panel h2 {
+    font-size: 19px;
+}
+
+.km-panel h3 {
+    font-size: 15px;
+    color: #c2cce0;
+}
+
+.km-panel > label,
+.km-panel form > label {
+    display: block;
+    margin: 12px 0;
+    color: #b9c5d8;
+    font-size: 14px;
+}
+
+.km-panel input:not([type="checkbox"]):not([type="file"]),
+.km-panel textarea,
+.km-panel select {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin-top: 6px;
+    padding: 10px;
+    border: 1px solid #354359;
+    border-radius: 7px;
+    background: #111822;
+    color: #f4f7fb;
+}
+
+.km-panel input[type="file"] {
+    width: 100%;
+    margin: 10px 0;
+    color: #c7d2e5;
+}
+
+.km-panel textarea {
+    resize: vertical;
+    overflow-wrap: anywhere;
+}
+
+.km-panel .wf-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    line-height: 1.4;
+}
+
+.km-panel .wf-check input {
+    margin-top: 3px;
+}
+
+.km-list {
+    display: grid;
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.km-item {
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid #27364b;
+    border-radius: 9px;
+    background: #101722;
+}
+
+.km-item-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    overflow-wrap: anywhere;
+}
+
+.km-item .task-meta {
+    margin-top: 7px;
+    overflow-wrap: anywhere;
+}
+
+.km-item textarea {
+    margin-top: 8px;
+}
+
+.km-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.km-actions .danger {
+    background: #842b40;
+}
+
+.km-error {
+    margin-top: 10px;
+    color: #ff9ea9;
+    overflow-wrap: anywhere;
+}
+
+.km-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    color: #b9c5d8;
+    font-size: 12px;
+}
+
+.km-progress progress {
+    flex: 1;
+    height: 9px;
+    accent-color: #788df4;
+}
+
+.km-excerpt {
+    margin-top: 9px;
+    color: #e0e7f3;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+
+.km-inline {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.km-inline label {
+    flex: 1 1 260px;
+    color: #b9c5d8;
+}
+
+.km-inline input {
+    display: block;
+    width: 100%;
+    margin-top: 6px;
+    padding: 10px;
+    border: 1px solid #354359;
+    border-radius: 7px;
+    background: #111822;
+    color: #f4f7fb;
+}
+
+@media (max-width: 650px) {
+    .km-item-head {
+        flex-direction: column;
+    }
+}

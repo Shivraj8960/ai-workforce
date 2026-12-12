@@ -2,6 +2,7 @@ from agent_executor import execute_agent, generate_plan
 from research_report import build_research_task_plan
 import accounts
 import workspace
+from knowledge import router as knowledge_router
 from workforce import api as workforce_api
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
@@ -79,7 +80,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=browser_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -1289,6 +1290,7 @@ _agent_connections = AgentConnectionManager()
 app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
+app.include_router(knowledge_router(database, get_current_customer))
 
 
 

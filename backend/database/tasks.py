@@ -218,7 +218,7 @@ class Tasks(Owned):
         status = "completed" if execution["status"] == "completed" else "failed"
         if not self.conn.execute("""
             UPDATE tasks SET status=?, result=?, provider=?, run_id=NULL,progress=100,phase='',
-                lease_until=NULL,heartbeat_at=NULL,
+                lease_until=NULL,heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
                 approval_status=CASE WHEN approval_status='approved' AND ?='failed'
                     THEN 'awaiting_approval' ELSE approval_status END
             WHERE owner_id=? AND id=? AND status='running' AND run_id IS ?
@@ -281,4 +281,6 @@ def recover_interrupted(conn):
                         lease_token=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=unixepoch()
                     WHERE owner_id=? AND task_id=?
                 """, (row["owner_id"], row["id"]))
+            from workforce.workflows import Workflows
+            Workflows(conn, row["owner_id"]).reconcile(row["workflow_id"], row["id"])
     return len(rows)

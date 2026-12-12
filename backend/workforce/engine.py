@@ -6,6 +6,8 @@ import csv
 import hashlib
 import io
 import json
+import os
+import re
 import threading
 import uuid
 import zipfile
@@ -156,7 +158,9 @@ class Execution:
         deadline = min(self.deadline, time.monotonic() + agent["timeout_seconds"])
         for attempt in range(retries + 1):
             self.attempts += 1
-            token_limit, budget_error = self.resource_allowance(agent, description, context, tool)
+            token_limit, budget_error, reservation = self.resource_allowance(
+                agent, description, context, tool
+            )
             if budget_error:
                 return {"status": "failed", "result": budget_error,
                         "failure_analysis": {"failure_type": "resource_limit"}}
@@ -181,6 +185,14 @@ class Execution:
                     except Exception:
                         return {"status": "failed", "result": "Tool failed or unavailable."}
                     return {"status": "completed", "provider": "tool:" + tool, "result": result}
+                if review and not self.work.external_context_allowed:
+                    from knowledge import _llm_is_local
+                    if not _llm_is_local(agent):
+                        return {
+                            "status": "failed",
+                            "result": "External review was blocked because private-context sharing is not authorized.",
+                            "failure_analysis": {"failure_type": "external_context_not_authorized"},
+                        }
                 return self.invoke(agent["name"], self.task.title, description, context, {
                     "specialty": agent["specialty"], "provider": agent["provider"],
                     "timeout": max(0, deadline-time.monotonic()), "review": review,
@@ -196,11 +208,17 @@ class Execution:
                 result = {"status": "failed", "result": "Invalid agent output."}
             outcome = result.get("failure_analysis") or {}
             if not observed or (outcome.get("failure_type") == "timeout" and observed[-1]["outcome"] != "timeout"):
-                observed.append({"provider": result.get("provider"), "outcome": outcome.get("failure_type", result["status"]),
-                                 "duration_ms": int(1000*(time.monotonic()-start))})
+                observed.append({
+                    "provider": result.get("provider"), "outcome": outcome.get("failure_type", result["status"]),
+                    "duration_ms": int(1000*(time.monotonic()-start)),
+                    "input_tokens": reservation["input_tokens"] if reservation else 0,
+                    "output_tokens": reservation["output_tokens"] if reservation else 0,
+                    "estimated": True,
+                })
             with self.current(require_session=False) as repo:
                 for info in observed:
                     repo.call(agent["name"], info, self.claim)
+                repo.settle_budget(self.claim, reservation, observed)
                 if review:
                     repo.conn.execute("UPDATE agents SET last_state=? WHERE owner_id=? AND name='Reviewer'",
                                       (result["status"], self.owner))
@@ -214,48 +232,93 @@ class Execution:
     def resource_allowance(self, agent, description, context, tool):
         """Reserve a conservative input envelope and hard-cap provider output."""
         if tool:
-            return 1, None
-        with self.db.read() as conn:
+            return 1, None, None
+        with self.db.transaction() as conn:
             row = conn.execute("""
                 SELECT t.token_budget,t.tokens_used,t.cost_budget_micros task_cost_budget,
-                    t.cost_used_micros task_cost_used,t.workflow_id,
+                    t.cost_used_micros task_cost_used,t.reserved_tokens task_reserved_tokens,
+                    t.reserved_cost_micros task_reserved_cost,t.workflow_id,
                     w.token_budget workflow_budget,w.tokens_used workflow_used,
-                    w.cost_budget_micros workflow_cost_budget,w.cost_used_micros workflow_cost_used
+                    w.cost_budget_micros workflow_cost_budget,w.cost_used_micros workflow_cost_used,
+                    coalesce((SELECT sum(other.reserved_tokens) FROM tasks other
+                        WHERE other.owner_id=t.owner_id AND other.workflow_id=t.workflow_id),0)
+                        workflow_reserved_tokens,
+                    coalesce((SELECT sum(other.reserved_cost_micros) FROM tasks other
+                        WHERE other.owner_id=t.owner_id AND other.workflow_id=t.workflow_id),0)
+                        workflow_reserved_cost
                 FROM tasks t LEFT JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
-                WHERE t.owner_id=? AND t.id=? AND t.run_id=?
+                WHERE t.owner_id=? AND t.id=? AND t.run_id=? AND t.status='running'
             """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
-        if not row:
-            return 0, "Execution lease expired."
-        available = row["token_budget"] - row["tokens_used"]
-        if row["workflow_id"]:
-            available = min(available, row["workflow_budget"] - row["workflow_used"])
-        input_reserve = max(256, (len(description) + len(context) + len(agent["instructions"]) + 6000) // 3)
-        if available <= input_reserve:
-            return 0, "Execution token budget exhausted."
-        output_limit = min(2048, available - input_reserve)
-        if row["workflow_id"] and row["workflow_cost_budget"] is not None:
-            from decimal import Decimal, InvalidOperation, ROUND_CEILING
-            import os
-            try:
-                input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
-                output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
-                if not input_rate.is_finite() or not output_rate.is_finite() or input_rate < 0 or output_rate < 0:
-                    raise InvalidOperation
-                remaining_cost = row["workflow_cost_budget"] - row["workflow_cost_used"]
-                if row["task_cost_budget"] is not None:
-                    remaining_cost = min(
-                        remaining_cost, row["task_cost_budget"] - row["task_cost_used"]
+            if not row:
+                return 0, "Execution lease expired.", None
+            available = row["token_budget"] - row["tokens_used"] - row["task_reserved_tokens"]
+            if row["workflow_id"]:
+                available = min(
+                    available,
+                    row["workflow_budget"] - row["workflow_used"] - row["workflow_reserved_tokens"],
+                )
+            input_reserve = max(256, (
+                len(description) + len(context) + len(agent["instructions"]) + 2000
+            ) // 4)
+            if available <= input_reserve:
+                return 0, "Execution token budget exhausted.", None
+            output_limit = min(2048, available - input_reserve)
+            cost_budgeted = row["workflow_id"] and row["workflow_cost_budget"] is not None
+            reserve_cost = 0
+            if cost_budgeted:
+                from decimal import Decimal, InvalidOperation, ROUND_CEILING
+                try:
+                    input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
+                    output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+                    if (not input_rate.is_finite() or not output_rate.is_finite()
+                            or input_rate < 0 or output_rate < 0):
+                        raise InvalidOperation
+                    remaining_cost = (
+                        row["workflow_cost_budget"] - row["workflow_cost_used"]
+                        - row["workflow_reserved_cost"]
                     )
-                input_cost = int((input_rate * input_reserve * 1000).to_integral_value(rounding=ROUND_CEILING))
-                if remaining_cost < 0 or input_cost >= remaining_cost:
-                    return 0, "Execution cost budget exhausted."
-                if output_rate:
-                    output_limit = min(output_limit, max(
-                        1, int((Decimal(remaining_cost-input_cost) / (output_rate * 1000)).to_integral_value())
-                    ))
-            except (InvalidOperation, ValueError):
-                return 0, "Execution cost rates are unavailable; refusing a budgeted model call."
-        return output_limit, None
+                    if row["task_cost_budget"] is not None:
+                        remaining_cost = min(
+                            remaining_cost,
+                            row["task_cost_budget"] - row["task_cost_used"] - row["task_reserved_cost"],
+                        )
+                    input_cost = int((
+                        input_rate * input_reserve * 1000
+                    ).to_integral_value(rounding=ROUND_CEILING))
+                    if remaining_cost < input_cost:
+                        return 0, "Execution cost budget exhausted.", None
+                    if output_rate:
+                        max_output = int(
+                            Decimal(remaining_cost - input_cost) / (output_rate * 1000)
+                        )
+                        output_limit = min(output_limit, max_output)
+                    if output_limit < 1:
+                        return 0, "Execution cost budget exhausted.", None
+                    output_cost = int((
+                        output_rate * output_limit * 1000
+                    ).to_integral_value(rounding=ROUND_CEILING))
+                    reserve_cost = input_cost + output_cost
+                    if reserve_cost > remaining_cost:
+                        return 0, "Execution cost budget exhausted.", None
+                except (InvalidOperation, ValueError):
+                    return 0, "Execution cost rates are unavailable; refusing a budgeted model call.", None
+            reserved_tokens = input_reserve + output_limit
+            changed = conn.execute("""
+                UPDATE tasks SET reserved_tokens=reserved_tokens+?,
+                    reserved_cost_micros=reserved_cost_micros+?
+                WHERE owner_id=? AND id=? AND run_id=? AND status='running'
+                  AND tokens_used+reserved_tokens+?<=token_budget
+                  AND (cost_budget_micros IS NULL OR
+                       cost_used_micros+reserved_cost_micros+?<=cost_budget_micros)
+            """, (reserved_tokens, reserve_cost, self.owner, self.task.id, self.claim.run_id,
+                  reserved_tokens, reserve_cost)).rowcount
+            if changed != 1:
+                return 0, "Execution budget changed; retry after current work finishes.", None
+            return output_limit, None, {
+                "tokens": reserved_tokens, "cost_micros": reserve_cost,
+                "workflow_id": row["workflow_id"], "input_tokens": input_reserve,
+                "output_tokens": output_limit,
+            }
 
     def collaborate(self):
         author = self.work.profile
@@ -288,6 +351,17 @@ class Execution:
         with self.current(require_session=False) as repo:
             conn = repo.conn
             active = authorized(conn, self.customer)
+            if (output["status"] == "completed"
+                    and re.search(r"\[K[0-9]{1,3}\]", output["result"])):
+                from knowledge import store_citations
+                if not store_citations(
+                    conn, self.owner, self.task.id, output["result"], self.work.sources,
+                ):
+                    output = {
+                        "status": "failed",
+                        "result": "Output contained an unsupported source citation and was not accepted.",
+                        "failure_analysis": {"failure_type": "invalid_citation"},
+                    }
             if self.task.tool == "document" and output["status"] == "completed":
                 if not active:
                     output = {"status": "failed", "result": "Authorization expired before publication."}
@@ -409,6 +483,16 @@ class Execution:
             if published:
                 output["deliverables"] = published
             output.update(agent=self.task.assigned_to, attempts=max(1, self.attempts))
+            task_memory = conn.execute("""
+                SELECT id,title,project_id FROM tasks WHERE owner_id=? AND id=?
+            """, (self.owner, self.task.id)).fetchone()
+            review = output.get("review")
+            feedback = review.get("feedback") if isinstance(review, dict) else None
+            from knowledge import record_execution_memory
+            record_execution_memory(
+                conn, self.owner, dict(task_memory), self.task.assigned_to, output,
+                reviewer_feedback=feedback,
+            )
             task = Tasks(conn, self.owner).finish(self.task.id, self.claim.run_id, output)
             repo.message(self.task.id, self.task.assigned_to, "Manager", "result", output["result"], self.claim.run_id)
             if workflow_id and workflow_id["workflow_id"]:
@@ -421,8 +505,74 @@ class Execution:
                 workflows.reconcile(workflow_id["workflow_id"], self.task.id)
         return task, active
 
+    def hydrate_knowledge(self):
+        """Perform optional embedding I/O outside SQLite locks, then retrieve atomically."""
+        from knowledge import _llm_is_local, query_embedding, retrieve
+
+        query = self.task.title + "\n" + self.task.description
+        with self.db.read() as conn:
+            active = conn.execute("""
+                SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND run_id=?
+                    AND status='running' AND lease_until>unixepoch()
+            """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
+        if not active:
+            return
+
+        vector = query_embedding(
+            query, owner=self.owner,
+            external_authorized=self.work.external_context_allowed,
+        )
+        with self.db.transaction() as conn:
+            active = conn.execute("""
+                SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND run_id=?
+                    AND status='running' AND lease_until>unixepoch()
+            """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
+            if not active:
+                return
+            try:
+                knowledge = retrieve(
+                    conn, self.owner, query, project_id=self.task.project_id,
+                    agent=self.work.profile["name"], task_id=self.task.id,
+                    top_k=8, context_tokens=1800,
+                    provider_local=_llm_is_local(self.work.profile),
+                    external_authorized=self.work.external_context_allowed,
+                    query_embedding=vector,
+                )
+            except Exception:
+                knowledge = {
+                    "sources": [],
+                    "context": "Knowledge context was unavailable. "
+                    "Do not invent citations or claim documents were searched.",
+                }
+            if knowledge["context"]:
+                try:
+                    context = json.loads(self.work.context) if self.work.context else []
+                    if not isinstance(context, list):
+                        context = []
+                except (ValueError, TypeError):
+                    context = []
+                context.append({"knowledge_retrieval": knowledge["context"]})
+                self.work.context = json.dumps(context, ensure_ascii=False)[:30000]
+                self.work.sources = knowledge["sources"]
+                changed = conn.execute("""
+                    UPDATE agent_messages SET body=? WHERE id=(
+                        SELECT id FROM agent_messages WHERE owner_id=? AND task_id=? AND run_id=?
+                          AND sender='Manager' AND recipient=? AND kind='context'
+                        ORDER BY id DESC LIMIT 1
+                    )
+                """, (
+                    self.work.context[:8192], self.owner, self.task.id,
+                    self.claim.run_id, self.work.profile["name"],
+                )).rowcount
+                if not changed:
+                    Workforce(conn, self.owner).message(
+                        self.task.id, "Manager", self.work.profile["name"], "context",
+                        self.work.context[:8192], self.claim.run_id,
+                    )
+
     def execute(self):
         try:
+            self.hydrate_knowledge()
             output = self.collaborate()
             if self.work.profile["specialty"] == "researcher" and output["status"] == "completed":
                 # A generated citation is not authorization to contact a host.

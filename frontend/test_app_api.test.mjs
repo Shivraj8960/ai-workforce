@@ -64,6 +64,51 @@ test("public calls omit credentials; only the session supplies customer authoriz
     }
 });
 
+test("workflow dashboards may background-poll only allowlisted tenant read routes", async () => {
+    const requests = [];
+    const { api, customerSession } = tab(async (url, options) => {
+        requests.push({ path: url.pathname, options });
+        return Response.json(url.pathname === "/auth/login" ? session() : {});
+    });
+    await customerSession.submit("/auth/login", session());
+    const id = "WF-" + "a".repeat(32);
+    await api("/workflows", { background: true });
+    await api(`/workflows/${id}`, { background: true });
+    await api(`/workflows/${id}/events/after/18`, { background: true });
+    await api(`/workflows/${id}/deliverables`, { background: true });
+    await assert.rejects(api(`/workflows/${id}/start`, { background: true }));
+    await assert.rejects(api("/tasks", { background: true }));
+    assert.deepEqual(requests.slice(1).map(item => item.path), [
+        "/workflows", `/workflows/${id}`, `/workflows/${id}/events/after/18`,
+        `/workflows/${id}/deliverables`
+    ]);
+    assert.ok(requests.slice(1).every(item => item.options.method === "GET"));
+    assert.ok(requests.slice(1).every(item => item.options.headers.Authorization.startsWith("Bearer ")));
+});
+
+test("deliverable downloads require an allowlisted path and customer bearer session", async () => {
+    const requests = [];
+    const { customerSession } = tab(async (url, options) => {
+        requests.push({ url, options });
+        if (url.pathname === "/auth/login") return Response.json(session());
+        return new Response("reviewed report", { status: 200 });
+    });
+    await customerSession.submit("/auth/login", session());
+    const workflow = "WF-" + "b".repeat(32);
+    const deliverable = "DEL-" + "c".repeat(32);
+    const blob = await customerSession.download(`/workflows/${workflow}/deliverables/${deliverable}`);
+    assert.equal(await blob.text(), "reviewed report");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].url.pathname, `/workflows/${workflow}/deliverables/${deliverable}`);
+    assert.ok(requests[1].options.headers.Authorization.startsWith("Bearer "));
+    assert.equal(requests[1].options.credentials, "omit");
+    assert.equal(requests[1].options.redirect, "error");
+    assert.equal(requests[1].options.cache, "no-store");
+    await assert.rejects(customerSession.download(`/workflows/${workflow}/start`));
+    await assert.rejects(customerSession.download("https://other.invalid/file"));
+    assert.equal(requests.length, 2);
+});
+
 test("an old tab request cannot deliver private data or expire the next sign-in", async () => {
     let complete;
     const { api, customerSession, screens } = tab(async url => {

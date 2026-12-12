@@ -391,4 +391,5 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
 
 
 def plan_json(plan):
-    return json.dumps(plan.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    value = plan if isinstance(plan, Plan) else Plan.model_validate(plan)
+    return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))

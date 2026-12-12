@@ -5,7 +5,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import HTTPException
 
@@ -34,6 +34,8 @@ class Work:
     reviewer: dict | None
     context: str
     arguments: dict
+    sources: list = field(default_factory=list)
+    external_context_allowed: bool = False
 
 
 def text_result(raw):
@@ -168,7 +170,7 @@ class Workforce(Owned):
             }, row["run_id"])
         self.conn.execute("""
             UPDATE tasks SET control=?,status=?,run_id=NULL,phase='',progress=0,started_at=NULL,
-                lease_until=NULL,heartbeat_at=NULL,
+                lease_until=NULL,heartbeat_at=NULL,reserved_tokens=0,reserved_cost_micros=0,
                 approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval'
                     ELSE approval_status END
             WHERE owner_id=? AND id=?
@@ -181,9 +183,10 @@ class Workforce(Owned):
                     heartbeat_at=NULL,updated_at=unixepoch() WHERE owner_id=? AND task_id=?
             """, (queue_state, self.owner_id, task_id))
             from .workflows import Workflows
-            Workflows(self.conn, self.owner_id).event(
-                workflow_id, "task." + action, {"task_id": task_id}, task_id
-            )
+            workflows = Workflows(self.conn, self.owner_id)
+            workflows.event(workflow_id, "task." + action, {"task_id": task_id}, task_id)
+            if action == "cancel":
+                workflows.reconcile(workflow_id, task_id)
         self.record("task." + action, task_id)
         self.message(task_id, "Manager", row["assigned_to"] or "Queue", "control", action, row["run_id"])
 
@@ -200,8 +203,8 @@ class Workforce(Owned):
         tasks = Tasks(self.conn, self.owner_id)
         task = tasks.get(task_id)
         stored = self.conn.execute("""
-            SELECT workflow_id,deadline_at,token_budget,tokens_used,tool_invocations,
-                   completion_criteria
+            SELECT workflow_id,deadline_at,token_budget,tokens_used,reserved_tokens,tool_invocations,
+                   completion_criteria,deliverable_spec
             FROM tasks WHERE owner_id=? AND id=?
         """, (self.owner_id, task_id)).fetchone()
         controls = self.conn.execute("""
@@ -227,7 +230,12 @@ class Workforce(Owned):
                 raise Conflict("Workflow task is not queued for execution")
             if workflow["deadline_at"] <= time.time():
                 raise Conflict("Workflow deadline has expired")
-            if workflow["tokens_used"] >= workflow["token_budget"] or stored["tokens_used"] >= stored["token_budget"]:
+            workflow_reserved = self.conn.execute("""
+                SELECT coalesce(sum(reserved_tokens),0) FROM tasks
+                WHERE owner_id=? AND workflow_id=?
+            """, (self.owner_id, stored["workflow_id"])).fetchone()[0]
+            if (workflow["tokens_used"] + workflow_reserved >= workflow["token_budget"]
+                    or stored["tokens_used"] + stored["reserved_tokens"] >= stored["token_budget"]):
                 raise Conflict("Workflow token budget exhausted")
             if task.tool:
                 if workflow["tool_calls"] >= workflow["tool_budget"]:
@@ -280,18 +288,31 @@ class Workforce(Owned):
             if tools.REGISTRY[task.tool].approval and task.approval_status != "approved":
                 raise Conflict("Tool approval required")
         context = []
+        external_context_allowed = self.conn.execute("""
+            SELECT external_context_allowed FROM knowledge_settings WHERE owner_id=?
+        """, (self.owner_id,)).fetchone()
+        external_context_allowed = bool(
+            external_context_allowed and external_context_allowed["external_context_allowed"]
+        )
+        from knowledge import _llm_is_local
+        local_provider = _llm_is_local(agent)
+        include_private_context = local_provider or external_context_allowed
         if task.project_id:
             project = Projects(self.conn, self.owner_id).get(task.project_id)
-            context.append({"project": project["name"], "goal": project["goal"][:4000]})
-            recent = self.conn.execute("""
-                SELECT id,assigned_to,result FROM tasks WHERE owner_id=? AND project_id=? AND status='completed'
-                ORDER BY started_at DESC,rowid DESC LIMIT 4
-            """, (self.owner_id, task.project_id))
-            for row in recent:
-                if row["id"] not in task.dependencies:
-                    context.append({"task": row["id"], "agent": row["assigned_to"],
-                                    "summary": extract_handoff_context(text_result(row["result"]))[:1200]})
+            if include_private_context:
+                context.append({"project": project["name"], "goal": project["goal"][:4000]})
+                recent = self.conn.execute("""
+                    SELECT id,assigned_to,result FROM tasks
+                    WHERE owner_id=? AND project_id=? AND status='completed'
+                    ORDER BY started_at DESC,rowid DESC LIMIT 4
+                """, (self.owner_id, task.project_id))
+                for row in recent:
+                    if row["id"] not in task.dependencies:
+                        context.append({"task": row["id"], "agent": row["assigned_to"],
+                                        "summary": extract_handoff_context(text_result(row["result"]))[:1200]})
         for dep in claim.dependencies:
+            if not include_private_context:
+                continue
             handoff = extract_handoff_context(text_result(dep.result))[:4000]
             try:
                 evidence = json.loads(dep.result).get("source_validation")
@@ -302,15 +323,18 @@ class Workforce(Owned):
             self.message(task_id, dep.assigned_to or "Queue", agent["name"], "handoff",
                          f"{dep.id}: {handoff}", claim.run_id)
             context.append({"dependency": dep.id, "from": dep.assigned_to, "handoff": handoff})
-        memory = self.conn.execute("""
-            SELECT m.task_id,m.memory FROM agent_memory m JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
-            WHERE m.owner_id=? AND m.agent=? AND t.project_id IS ? ORDER BY m.id DESC LIMIT 5
-        """, (self.owner_id, agent["name"], task.project_id))
-        context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in memory)
+        if include_private_context:
+            memory = self.conn.execute("""
+                SELECT m.task_id,m.memory FROM agent_memory m
+                JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
+                WHERE m.owner_id=? AND m.agent=? AND t.project_id IS ?
+                ORDER BY m.id DESC LIMIT 5
+            """, (self.owner_id, agent["name"], task.project_id))
+            context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in memory)
         shared = json.dumps(context, ensure_ascii=False)[:30000] if context else ""
         if shared:
             self.message(task_id, "Manager", agent["name"], "context", shared, claim.run_id)
-        return Work(claim, agent, reviewer, shared, args)
+        return Work(claim, agent, reviewer, shared, args, [], external_context_allowed)
 
     def call(self, agent, info, claim=None):
         self.conn.execute("""
@@ -319,34 +343,57 @@ class Workforce(Owned):
         """, (self.owner_id, claim.task.id if claim else None, claim.run_id if claim else None,
               agent, info.get("provider"), info.get("model"), info["outcome"], info["duration_ms"],
               info.get("input_tokens", 0), info.get("output_tokens", 0), info.get("estimated", False)))
-        if claim:
-            input_tokens = int(info.get("input_tokens") or 0)
-            output_tokens = int(info.get("output_tokens") or 0)
+
+    def settle_budget(self, claim, reservation, observations):
+        """Replace a pre-call reservation with measured or conservative usage."""
+        if not claim or not reservation:
+            return
+        reported = all(
+            type(item.get("input_tokens")) is int and type(item.get("output_tokens")) is int
+            for item in observations
+        )
+        input_tokens = sum(item.get("input_tokens", 0) for item in observations)
+        output_tokens = sum(item.get("output_tokens", 0) for item in observations)
+        tokens = input_tokens + output_tokens
+        estimated = not reported or any(item.get("estimated") for item in observations)
+        if estimated:
+            tokens = max(tokens, reservation["tokens"])
+
+        cost = 0
+        cost_rates_available = False
+        try:
+            from decimal import Decimal, ROUND_CEILING
+            input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
+            output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+            if (input_rate.is_finite() and output_rate.is_finite()
+                    and input_rate >= 0 and output_rate >= 0):
+                cost_rates_available = True
+                cost = int((
+                    (input_rate * input_tokens + output_rate * output_tokens) * 1000
+                ).to_integral_value(rounding=ROUND_CEILING))
+        except Exception:
+            pass
+        if estimated or not cost_rates_available:
+            cost = max(cost, reservation["cost_micros"])
+
+        changed = self.conn.execute("""
+            UPDATE tasks SET tokens_used=tokens_used+?,
+                cost_used_micros=cost_used_micros+?,
+                reserved_tokens=reserved_tokens-?,
+                reserved_cost_micros=reserved_cost_micros-?
+            WHERE owner_id=? AND id=? AND run_id=? AND status='running'
+              AND reserved_tokens>=? AND reserved_cost_micros>=?
+        """, (tokens, cost, reservation["tokens"], reservation["cost_micros"],
+              self.owner_id, claim.task.id, claim.run_id,
+              reservation["tokens"], reservation["cost_micros"])).rowcount
+        if changed != 1:
+            raise Conflict("Execution budget reservation was lost")
+        if reservation["workflow_id"]:
             self.conn.execute("""
-                UPDATE tasks SET tokens_used=tokens_used+?
-                WHERE owner_id=? AND id=? AND run_id=?
-            """, (input_tokens + output_tokens, self.owner_id, claim.task.id, claim.run_id))
-            workflow = self.conn.execute("""
-                SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?
-            """, (self.owner_id, claim.task.id)).fetchone()
-            if workflow and workflow["workflow_id"]:
-                cost = 0
-                try:
-                    from decimal import Decimal
-                    in_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
-                    out_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
-                    if in_rate.is_finite() and out_rate.is_finite():
-                        cost = int((in_rate * input_tokens + out_rate * output_tokens) * 1000)
-                except Exception:
-                    cost = 0
-                self.conn.execute("""
-                    UPDATE workflows SET tokens_used=tokens_used+?,cost_used_micros=cost_used_micros+?,
-                        updated_at=unixepoch() WHERE owner_id=? AND id=?
-                """, (input_tokens + output_tokens, cost, self.owner_id, workflow["workflow_id"]))
-                self.conn.execute("""
-                    UPDATE tasks SET cost_used_micros=cost_used_micros+?
-                    WHERE owner_id=? AND id=? AND run_id=?
-                """, (cost, self.owner_id, claim.task.id, claim.run_id))
+                UPDATE workflows SET tokens_used=tokens_used+?,
+                    cost_used_micros=cost_used_micros+?,updated_at=unixepoch()
+                WHERE owner_id=? AND id=?
+            """, (tokens, cost, self.owner_id, reservation["workflow_id"]))
 
     def profiles(self):
         metrics = {r["agent"].lower(): dict(r) for r in self.conn.execute("""
@@ -381,7 +428,18 @@ class Workforce(Owned):
         tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
         agents = self.profiles()
         completed = sum(t["state"] == "completed" for t in tasks)
+        controls = self.conn.execute(
+            "SELECT emergency_stop FROM account_controls WHERE owner_id=?", (self.owner_id,)
+        ).fetchone()
+        project_stops = [
+            dict(row) for row in self.conn.execute("""
+                SELECT id,name,emergency_stop FROM projects
+                WHERE owner_id=? AND emergency_stop=1 ORDER BY name
+            """, (self.owner_id,))
+        ]
         return {"agents": agents, "tasks": tasks, "providers": providers.allowed(),
+                "controls": {"emergency_stop": bool(controls["emergency_stop"]) if controls else False,
+                             "stopped_projects": project_stops},
                 "tools": {k: {"approval": v.approval, "fields": list(v.inputs.model_fields)}
                           for k, v in tools.REGISTRY.items()},
                 "statistics": {"total": len(tasks), "completed": completed,

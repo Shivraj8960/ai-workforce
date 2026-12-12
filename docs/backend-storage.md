@@ -8,10 +8,16 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **4**. Revision 3 adds identity, sessions,
+The application schema is at revision **6**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
-4 adds persistent workforce profiles, task controls and progress, workflow
-state projections, inter-agent messages, and provider-call metrics. The
+4 adds persistent workforce profiles, task controls and progress, workforce
+state projections, inter-agent messages, and provider-call metrics. Revision 5
+adds tenant-owned autonomous plans, a durable workflow queue, approval
+digests, execution budgets and reservations, emergency controls, bounded event
+history, and QA-tracked deliverables. Revision 6 adds owner-scoped knowledge
+bases, explicit workforce and agent permissions, versioned document ingestion,
+SQLite FTS indexes, optional embeddings, durable indexing jobs, retained memory,
+retrieval audit events and source citations. The
 separate device/approval library format remains at revision 2. Older
 application databases need the offline procedure below. Previously issued
 stateless access tokens cannot be used with the new service. Existing customers
@@ -65,10 +71,42 @@ provisioning. Production `/` and API documentation require the service key.
 Customer routes require an active customer's session-bound bearer JWT. These
 include employees, projects, both planners, tasks and decisions, workforce, agent history/memory,
 computer actions/audit, pairing-code issuance, device listing and revocation.
+Autonomous workflow analysis, plan approval, execution control, event and
+deliverable routes also require the customer's bearer session and scope records
+by owner. Knowledge-base, document, memory, search, retention, usage and citation
+routes likewise require the customer session and owner-scoped records.
 The existing `/computer/agent/ws` protocol uses the dedicated device bearer
 credential and `agent_hello` (64 KiB limit, 10 s hello, 20/45 s heartbeat).
 Use TLS in production. Device tokens and pairing codes are stored as hashes;
 command approvals bind owner, category, action and payload fingerprint.
+
+## Autonomous workflows
+
+`POST /workflows/analyze` creates a bounded, editable draft. It does not start
+work. Provider-assisted planning is off by default and requires the explicit
+server setting `NEX_AI_PLAN_WITH_PROVIDER=true`; model output is schema-checked
+and falls back to a conservative rules-based plan. A customer must resolve
+clarification requests, review the plan, and approve its exact digest before
+`POST /workflows/{id}/start` can enqueue tasks. Typed tools continue to require
+their separate task-level approval.
+
+The single-process dispatcher claims ready tasks under SQLite's writer lock,
+does provider or tool I/O outside the transaction, and fences result
+publication by run ID. The worker resumes eligible interrupted work and marks
+exhausted work failed; it never replays a completed external action. Pause,
+resume, cancel, account/project emergency stops, deadlines, task/workflow
+parallelism, token/output limits, cost reservations, tool-call limits and
+bounded retries are enforced server-side. Replanning is limited by the
+customer's configured maximum and requires a fresh plan approval.
+
+Workflow events are available as authenticated reads and a resumable
+`text/event-stream`. Reviewed artifacts are stored in the customer's file
+space, limited to 1 MiB each, checked against their declared format and
+reviewer acceptance, and served through an owner-scoped authenticated download
+route with SHA-256 verification. Provider pricing is only budgeted when the
+server has configured finite, non-negative
+`NEX_AI_INPUT_COST_PER_1K_USD` and `NEX_AI_OUTPUT_COST_PER_1K_USD` rates; no
+pricing is inferred from browser input.
 
 ## Workforce providers
 
@@ -94,3 +132,36 @@ Provider credentials belong in the backend's secret manager/environment, never
 the browser or SQLite. External provider calls remain disabled unless an
 authorized provider and its credential are configured. Ollama is restricted to
 the local `127.0.0.1:11434` endpoint.
+
+## Knowledge, memory and embeddings
+
+Customer knowledge routes use the customer bearer session and scope every
+record to its owner. Knowledge bases may be private, project-scoped or explicitly
+shared with the workforce; agent restrictions and per-base read/external-provider
+permissions are enforced during retrieval. Uploads are limited to 1 MiB,
+extracted to bounded plain text, credential-like strings are redacted, and source
+material is treated as untrusted reference data. Public website ingestion pins
+and revalidates public addresses across redirects. Indexing uses the existing
+durable worker, with leases, bounded retries and restart recovery.
+
+Embeddings are optional. With no `NEX_EMBEDDING_PROVIDER`, SQLite FTS5 remains
+available and no embedding service is contacted. Supported settings are
+`NEX_EMBEDDING_PROVIDER` (`ollama`, `openai` or `compatible`),
+`NEX_EMBEDDING_MODEL`, and bounded `NEX_EMBEDDING_TIMEOUT` /
+`NEX_EMBEDDING_RETRIES`. `NEX_EMBEDDING_BASE_URL` selects the server-side
+endpoint; `OPENAI_API_KEY` or `NEX_EMBEDDING_API_KEY` supplies the applicable
+credential. Ollama embedding endpoints are restricted to loopback. External
+embedding requests require explicit account consent or explicit base/memory
+permission. Enabling external access for a base, memory, or principal requires
+the customer API's `confirm_external_sharing` flag; the dashboard also presents
+a confirmation prompt. Account-wide external-context consent is separately
+confirmed in privacy settings. Query vectors are computed outside SQLite transactions; retrieval
+and its audit record are published under an owner-scoped transaction.
+
+Memory records have owner, project, agent, visibility, provenance and retention
+scope. Customer-created memory can be edited or deleted; execution experience
+is stored privately or within its project and is not sent to external providers
+by default. Deleting a document or memory cascades to its chunks, embeddings,
+index jobs and citations. Expiration is applied by the existing worker. The
+authenticated dashboard provides knowledge-base/document management, search,
+memory controls, citation lookup, usage, retention and external-sharing consent.

@@ -9,4 +9,5 @@ pydantic
 dbus-next
 websockets>=17.0,<18.0
 httpx
+pypdf>=5,<7
 pytest

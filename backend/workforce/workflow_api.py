@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -71,7 +72,10 @@ def router(repository, current_customer):
         plan = planning.generate_plan(body.objective, analysis, names)
         with repository(Workforce, customer, write=True) as workforce:
             old = Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
-            planning.validate_plan(workforce.conn, workforce.owner_id, old, plan)
+            planning.validate_plan(
+                workforce.conn, workforce.owner_id,
+                {**old, "objective": body.objective}, plan,
+            )
             return {"workflow": Workflows(workforce.conn, workforce.owner_id).update_objective(
                 workflow_id, body.objective, analysis, plan
             )}
@@ -107,15 +111,18 @@ def router(repository, current_customer):
         with repository(Workforce, customer) as workforce:
             Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             rows = workforce.conn.execute("""
-                SELECT id,task_id,agent,format,content_type,size,sha256,criteria_json,
-                    accepted,created_at,file_id
-                FROM workflow_deliverables WHERE owner_id=? AND workflow_id=?
-                ORDER BY created_at,id
+                SELECT d.id,d.task_id,d.agent,d.format,d.content_type,d.size,d.sha256,
+                    d.criteria_json,d.qa_json,d.accepted,d.created_at,d.file_id,f.name
+                FROM workflow_deliverables d JOIN customer_files f
+                  ON f.owner_id=d.owner_id AND f.id=d.file_id
+                WHERE d.owner_id=? AND d.workflow_id=?
+                ORDER BY d.created_at,d.id
             """, (workforce.owner_id, workflow_id))
             result = []
             for row in rows:
                 item = dict(row)
                 item["criteria"] = json.loads(item.pop("criteria_json"))
+                item["qa"] = json.loads(item.pop("qa_json"))
                 item["download"] = f"/workflows/{workflow_id}/deliverables/{item['id']}"
                 item.pop("file_id", None)
                 result.append(item)
@@ -126,18 +133,18 @@ def router(repository, current_customer):
         with repository(Workforce, customer) as workforce:
             conn = workforce.conn
             row = conn.execute("""
-                SELECT d.file_id,d.sha256,f.name,f.content
+                SELECT d.file_id,d.sha256,d.size,f.name,f.content
                 FROM workflow_deliverables d JOIN customer_files f
                   ON f.owner_id=d.owner_id AND f.id=d.file_id
                 WHERE d.owner_id=? AND d.workflow_id=? AND d.id=?
             """, (customer["id"], workflow_id, deliverable_id)).fetchone()
         if not row:
             raise HTTPException(404, "Deliverable not found")
-        if hashlib.sha256(row["content"]).hexdigest() != row["sha256"]:
+        if (hashlib.sha256(row["content"]).hexdigest() != row["sha256"]
+                or len(row["content"]) != row["size"]):
             raise HTTPException(500, "Deliverable integrity check failed")
-        filename = row["name"].replace('"', "").replace("\r", "").replace("\n", "")
         return Response(row["content"], media_type="application/octet-stream",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(row["name"], safe=""),
                                  "Cache-Control": "no-store"})
 
     @api.get("/workflows/{workflow_id}/events")

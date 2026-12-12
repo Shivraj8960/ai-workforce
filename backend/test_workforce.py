@@ -35,6 +35,7 @@ def team(identity_env, monkeypatch):
             return response.json()
 
         request.client = client
+        request.auth = auth
         request.get = lambda path, **kwargs: request(path, method="GET", **kwargs)
         request.snapshot = lambda **kwargs: request.get("/workforce/status", **kwargs)
         request.job = lambda title, **kwargs: request("/tasks", {"title": title, **kwargs}, status=201)["task"]
@@ -49,6 +50,356 @@ def profile(team, name):
 def result(response):
     return json.loads(response["result"])["result"]
 
+
+def wait_for_workflow(team, workflow_id, status, timeout=6):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        workflow = team.get(f"/workflows/{workflow_id}")["workflow"]
+        if workflow["status"] == status:
+            return workflow
+        time.sleep(0.05)
+    if workflow["status"] != status:
+        with main.database().read() as conn:
+            tasks = [dict(row) for row in conn.execute("""
+                SELECT id,status,control,phase,approval_status,run_id,assigned_to,workflow_id
+                FROM tasks WHERE owner_id='a' AND workflow_id=?
+            """, (workflow_id,))]
+            queue = [dict(row) for row in conn.execute("""
+                SELECT task_id,state,available_at,attempts,last_error
+                FROM workflow_queue WHERE owner_id='a' AND workflow_id=?
+            """, (workflow_id,))]
+        assert workflow["status"] == status, {
+            "workflow": workflow, "tasks": tasks, "queue": queue,
+            "worker_alive": main._workflow_worker.thread.is_alive() if main._workflow_worker else False,
+        }
+    return workflow
+
+
+def fake_workflow_provider(prompt, **options):
+    observe = options.get("observe")
+    if observe:
+        observe({
+            "provider": "ollama", "model": "test-model", "outcome": "completed",
+            "duration_ms": 1, "input_tokens": 100, "output_tokens": 25, "estimated": False,
+        })
+    if "For this verification step" in prompt:
+        return {
+            "result": json.dumps({"verdict": "accept", "feedback": "Meets the stated criteria."}),
+            "provider": "ollama", "model": "test-model", "input_tokens": 20, "output_tokens": 10,
+        }
+    if "market report" in prompt.lower() or "requested deliverable" in prompt.lower():
+        return {
+            "result": "# Market report\n\nA concise reviewed report.\n\nNEXT AGENT CONTEXT\nFinal report ready.",
+            "provider": "ollama", "model": "test-model", "input_tokens": 100, "output_tokens": 40,
+        }
+    return {
+        "result": "Requirements and assumptions are documented.\n\nNEXT AGENT CONTEXT\nProceed to the report.",
+        "provider": "ollama", "model": "test-model", "input_tokens": 50, "output_tokens": 20,
+    }
+
+
+def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, monkeypatch):
+    monkeypatch.setattr(providers, "generate", fake_workflow_provider)
+    created = team("/workflows/analyze", {
+        "objective": "Write a market report for investors with competitive analysis",
+        "token_budget": 20000, "parallelism": 2, "max_replans": 2,
+        "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    workflow_id = created["id"]
+    assert created["status"] == "draft"
+    assert created["analysis"]["requirements"]
+    assert created["plan"]["tasks"]
+    assert team.get("/workflows")["workflows"][0]["id"] == workflow_id
+    assert team.get("/workflows", owner="b")["workflows"] == []
+    team.get(f"/workflows/{workflow_id}", owner="b", status=404)
+    assert team.snapshot()["tasks"] == []
+
+    invalid = json.loads(json.dumps(created["plan"]))
+    invalid["tasks"][0]["dependencies"] = [invalid["tasks"][0]["key"]]
+    team(f"/workflows/{workflow_id}/plan", invalid, method="PUT", status=422)
+    edited = json.loads(json.dumps(created["plan"]))
+    edited["tasks"][0]["title"] = "Confirm the report requirements"
+    team(f"/workflows/{workflow_id}/plan", edited, method="PUT")
+    approved = team(f"/workflows/{workflow_id}/approve")
+    assert approved["workflow"]["status"] == "approved"
+    queued = team(f"/workflows/{workflow_id}/start")
+    assert queued["workflow"]["status"] == "queued"
+
+    finished = wait_for_workflow(team, workflow_id, "completed")
+    assert finished["task_counts"]["completed"] == len(finished["plan"]["tasks"])
+    assert 0 < finished["tokens_used"] <= finished["token_budget"]
+    artifacts = team.get(f"/workflows/{workflow_id}/deliverables")["deliverables"]
+    assert len(artifacts) == 1
+    artifact = artifacts[0]
+    assert artifact["accepted"] == 1 and artifact["size"] > 0
+    assert artifact["qa"] and all(check["passed"] for check in artifact["qa"])
+    downloaded = team.client.get(artifact["download"], headers=team.auth["a"])
+    assert downloaded.status_code == 200
+    assert downloaded.content.startswith(b"# Market report")
+    other = team.client.get(artifact["download"], headers=team.auth["b"])
+    assert other.status_code == 404
+    team.get(f"/workflows/{workflow_id}/deliverables", owner="b", status=404)
+    events = team.get(f"/workflows/{workflow_id}/events/after/0")["events"]
+    assert any(item["kind"] == "workflow.completed" for item in events)
+    assert any(item["kind"] == "deliverable.created" for item in events)
+
+
+def test_autonomous_clarification_rebuilds_plan_and_requires_review(team):
+    created = team("/workflows/analyze", {
+        "objective": "Make this better",
+        "token_budget": 12000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    assert created["status"] == "needs_clarification"
+    team(f"/workflows/{created['id']}/approve", status=409)
+    clarified = team(f"/workflows/{created['id']}/objective", {
+        "objective": "Write a concise project report for the board audience",
+    }, method="PUT")["workflow"]
+    assert clarified["objective"] == "Write a concise project report for the board audience"
+    assert clarified["status"] == "draft"
+    assert clarified["version"] == created["version"] + 1
+    assert clarified["analysis"]["missing_information"] == []
+    assert team(f"/workflows/{created['id']}/approve")["workflow"]["status"] == "approved"
+
+
+def test_expired_plan_approval_can_be_renewed(team):
+    created = team("/workflows/analyze", {
+        "objective": "Write a short project report for the board",
+        "token_budget": 10000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    approved = team(f"/workflows/{created['id']}/approve")["workflow"]
+    with main.database().transaction() as conn:
+        conn.execute(
+            "UPDATE workflows SET approved_until=1 WHERE owner_id='a' AND id=?",
+            (created["id"],),
+        )
+    expired = team.get(f"/workflows/{created['id']}")["workflow"]
+    assert expired["approval_expired"]
+    renewed = team(f"/workflows/{created['id']}/approve")["workflow"]
+    assert not renewed["approval_expired"]
+    assert renewed["approved_until"] > 1
+    assert renewed["approved_digest"] == approved["approved_digest"]
+
+
+def test_autonomous_typed_tool_requires_separate_approval(team, monkeypatch):
+    monkeypatch.setattr(providers, "generate", fake_workflow_provider)
+    created = team("/workflows/analyze", {
+        "objective": "Build a calculation result for the customer",
+        "token_budget": 20000, "parallelism": 1, "max_replans": 1,
+        "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    plan = created["plan"]
+    executor_task = next(task for task in plan["tasks"] if task["assigned_to"] == "Executor")
+    executor_task["tool"] = "code"
+    executor_task["arguments"] = {"code": "6 * 7"}
+    executor_task["review"] = False
+    team(f"/workflows/{created['id']}/plan", plan, method="PUT")
+    team(f"/workflows/{created['id']}/approve")
+    team(f"/workflows/{created['id']}/start")
+
+    pending = team.get(f"/workflows/{created['id']}")["workflow"]
+    task_id = next(
+        task["id"] for task in team.snapshot()["tasks"]
+        if task["title"] == executor_task["title"]
+    )
+    assert pending["status"] in ("queued", "running")
+    for _ in range(100):
+        task = team.get(f"/tasks/{task_id}")
+        if task["approval_status"] == "awaiting_approval":
+            break
+        time.sleep(0.02)
+    assert task["approval_status"] == "awaiting_approval"
+    team(f"/tasks/{task_id}/approve")
+    finished = wait_for_workflow(team, created["id"], "completed")
+    assert finished["task_counts"]["completed"] == len(plan["tasks"])
+    assert result(team.get(f"/tasks/{task_id}")) == "42"
+
+
+def test_workflow_reserves_parallel_token_and_cost_budgets_and_releases_on_control(team, monkeypatch):
+    from workforce.engine import Execution
+    from workforce.worker import claim_next
+
+    monkeypatch.setenv("NEX_AI_INPUT_COST_PER_1K_USD", "0.01")
+    monkeypatch.setenv("NEX_AI_OUTPUT_COST_PER_1K_USD", "0.02")
+    created = team("/workflows/analyze", {
+        "objective": "Write a concise market report for investors",
+        "token_budget": 10000, "cost_budget_micros": 500000,
+        "parallelism": 2, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    plan = created["plan"]
+    assert len(plan["tasks"]) >= 2
+    plan["tasks"] = plan["tasks"][:2]
+    for task in plan["tasks"]:
+        task["dependencies"] = []
+        task["estimated_tokens"] = 4000
+        task["retry_limit"] = 0
+    plan["estimated_tokens"] = 8000
+    team(f"/workflows/{created['id']}/plan", plan, method="PUT")
+    team(f"/workflows/{created['id']}/approve")
+    main._workflow_worker.stop()
+    team(f"/workflows/{created['id']}/start")
+
+    claims = [claim_next(main.database()), claim_next(main.database())]
+    assert all(claims)
+    reservations = []
+    for owner, work in claims:
+        execution = Execution(main.database(), {"id": owner}, work, lambda *args: {}, lambda *_: False)
+        limit, error, reservation = execution.resource_allowance(
+            work.profile, work.claim.task.description, work.context, None
+        )
+        assert error is None and limit > 0
+        assert reservation["tokens"] <= 4000
+        assert reservation["cost_micros"] > 0
+        reservations.append(reservation)
+    with main.database().read() as conn:
+        usage = conn.execute("""
+            SELECT token_budget,tokens_used,
+                (SELECT coalesce(sum(reserved_tokens),0) FROM tasks
+                 WHERE owner_id='a' AND workflow_id=workflows.id) reserved_tokens,
+                cost_budget_micros,cost_used_micros,
+                (SELECT coalesce(sum(reserved_cost_micros),0) FROM tasks
+                 WHERE owner_id='a' AND workflow_id=workflows.id) reserved_cost
+            FROM workflows WHERE owner_id='a' AND id=?
+        """, (created["id"],)).fetchone()
+        assert usage["tokens_used"] + usage["reserved_tokens"] <= usage["token_budget"]
+        assert usage["cost_used_micros"] + usage["reserved_cost"] <= usage["cost_budget_micros"]
+        assert usage["reserved_tokens"] == sum(item["tokens"] for item in reservations)
+    paused = team(f"/workflows/{created['id']}/pause")["workflow"]
+    assert paused["status"] == "paused"
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT coalesce(sum(reserved_tokens),0)+coalesce(sum(reserved_cost_micros),0)
+            FROM tasks WHERE owner_id='a' AND workflow_id=?
+        """, (created["id"],)).fetchone()[0] == 0
+    assert team(f"/workflows/{created['id']}/resume")["workflow"]["status"] == "queued"
+    assert team(f"/workflows/{created['id']}/cancel")["workflow"]["status"] == "cancelled"
+
+
+def test_interrupted_workflow_recovery_exhaustion_reconciles_terminal_state(team):
+    from database.tasks import recover_interrupted
+    from workforce.worker import claim_next
+
+    created = team("/workflows/analyze", {
+        "objective": "Write a short project report for review",
+        "token_budget": 10000, "parallelism": 1, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    plan = created["plan"]
+    for task in plan["tasks"]:
+        task["retry_limit"] = 0
+    team(f"/workflows/{created['id']}/plan", plan, method="PUT")
+    team(f"/workflows/{created['id']}/approve")
+    main._workflow_worker.stop()
+    team(f"/workflows/{created['id']}/start")
+    assert claim_next(main.database())
+
+    with main.database().transaction() as conn:
+        assert recover_interrupted(conn) >= 1
+    workflow = team.get(f"/workflows/{created['id']}")["workflow"]
+    assert workflow["status"] == "failed"
+    with main.database().read() as conn:
+        tasks = conn.execute(
+            "SELECT status,reserved_tokens,reserved_cost_micros FROM tasks WHERE owner_id='a' AND workflow_id=?",
+            (created["id"],),
+        ).fetchall()
+        queue = conn.execute(
+            "SELECT state FROM workflow_queue WHERE owner_id='a' AND workflow_id=?",
+            (created["id"],),
+        ).fetchall()
+    assert tasks and all(item["status"] == "failed" for item in tasks)
+    assert all(item["reserved_tokens"] == 0 and item["reserved_cost_micros"] == 0 for item in tasks)
+    assert all(item["state"] == "failed" for item in queue)
+
+
+def test_replanning_is_bounded_and_requires_fresh_plan_approval(team):
+    main._workflow_worker.invoke = lambda *args: {
+        "status": "failed", "result": "Synthetic bounded failure.",
+    }
+    created = team("/workflows/analyze", {
+        "objective": "Write a concise report for project stakeholders",
+        "token_budget": 12000, "max_replans": 1, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    plan = created["plan"]
+    for task in plan["tasks"]:
+        task["retry_limit"] = 0
+    team(f"/workflows/{created['id']}/plan", plan, method="PUT")
+    team(f"/workflows/{created['id']}/approve")
+    team(f"/workflows/{created['id']}/start")
+    failed = wait_for_workflow(team, created["id"], "failed")
+    assert failed["task_counts"]["failed"] == len(plan["tasks"])
+
+    replanned = team(f"/workflows/{created['id']}/replan")["workflow"]
+    assert replanned["status"] == "draft"
+    assert replanned["replans"] == 1
+    assert replanned["task_counts"]["pending"] == len(plan["tasks"])
+    assert team(f"/workflows/{created['id']}/replan", status=409)
+    approved = team(f"/workflows/{created['id']}/approve")["workflow"]
+    assert approved["status"] == "approved"
+    assert approved["approved_digest"]
+    events = team.get(f"/workflows/{created['id']}/events/after/0")["events"]
+    assert any(item["kind"] == "workflow.replanned" for item in events)
+
+
+def test_project_emergency_stop_is_owner_scoped_and_does_not_stop_other_workflows(team):
+    project = team("/projects", {
+        "name": "Approved work", "goal": "Complete an approved project",
+    })["project"]["id"]
+    scoped = team("/workflows/analyze", {
+        "objective": "Write a project report for stakeholders",
+        "project_id": project, "token_budget": 10000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    unrelated = team("/workflows/analyze", {
+        "objective": "Write a separate report for the team",
+        "token_budget": 10000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    team(f"/workflows/{scoped['id']}/approve")
+    team(f"/workflows/{unrelated['id']}/approve")
+
+    stopped = team(f"/projects/{project}/emergency-stop", {"active": True})
+    assert stopped["active"] and stopped["stopped_workflows"] == 1
+    assert team.get(f"/workflows/{scoped['id']}")["workflow"]["status"] == "stopped"
+    assert team.get(f"/workflows/{unrelated['id']}")["workflow"]["status"] == "approved"
+    team(f"/projects/{project}/emergency-stop", {"active": True}, owner="b", status=404)
+    team(f"/projects/{project}/emergency-stop", {"active": False}, status=403)
+
+
+def test_account_emergency_stop_fences_inflight_provider_result(team, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_provider(prompt, **options):
+        started.set()
+        release.wait(3)
+        return {
+            "result": "Late result must not be published.",
+            "provider": "ollama", "input_tokens": 20, "output_tokens": 10,
+        }
+
+    monkeypatch.setattr(providers, "generate", blocked_provider)
+    created = team("/workflows/analyze", {
+        "objective": "Write a concise report for the project team",
+        "token_budget": 10000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    team(f"/workflows/{created['id']}/approve")
+    team(f"/workflows/{created['id']}/start")
+    try:
+        assert started.wait(3), "workflow worker did not reach the provider"
+        stopped = team("/workforce/emergency-stop", {"active": True})
+        assert stopped["stopped_workflows"] == 1
+    finally:
+        release.set()
+    workflow = wait_for_workflow(team, created["id"], "stopped")
+    assert workflow["task_counts"]["completed"] == 0
+    assert team.get(f"/workflows/{created['id']}/deliverables")["deliverables"] == []
+
+
+def test_workflow_emergency_stop_fences_approved_start(team):
+    created = team("/workflows/analyze", {
+        "objective": "Write a concise project report for review",
+        "token_budget": 12000, "deadline_seconds": 3600,
+    }, status=201)["workflow"]
+    team(f"/workflows/{created['id']}/approve")
+    stopped = team("/workforce/emergency-stop", {"active": True})
+    assert stopped["active"] and stopped["stopped_workflows"] == 1
+    team(f"/workflows/{created['id']}/start", status=409)
+    assert team.get(f"/workflows/{created['id']}")["workflow"]["status"] == "stopped"
 
 def test_profiles_settings_load_balancing_and_isolation(team, monkeypatch):
     team.get("/agents", owner=None, status=401)

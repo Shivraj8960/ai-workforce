@@ -42,10 +42,12 @@ ALTER TABLE tasks ADD COLUMN checkpoint TEXT NOT NULL DEFAULT '{}' CHECK(json_va
 ALTER TABLE tasks ADD COLUMN idempotency_key TEXT;
 ALTER TABLE tasks ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 20000 CHECK(token_budget BETWEEN 1 AND 200000);
 ALTER TABLE tasks ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0 CHECK(tokens_used>=0);
+ALTER TABLE tasks ADD COLUMN reserved_tokens INTEGER NOT NULL DEFAULT 0 CHECK(reserved_tokens>=0);
 ALTER TABLE tasks ADD COLUMN tool_invocations INTEGER NOT NULL DEFAULT 0 CHECK(tool_invocations>=0);
 ALTER TABLE tasks ADD COLUMN cost_budget_micros INTEGER
     CHECK(cost_budget_micros IS NULL OR cost_budget_micros BETWEEN 0 AND 1000000000);
 ALTER TABLE tasks ADD COLUMN cost_used_micros INTEGER NOT NULL DEFAULT 0 CHECK(cost_used_micros>=0);
+ALTER TABLE tasks ADD COLUMN reserved_cost_micros INTEGER NOT NULL DEFAULT 0 CHECK(reserved_cost_micros>=0);
 ALTER TABLE tasks ADD COLUMN retry_limit INTEGER NOT NULL DEFAULT 1 CHECK(retry_limit BETWEEN 0 AND 3);
 ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0);
 ALTER TABLE tasks ADD COLUMN completion_criteria TEXT NOT NULL DEFAULT '[]'

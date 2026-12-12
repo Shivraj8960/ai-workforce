@@ -9,6 +9,13 @@ from database.tasks import Tasks
 from .engine import Execution
 from .store import Workforce
 from .workflows import Workflows
+from knowledge import (
+    claim_knowledge_job,
+    claim_memory_job,
+    expire_knowledge,
+    process_knowledge_job,
+    process_memory_job,
+)
 
 
 def _bounded_setting(name, default, minimum, maximum):
@@ -53,7 +60,8 @@ def claim_next(db):
         for workflow in overdue:
             conn.execute("""
                 UPDATE tasks SET status='failed',run_id=NULL,lease_until=NULL,heartbeat_at=NULL,
-                    phase='deadline exceeded',progress=100,control='cancelled'
+                    phase='deadline exceeded',progress=100,control='cancelled',
+                    reserved_tokens=0,reserved_cost_micros=0
                 WHERE owner_id=? AND workflow_id=? AND status IN ('pending','running')
             """, (workflow["owner_id"], workflow["id"]))
             conn.execute("""
@@ -131,23 +139,62 @@ class WorkflowWorker:
     def _execute(self, owner, work):
         Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected).execute()
 
+    def _index_knowledge(self, job):
+        process_knowledge_job(self.db_factory, job)
+
+    def _index_memory(self, job):
+        process_memory_job(self.db_factory, job)
+
     def _run(self):
         futures = set()
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
+        prefer_knowledge = False
+        last_expiry_sweep = 0
         try:
             while not self.stop_event.is_set():
                 futures = {future for future in futures if not future.done()}
+                if time.monotonic() - last_expiry_sweep >= 60:
+                    try:
+                        expire_knowledge(self.db_factory)
+                    except Exception:
+                        pass
+                    last_expiry_sweep = time.monotonic()
                 dispatched = False
                 while len(futures) < self.concurrency and not self.stop_event.is_set():
+                    knowledge_job = None
+                    memory_job = None
+                    workflow = None
                     try:
-                        claimed = claim_next(self.db_factory())
+                        if prefer_knowledge:
+                            knowledge_job = claim_knowledge_job(self.db_factory)
+                            if not knowledge_job:
+                                memory_job = claim_memory_job(self.db_factory)
+                        if not knowledge_job:
+                            workflow = claim_next(self.db_factory()) if not memory_job else None
+                        if not workflow and not knowledge_job:
+                            if not memory_job:
+                                knowledge_job = claim_knowledge_job(self.db_factory)
+                            if not knowledge_job and not memory_job:
+                                memory_job = claim_memory_job(self.db_factory)
                     except Exception:
                         break
-                    if not claimed:
-                        break
-                    owner, work = claimed
-                    futures.add(executor.submit(self._execute, owner, work))
-                    dispatched = True
+                    if knowledge_job:
+                        futures.add(executor.submit(self._index_knowledge, knowledge_job))
+                        prefer_knowledge = False
+                        dispatched = True
+                        continue
+                    if memory_job:
+                        futures.add(executor.submit(self._index_memory, memory_job))
+                        prefer_knowledge = False
+                        dispatched = True
+                        continue
+                    if workflow:
+                        owner, work = workflow
+                        futures.add(executor.submit(self._execute, owner, work))
+                        prefer_knowledge = True
+                        dispatched = True
+                        continue
+                    break
                 if not dispatched:
                     self.stop_event.wait(0.2)
         finally:

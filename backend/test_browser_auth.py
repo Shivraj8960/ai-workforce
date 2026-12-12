@@ -23,7 +23,8 @@ def browser_origin(inbox, monkeypatch):
 
     async def application(scope, receive, send):
         if scope["type"] == "http" and scope["path"] in {
-            "/", "/session.js", "/account.js", "/app.js", "/workforce.js", "/workforce.css"
+            "/", "/session.js", "/account.js", "/app.js", "/workforce.js", "/workforce.css",
+            "/knowledge.js", "/knowledge.css",
         }:
             return await frontend(scope, receive, send)
         await main.app(scope, receive, send)
@@ -142,8 +143,14 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
         conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id='workflow-user'")
 
     previous_executor = main.execute_agent
+    previous_workflow_invoke = main._workflow_worker.invoke
 
     def invoke(agent, title, description, context, options):
+        if options.get("observe"):
+            options["observe"]({
+                "provider": "synthetic", "model": "browser-test", "outcome": "completed",
+                "duration_ms": 1, "input_tokens": 50, "output_tokens": 20, "estimated": False,
+            })
         if options["review"]:
             return {"status": "completed", "provider": "synthetic",
                     "result": '{"verdict":"accept","feedback":"Ready for delivery"}'}
@@ -151,6 +158,7 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
                 "result": f"Reviewed deliverable for {title}\nNEXT AGENT CONTEXT\nEvidence-backed handoff"}
 
     main.execute_agent = invoke
+    main._workflow_worker.invoke = invoke
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
@@ -212,10 +220,119 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             second.get_by_text("Cancel", exact=True).click()
             expect(second).to_contain_text("cancelled")
             expect(page.locator("#wfAvailable")).to_have_text("7")
+
+            objective = page.locator("#wfObjectiveForm")
+            objective.locator("[name=objective]").fill("Write a concise market report for investors")
+            objective.locator("#wfAnalyzeObjective").click()
+            detail = page.locator("#wfAutonomousDetail")
+            expect(detail).to_contain_text("Plan review · draft")
+            detail.locator('[data-wf-workflow-action="approve"]').click()
+            expect(detail).to_contain_text("Plan review · approved")
+            detail.locator('[data-wf-workflow-action="start"]').click()
+            expect(detail).to_contain_text("Plan review · completed", timeout=10000)
+            expect(detail).to_contain_text("QA accepted")
+            with page.expect_download() as download_event:
+                detail.get_by_text("Download", exact=True).click()
+            artifact_download = download_event.value
+            assert artifact_download.suggested_filename.endswith(".md")
+            assert "Reviewed deliverable" in Path(artifact_download.path()).read_text()
             assert not page.evaluate("localStorage.length || sessionStorage.length || document.cookie")
             browser.close()
     finally:
         main.execute_agent = previous_executor
+        main._workflow_worker.invoke = previous_workflow_invoke
+
+
+def test_knowledge_dashboard_indexes_searches_and_manages_memory(browser_origin, monkeypatch):
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("knowledge-user", "knowledge@test.invalid", digest)
+        conn.execute(
+            "UPDATE customers SET email_verified_at=unixepoch() WHERE id='knowledge-user'"
+        )
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+            args=["--disable-background-networking"],
+        )
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+        page.goto(browser_origin)
+        page.locator("#loginEmail").fill("knowledge@test.invalid")
+        page.locator("#loginPassword").fill(password)
+        page.locator("#loginButton").click()
+        expect(page.locator("#employeeCount")).to_have_text("6")
+
+        page.get_by_text("Knowledge", exact=True).click()
+        expect(page.get_by_role("heading", name="Knowledge & Memory")).to_be_visible()
+        base = page.locator("#kmCreateBase")
+        base.locator("[name=name]").fill("Browser evidence")
+        base.locator("[name=visibility]").select_option("shared")
+        base.locator("button").click()
+        expect(page.locator("#knowledgeMessage")).to_have_text("Knowledge base created.")
+
+        page.locator("#kmUpload").locator("[name=file]").set_input_files({
+            "name": "northstar.md",
+            "mimeType": "text/markdown",
+            "buffer": b"Northstar customer retention improved in the synthetic Q4 survey.",
+        })
+        page.locator("#kmUpload").locator("button").click()
+        expect(page.locator("#knowledgeMessage")).to_contain_text("queued")
+        expect(page.locator("#kmDocumentList .badge")).to_contain_text("indexed", timeout=15000)
+
+        page.get_by_role("button", name="Search & citations").click()
+        search = page.locator("#kmSearch")
+        search.locator("[name=query]").fill("Northstar customer retention")
+        search.locator("button").click()
+        expect(page.locator("#kmSearchResults")).to_contain_text("northstar.md")
+        expect(page.locator("#kmSearchResults")).to_contain_text("K1")
+
+        page.get_by_role("button", name="Agent memory").click()
+        memory = page.locator("#kmMemoryCreate")
+        memory.locator("[name=content]").fill("The customer prefers concise evidence summaries.")
+        memory.locator("[name=memory_type]").select_option("preference")
+        memory.locator("button").click()
+        expect(page.locator("#knowledgeMessage")).to_have_text("Memory saved.")
+        expect(page.locator("#kmMemoryList textarea")).to_have_value(
+            "The customer prefers concise evidence summaries."
+        )
+
+        page.get_by_role("button", name="Retention & privacy").click()
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.locator("#kmSettings [name=external_context_allowed]").check()
+        page.locator("#kmSettings button").click()
+        expect(page.locator("#knowledgeMessage")).to_have_text(
+            "Retention and privacy settings updated."
+        )
+
+        page.get_by_role("button", name="Agent memory").click()
+        page.locator("#kmMemoryList").get_by_role(
+            "button", name="Delete memory"
+        ).click()
+        expect(page.locator("#kmMemoryList")).to_contain_text(
+            "No memory matches this filter."
+        )
+
+        page.get_by_role("button", name="Knowledge bases").click()
+        page.locator("#kmDocumentList").get_by_role(
+            "button", name="Delete document"
+        ).click()
+        expect(page.locator("#kmDocumentList")).to_contain_text(
+            "No documents in this knowledge base."
+        )
+        page.get_by_role("button", name="Delete base").click()
+        expect(page.locator("#knowledgeWorkspace")).to_contain_text(
+            "Create or select a knowledge base"
+        )
+        assert not page.evaluate("localStorage.length || sessionStorage.length || document.cookie")
+        assert not errors
+        browser.close()
 
 
 def test_admin_console_requires_reauthentication_and_respects_role_changes(browser_origin):

@@ -9,6 +9,7 @@ SECURITY_ID = 0x4E455853
 REVISIONS = (
     "001_workforce.sql", "002_security.sql", "003_identity.sql",
     "004_workforce_engine.sql", "005_autonomous_workflows.sql",
+    "006_knowledge_memory.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -18,6 +19,13 @@ OWNED_TABLES = {
     3: ("sessions", "refresh_tokens", "account_tokens", "security_events", "customer_files", "api_usage"),
     4: ("agent_messages", "agent_calls"),
     5: ("workflows", "workflow_queue", "workflow_events", "workflow_deliverables", "account_controls"),
+    6: (
+        "knowledge_settings", "knowledge_bases", "knowledge_permissions",
+        "knowledge_documents", "knowledge_document_versions", "knowledge_jobs",
+        "knowledge_chunks", "knowledge_embeddings", "memory_records",
+        "memory_index_jobs", "memory_embeddings",
+        "retrieval_events", "source_citations",
+    ),
 }
 
 

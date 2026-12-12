@@ -296,7 +296,9 @@ async function createWorkforceGoal() {
                 } else if (item.textContent.trim() === "Agents") {
                     renderAgents();
                 } else if (item.textContent.trim() === "Memory") {
-                    renderMemory();
+                    renderKnowledgeDashboard("memories");
+                } else if (item.textContent.trim() === "Knowledge") {
+                    renderKnowledgeDashboard("documents");
                 } else if (item.textContent.trim() === "Execution") {
                     renderExecution();
                 } else if (item.textContent.trim() === "Customer Workspace") {
