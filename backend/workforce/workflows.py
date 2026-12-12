@@ -199,8 +199,6 @@ class Workflows(Owned):
                 if alternate:
                     item.assigned_to = alternate["name"]
                     changed = True
-        if not changed:
-            raise Conflict("No safe same-specialty alternative is available")
         key_to_id = {key: value["id"] for key, value in by_key.items()}
         self.conn.execute("""
             DELETE FROM workflow_queue WHERE owner_id=? AND workflow_id=?
@@ -241,7 +239,8 @@ class Workflows(Owned):
         """, (text, self.owner_id, workflow_id))
         self.event(workflow_id, "workflow.replanned", {
             "version": row["version"] + 1, "requires_customer_approval": True,
-            "successful_tasks_preserved": True, "replans_remaining": row["max_replans"] - row["replans"] - 1,
+            "successful_tasks_preserved": True, "assignment_changed": changed,
+            "replans_remaining": row["max_replans"] - row["replans"] - 1,
         })
         return self._row(workflow_id)
 
