@@ -41,6 +41,15 @@ jobs:
             backend/constraints.txt
             local_agent/requirements.txt
             local_agent/constraints.txt
+      - name: Create isolated Python 3.13 with bundled SQLite
+        # Jammy's system SQLite 3.37 predates unixepoch(). Use a standalone
+        # interpreter so even tests that clear the environment get the same SQLite.
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'EOF'
+          uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32
+          EOF
+          uv venv --managed-python --python 3.13 --seed "$RUNNER_TEMP/nex-python"
+          echo "$RUNNER_TEMP/nex-python/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -51,7 +60,13 @@ jobs:
           python -m pip install -r backend/requirements-test.txt -r local_agent/requirements.txt
           python -m pip install pip-audit
       - name: Verify dependency consistency
-        run: python -m pip check
+        run: |
+          python -m pip check
+          python - <<'PY'
+          import sqlite3
+          print(f"SQLite {sqlite3.sqlite_version}")
+          sqlite3.connect(":memory:").execute("SELECT unixepoch()").fetchone()
+          PY
       - name: Install isolated Chromium
         run: python -m playwright install --with-deps chromium
       - name: Smoke-test sandboxed Chromium
