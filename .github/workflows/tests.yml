@@ -1,7 +1,7 @@
 name: NEX AI Synthetic Regression
 'on':
   push:
-    branches: [master]
+    branches: [master, 'release/**']
   pull_request:
     branches: [master]
   workflow_dispatch:
