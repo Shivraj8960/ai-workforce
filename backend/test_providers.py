@@ -1,5 +1,6 @@
 """Exercise the real codecs with synthetic HTTPS responses and loopback HTTP."""
 
+import base64
 import io
 import json
 import secrets
@@ -18,22 +19,29 @@ class Response(io.BytesIO):
 
 @pytest.fixture
 def transport(monkeypatch):
+    providers.reset_health()
     calls = []
     responses = []
 
     class Connection:
-        def __init__(self, host, *, timeout):
+        def __init__(self, host, *args, timeout):
             self.host = host
             self.timeout = timeout
 
-        def request(self, method, path, body, headers):
+        def request(self, method, path, body=None, headers=None):
             # Retain only header names, never their values.
-            calls.append((self.host, self.timeout, method, path, json.loads(body), set(headers)))
+            calls.append((
+                self.host, self.timeout, method, path,
+                json.loads(body) if body else None, set(headers or {}),
+            ))
 
         def getresponse(self):
-            status, body = responses.pop(0)
+            item = responses.pop(0)
+            status, body = item[:2]
             response = Response(body)
             response.status = status
+            response.headers = item[2] if len(item) > 2 else {}
+            response.getheader = lambda name: response.headers.get(name)
             return response
 
         def close(self):
@@ -154,3 +162,118 @@ def test_ollama_loopback_stream(monkeypatch):
         finally:
             server.shutdown()
             worker.join(5)
+
+
+def test_structured_output_tools_and_image_payload(transport):
+    calls, responses = transport
+    responses.append((200, json.dumps({
+        "choices": [{
+            "message": {"content": "{\"ok\":true}"},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+    }).encode()))
+    structured = providers.generate("Return JSON", stream=False, response_format="json")
+    assert structured["result"] == '{"ok":true}'
+    assert calls[-1][4]["response_format"] == {"type": "json_object"}
+
+    responses.append((200, json.dumps({
+        "choices": [{
+            "message": {
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"query\":\"x\"}"},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+    }).encode()))
+    tool = providers.generate("Look up x", stream=False, tools=[{
+        "name": "lookup", "description": "Synthetic lookup",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    }])
+    assert tool["result"] == ""
+    assert tool["tool_calls"] == [{"id": "call_1", "name": "lookup", "arguments": {"query": "x"}}]
+    assert calls[-1][4]["tools"][0]["function"]["name"] == "lookup"
+
+    image = base64.b64encode(b"\x89PNG\r\n\x1a\nsynthetic").decode()
+    responses.append((200, b'{"choices":[{"message":{"content":"image received"},"finish_reason":"stop"}]}'))
+    vision = providers.generate(
+        "Describe this synthetic image", stream=False,
+        images=[{"media_type": "image/png", "data_base64": image}],
+    )
+    assert vision["result"] == "image received"
+    content = calls[-1][4]["messages"][0]["content"]
+    assert content[1]["image_url"]["url"].endswith(image)
+
+
+def test_invalid_tools_and_images_are_rejected_before_network(transport):
+    calls, _responses = transport
+    with pytest.raises(providers.ProviderError, match="invalid_request"):
+        providers.generate("x", tools=[{"name": "bad name"}])
+    with pytest.raises(providers.ProviderError, match="invalid_request"):
+        providers.generate("x", images=[{"media_type": "image/svg+xml", "data_base64": "PHN2Zz4="}])
+    assert calls == []
+
+
+def test_empty_customer_provider_allowlist_does_not_disable_operator_provider(
+    transport, monkeypatch,
+):
+    _calls, responses = transport
+    monkeypatch.setenv("NEX_AI_CUSTOMER_PROVIDERS_ENABLED", "false")
+    responses.append((200, b'{"choices":[{"message":{"content":"operator provider"}}]}'))
+    result = providers.generate(
+        "synthetic", stream=False, customer_providers=[],
+    )
+    assert result["result"] == "operator provider"
+    with pytest.raises(providers.ProviderError, match="configuration"):
+        providers.generate(
+            "synthetic", stream=False, customer_providers=["anthropic"],
+        )
+
+
+def test_retry_after_and_owner_scoped_circuit_breaker(transport, monkeypatch):
+    calls, responses = transport
+    delays = []
+    monkeypatch.setattr(providers.time, "sleep", delays.append)
+    responses.extend([
+        (429, b"private diagnostic", {"Retry-After": "2"}),
+        (200, b'{"choices":[{"message":{"content":"retry ok"},"finish_reason":"stop"}]}'),
+    ])
+    result = providers.generate(
+        "retry", stream=False, retry_budget=1, health_scope="tenant-a",
+    )
+    assert result["result"] == "retry ok" and delays == [2.0]
+    assert "private diagnostic" not in str(result)
+
+    responses.extend([(503, b"private diagnostic")] * 3)
+    for _ in range(3):
+        with pytest.raises(providers.ProviderError, match="temporary"):
+            providers.generate("fail", stream=False, health_scope="tenant-a")
+    before = len(calls)
+    with pytest.raises(providers.ProviderError, match="circuit_open"):
+        providers.generate("skip", stream=False, health_scope="tenant-a")
+    assert len(calls) == before
+    responses.append((200, b'{"choices":[{"message":{"content":"tenant b"},"finish_reason":"stop"}]}'))
+    assert providers.generate("independent", stream=False, health_scope="tenant-b")["result"] == "tenant b"
+
+
+def test_local_model_discovery_returns_identifiers_only(monkeypatch):
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.method = None
+
+        def request(self, method, path, headers=None):
+            self.method = (method, path)
+
+        def getresponse(self):
+            response = Response(b'{"models":[{"name":"llama3.2:3b"},{"name":"bad model"}]}')
+            response.status = 200
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(providers.http.client, "HTTPConnection", Connection)
+    assert providers.discover_models("ollama") == ["llama3.2:3b"]

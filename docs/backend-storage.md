@@ -8,7 +8,7 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **6**. Revision 3 adds identity, sessions,
+The application schema is at revision **10**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
 4 adds persistent workforce profiles, task controls and progress, workforce
 state projections, inter-agent messages, and provider-call metrics. Revision 5
@@ -17,8 +17,16 @@ digests, execution budgets and reservations, emergency controls, bounded event
 history, and QA-tracked deliverables. Revision 6 adds owner-scoped knowledge
 bases, explicit workforce and agent permissions, versioned document ingestion,
 SQLite FTS indexes, optional embeddings, durable indexing jobs, retained memory,
-retrieval audit events and source citations. The
-separate device/approval library format remains at revision 2. Older
+retrieval audit events and source citations. Revision 7 adds owner-scoped device
+capability snapshots, permission grants, connection events, immutable computer
+commands and checkpoints, browser session metadata, and durable automation
+audit events. Revision 8 adds tenant-scoped model preferences, encrypted
+provider credentials, model inventory, circuit breakers, response cache and
+evaluation records. Revision 9 adds plans, subscriptions, organization
+membership, invoices, refunds, credit journals, usage and notification records.
+Revision 10 adds an immutable, digest-only ledger for synthetic Stripe and
+Razorpay operation intents; its schema constraints record zero network attempts.
+The separate device/approval library format remains at revision 2. Older
 application databases need the offline procedure below. Previously issued
 stateless access tokens cannot be used with the new service. Existing customers
 keep their password hashes and sign-in eligibility; their addresses are not
@@ -30,6 +38,8 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
+Schema revision 10 was rehearsed against temporary synthetic databases only;
+no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
    workforce, device and approval paths. Keep each workspace separate. For
@@ -50,9 +60,9 @@ source, verified backups and previous application version are the rollback set.
    Resolve discrepancies offline under a separate data-handling decision;
    never infer ownership. No legacy data is automatically imported at startup.
 4. Before cutover, compare counts and exercise JWT login, project isolation,
-   dependencies, history, memory, device revocation and single-use approval
-   checks on an isolated copy. If validation fails, use the untouched old
-   version and source set or the verified rollback files. Selecting a candidate,
+    dependencies, history, memory, device revocation and single-use approval
+    checks on an isolated copy. If validation fails, use the untouched old
+    version and source set or the verified rollback files. Selecting a candidate,
    changing service configuration and restarting require separate authorization.
 5. For disaster recovery of a current-version database use
    `python -m database restore SNAPSHOT RECOVERED`. This invalidates outstanding
@@ -62,6 +72,10 @@ source, verified backups and previous application version are the rollback set.
    changes (including accounts and externally completed work) before service.
    Never replay external effects automatically. Startup records interrupted
    runs as failed; previously approved runs require a fresh decision.
+
+Do not run this procedure against a live database without a separate
+authorization. Revision changes remain offline, out-of-place operations; no
+startup code upgrades an existing database.
 
 ## API boundaries
 
@@ -132,6 +146,34 @@ Provider credentials belong in the backend's secret manager/environment, never
 the browser or SQLite. External provider calls remain disabled unless an
 authorized provider and its credential are configured. Ollama is restricted to
 the local `127.0.0.1:11434` endpoint.
+
+Startup rejects unsafe staging/production configuration before opening storage
+or starting workers. Use an absolute, isolated `NEX_DATABASE_PATH`, explicit
+HTTPS `NEX_PUBLIC_ORIGIN` and `NEX_CORS_ORIGINS`, matching
+`NEX_TRUSTED_HOSTS`, separate random `NEX_JWT_SECRET`, `NEX_API_KEY` and
+`NEX_RATE_LIMIT_SECRET`, a 32-byte base64 AI credential-encryption key, and
+verified SMTP/TLS settings. `NEX_WORKFLOW_CONCURRENCY`,
+`NEX_MAX_CONCURRENT_WORKFLOWS`, and `NEX_MAX_UPLOAD_BYTES` are bounded and
+validated at startup. Run `python nex_config.py --check` from `backend/` with
+the intended environment; it reports no secret values.
+
+`backend/verify_integrations.py` provides an operator-invoked provider model
+discovery or SMTP greeting/TLS/authentication probe. It makes no request unless
+`--confirm-network` is passed. Provider probing uses the configured provider
+endpoint and reports only a count; SMTP probing never sends a message. Review
+and separately authorize the target before using either probe. These checks do
+not activate billing or verify a real payment processor.
+
+Payment processing remains disabled in the application. Stripe and Razorpay
+test-mode transport classes implement checkout/order, refund, and cancellation
+requests, but billing routes do not register or invoke them. They accept only
+test-key prefixes; tests supply mocked HTTP responses, and no provider was
+contacted. Directly invoking a transport with its default HTTPS transport can
+contact the corresponding provider test API, so that requires separate
+authorization. The separate schema-10 intent ledger remains synthetic,
+digest-only, and structurally constrained to `not_submitted` with zero network
+attempts. `NEX_BILLING_LIVE_ENABLED=true` and
+`NEX_BILLING_PROVIDER=stripe|razorpay` are rejected at startup.
 
 ## Knowledge, memory and embeddings
 

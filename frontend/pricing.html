@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="nex-api-base-url" content="">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' http://localhost:8000 http://127.0.0.1:8000; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>NEX AI — Plans</title>
+    <link rel="stylesheet" href="app.css">
+</head>
+<body class="pricing-page">
+    <main class="pricing-main">
+        <header class="pricing-header">
+            <a class="brand" href="/" aria-label="NEX AI home">
+                <span class="brand-mark" aria-hidden="true">N</span>
+                <span>NEX AI<small>INTELLIGENCE WORKSPACE</small></span>
+            </a>
+            <a href="/">Sign in or create an account</a>
+        </header>
+        <section class="pricing-intro">
+            <div class="eyebrow">Plans and usage</div>
+            <h1>Clear plans for your AI workspace.</h1>
+            <p class="subtitle">Plan details are operator-configured. Online payment processing is not enabled on this public page.</p>
+        </section>
+        <section id="publicPlans" class="billing-plan-grid" aria-live="polite">
+            <p class="task-meta">Loading available plans…</p>
+        </section>
+        <p id="pricingMessage" class="feedback" role="status"></p>
+    </main>
+    <script src="session.js"></script>
+    <script src="pricing.js"></script>
+</body>
+</html>

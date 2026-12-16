@@ -26,8 +26,12 @@ def _bounded_setting(name, default, minimum, maximum):
     return max(minimum, min(maximum, value))
 
 
-def claim_next(db):
+def claim_next(db, max_concurrent_workflows=None):
     """Claim one ready row and its task in a single BEGIN IMMEDIATE transaction."""
+    workflow_limit = (
+        _bounded_setting("NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
+        if max_concurrent_workflows is None else max_concurrent_workflows
+    )
     now = int(time.time())
     with db.transaction() as conn:
         expired = conn.execute("""
@@ -104,7 +108,7 @@ def claim_next(db):
               AND (SELECT count(DISTINCT running.workflow_id) FROM workflow_queue running
                    WHERE running.owner_id=q.owner_id AND running.state='running') < ?
             ORDER BY t.priority_rank DESC,q.available_at,t.rowid LIMIT 1
-        """, (now, now, now, now, _bounded_setting("NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8))).fetchone()
+        """, (now, now, now, now, workflow_limit)).fetchone()
         if not row:
             return None
         workforce = Workforce(conn, row["owner_id"])
@@ -116,11 +120,19 @@ def claim_next(db):
 
 
 class WorkflowWorker:
-    def __init__(self, db_factory, invoke, connected, *, concurrency=None):
+    def __init__(
+        self, db_factory, invoke, connected, *, concurrency=None,
+        max_concurrent_workflows=None,
+    ):
         self.db_factory = db_factory
         self.invoke = invoke
         self.connected = connected
         self.concurrency = concurrency or _bounded_setting("NEX_WORKFLOW_CONCURRENCY", 4, 1, 12)
+        self.max_concurrent_workflows = (
+            max_concurrent_workflows
+            if max_concurrent_workflows is not None
+            else _bounded_setting("NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
+        )
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -170,7 +182,9 @@ class WorkflowWorker:
                             if not knowledge_job:
                                 memory_job = claim_memory_job(self.db_factory)
                         if not knowledge_job:
-                            workflow = claim_next(self.db_factory()) if not memory_job else None
+                            workflow = claim_next(
+                                self.db_factory(), self.max_concurrent_workflows,
+                            ) if not memory_job else None
                         if not workflow and not knowledge_job:
                             if not memory_job:
                                 knowledge_job = claim_knowledge_job(self.db_factory)

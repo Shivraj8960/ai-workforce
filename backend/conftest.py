@@ -3,6 +3,7 @@
 import os
 import secrets
 import socket
+import base64
 from email import policy
 from email.parser import BytesParser
 from queue import Queue
@@ -11,6 +12,36 @@ import pytest
 
 
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+_EXTERNAL_INTEGRATION_SETTINGS = (
+    "INCEPTION_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY", "GROQ_API_KEY", "NVIDIA_API_KEY",
+    "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY",
+    "NEX_AI_OPENAI_COMPAT_API_KEY", "NEX_AI_OPENAI_COMPAT_BASE_URL",
+    "NEX_AI_OPENAI_COMPAT_MODEL", "NEX_AI_PROVIDER", "NEX_AI_FALLBACKS",
+    "NEX_AI_PLAN_WITH_PROVIDER", "NEX_AI_CUSTOMER_PROVIDERS_ENABLED",
+    "OLLAMA_MODEL", "NEX_EMBEDDING_PROVIDER", "NEX_EMBEDDING_BASE_URL",
+    "NEX_EMBEDDING_API_KEY", "NEX_SMTP_HOST", "NEX_SMTP_PORT",
+    "NEX_SMTP_SECURITY", "NEX_SMTP_USER", "NEX_SMTP_PASSWORD",
+    "NEX_SMTP_FROM", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+    "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
+    "NEX_BILLING_WEBHOOK_SECRET",
+)
+for _setting in _EXTERNAL_INTEGRATION_SETTINGS:
+    os.environ.pop(_setting, None)
+os.environ.update({
+    "NEX_ENV": "testing",
+    "NEX_JWT_SECRET": "synthetic-test-jwt-secret-never-used-outside-tests-000000",
+    "NEX_API_KEY": "synthetic-test-service-key-never-used-outside-tests-000000",
+    "NEX_RATE_LIMIT_SECRET": "synthetic-test-rate-secret-never-used-outside-tests-000000",
+    "NEX_AI_CREDENTIAL_ENCRYPTION_KEY": base64.b64encode(
+        b"synthetic-model-key-material-32!"
+    ).decode("ascii"),
+    "NEX_AI_CREDENTIAL_ACTIVE_KEY_VERSION": "1",
+    "NEX_CORS_ORIGINS": "https://testserver,https://app.test.invalid",
+    "NEX_TRUSTED_HOSTS": "testserver,127.0.0.1,localhost,app.test.invalid",
+    "NEX_PUBLIC_ORIGIN": "https://app.test.invalid",
+    "NEX_BILLING_PROVIDER": "disabled",
+})
 
 
 @pytest.fixture(autouse=True)
@@ -29,8 +60,13 @@ def identity_env(monkeypatch):
     monkeypatch.setenv("NEX_REQUIRE_EMAIL_VERIFICATION", "true")
     for key in ("NEX_JWT_SECRET", "NEX_API_KEY", "NEX_RATE_LIMIT_SECRET"):
         monkeypatch.setenv(key, secrets.token_hex(32))
-    for key in ("NEX_SMTP_HOST", "NEX_SMTP_USER", "NEX_SMTP_PASSWORD", "NEX_PUBLIC_ORIGIN"):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NEX_SMTP_HOST", "smtp.synthetic.invalid")
+    monkeypatch.setenv("NEX_SMTP_PORT", "587")
+    monkeypatch.setenv("NEX_SMTP_SECURITY", "starttls")
+    monkeypatch.delenv("NEX_SMTP_USER", raising=False)
+    monkeypatch.delenv("NEX_SMTP_PASSWORD", raising=False)
+    monkeypatch.setenv("NEX_SMTP_FROM", "nex-test@test.invalid")
+    monkeypatch.setenv("NEX_PUBLIC_ORIGIN", "https://testserver")
 
 
 @pytest.fixture

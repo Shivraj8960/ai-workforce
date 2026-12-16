@@ -1,3 +1,6 @@
+-c constraints.txt
 -r requirements.txt
+pytest>=9.1,<10
 aiosmtpd>=1.4.6,<2
-playwright>=1.50,<2
+playwright>=1.65,<2
+httpx2>=2.13,<3

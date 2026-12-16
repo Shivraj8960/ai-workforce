@@ -35,6 +35,14 @@ BoundedText = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 class Objective(Input):
     objective: str = Field(min_length=1, max_length=8000)
     project_id: str | None = Field(default=None, min_length=1, max_length=128)
+    agent_names: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    attachment_ids: list[Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]] = Field(
+        default_factory=list, max_length=10,
+    )
+    planner_provider: str | None = Field(
+        default=None,
+        pattern=r"^(mercury|gemini|openai|anthropic|groq|nim|openrouter|ollama)$",
+    )
     parallelism: int = Field(default=2, ge=1, le=6)
     token_budget: int = Field(default=50000, ge=1, le=MAX_WORKFLOW_TOKENS)
     cost_budget_micros: int | None = Field(default=None, ge=0, le=1_000_000_000)
@@ -47,6 +55,14 @@ class Objective(Input):
         self.objective = self.objective.strip()
         if not self.objective:
             raise ValueError("Objective must not be blank")
+        if self.agent_names is not None:
+            cleaned = [name.strip() for name in self.agent_names]
+            if (any(not name or len(name) > 100 for name in cleaned)
+                    or len({name.casefold() for name in cleaned}) != len(cleaned)):
+                raise ValueError("Agent selection must contain unique workspace agents")
+            self.agent_names = cleaned
+        if len(set(self.attachment_ids)) != len(self.attachment_ids):
+            raise ValueError("Attachments must be unique")
         return self
 
 
@@ -267,7 +283,7 @@ def build_plan(objective, analysis, agent_names):
     )
 
 
-def generate_plan(objective, analysis, agent_names):
+def generate_plan(objective, analysis, agent_names, *, provider=None):
     """Use a server-opted-in model planner, with schema validation and safe fallback."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         analysis["planning_method"] = "bounded_rules"
@@ -293,7 +309,10 @@ def generate_plan(objective, analysis, agent_names):
         f"Objective data follows between markers.\\n<OBJECTIVE>\\n{objective}\\n</OBJECTIVE>"
     )
     try:
-        raw = providers.generate(prompt, stream=False, token_limit=2048)["result"]
+        options = {"stream": False, "token_limit": 2048}
+        if provider is not None:
+            options["provider"] = provider
+        raw = providers.generate(prompt, **options)["result"]
         candidate = Plan.model_validate(json.loads(raw))
         if candidate.objective.strip() != objective:
             raise ValueError("objective mismatch")

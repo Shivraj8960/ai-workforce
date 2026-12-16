@@ -10,45 +10,462 @@ async function loadDashboard() {
     if (!people) return;
     try {
         const health = await api("/health");
-
-        setText(
-            "backendStatus",
-            health.status === "healthy"
-                ? "Nex AI Online"
-                : "Backend Offline"
-        );
-
-        const dot = document.getElementById("statusDot");
-
-        if (dot) {
-            if (health.status === "healthy") {
-                dot.classList.add("online");
-            } else {
-                dot.classList.remove("online");
-            }
-        }
+        const connected = health.status === "healthy";
+        setText("backendStatus", connected ? "NEX AI connected" : "Backend offline");
+        setText("headerBackendStatus", connected ? "Workspace connected" : "Backend offline");
+        document.getElementById("statusDot")?.classList.toggle("online", connected);
+        document.getElementById("headerStatusDot")?.classList.toggle("online", connected);
 
         if (customerSession.active()) {
-            const workforce = await api("/workforce/status");
+            const [workforce, approvalResult] = await Promise.all([
+                api("/workforce/status"),
+                api("/workforce/approvals").catch(() => ({ approvals: [] })),
+            ]);
             if (!people.isConnected) return;
-            setText("employeeCount", workforce.agents.length);
+            setText("employeeCount", workforce.statistics.available);
             setText("taskCount", workforce.statistics.total);
             people.innerHTML = workforce.agents.map(agent => `
                 <div class="agent">
                     <div class="agent-icon">${escapeHtml(agent.name.charAt(0))}</div>
                     <div><div class="agent-name">${escapeHtml(agent.name)}</div>
-                    <div class="agent-status">${escapeHtml(agent.state)} · ${agent.workload} active</div></div>
+                    <div class="agent-status">${escapeHtml(agent.specialty)} · ${escapeHtml(agent.state)}</div></div>
                 </div>`).join("");
             loadTasks(workforce.tasks);
+            const approvals = Array.isArray(approvalResult.approvals) ? approvalResult.approvals : [];
+            setText("attentionCount", Number(workforce.statistics.failed || 0) + approvals.length);
+            setText("approvalCount", `${approvals.length} item${approvals.length === 1 ? "" : "s"}`);
+            renderCommandApprovals(approvals);
+            populateCommandTeam(workforce.agents, workforce.providers || [], workforce.planning_provider_enabled);
         }
     } catch (error) {
-        setText("backendStatus", "Backend Offline");
+        setText("backendStatus", "Workspace unavailable");
+        setText("headerBackendStatus", "Workspace unavailable");
+        document.getElementById("statusDot")?.classList.remove("online");
+        document.getElementById("headerStatusDot")?.classList.remove("online");
+        setText("commandApprovals", "Unable to load workspace approvals.");
+    }
+}
 
-        const dot = document.getElementById("statusDot");
-        if (dot) {
-            dot.classList.remove("online");
+function populateCommandTeam(agents, providers, plannerEnabled) {
+    const holder = document.getElementById("commandAgents");
+    if (holder) {
+        holder.innerHTML = agents.length
+            ? agents.map(agent => `<label title="${escapeHtml(agent.specialty)}">
+                <input type="checkbox" name="agent_names" value="${escapeHtml(agent.name)}">
+                <span>${escapeHtml(agent.name)}</span></label>`).join("")
+            : "<small>No specialists are available yet.</small>";
+    }
+    const select = document.getElementById("ccPlanner");
+    if (!select) return;
+    const oldValue = select.value;
+    select.innerHTML = `<option value="">Bounded default</option>${plannerEnabled
+        ? providers.map(provider => `<option value="${escapeHtml(provider)}">${escapeHtml(provider)}</option>`).join("")
+        : ""}`;
+    select.disabled = !plannerEnabled || providers.length === 0;
+    select.value = providers.includes(oldValue) && plannerEnabled ? oldValue : "";
+    select.title = plannerEnabled
+        ? "Optional provider-assisted planning; configured by workspace policy."
+        : "Provider-assisted planning is disabled by workspace policy.";
+}
+
+function renderCommandApprovals(approvals) {
+    const holder = document.getElementById("commandApprovals");
+    if (!holder) return;
+    holder.innerHTML = approvals.length
+        ? approvals.slice(0, 6).map(item => {
+            const plan = item.kind === "plan";
+            return `<div class="task">
+                <div class="task-top">
+                    <span class="task-name">${escapeHtml(plan ? item.objective : item.title)}</span>
+                    <span class="badge">${plan ? "Plan review" : "Tool approval"}</span>
+                </div>
+                <div class="task-meta">${escapeHtml(plan ? item.status : item.tool || "Typed tool request")}
+                    · ${escapeHtml(plan ? item.updated_at : item.project_id || "Waiting for your review")}</div>
+                <button type="button" class="agent-open" data-approval-open="${escapeHtml(item.id)}"
+                    data-approval-kind="${plan ? "plan" : "tool"}">${plan ? "Review plan" : "Open task"} →</button>
+            </div>`;
+        }).join("")
+        : '<div class="task-meta">Nothing is waiting for approval. Draft plans and sensitive actions remain paused until you review them.</div>';
+}
+
+function openNavigation(label) {
+    const item = [...document.querySelectorAll(".nav-item")]
+        .find(button => (button.dataset.view || button.textContent.trim()) === label);
+    item?.click();
+}
+
+const selectedCommandFileIds = new Set();
+let commandAttachmentGeneration = 0;
+
+function setTheme(theme) {
+    const light = theme === "light";
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+    const button = document.getElementById("themeToggle");
+    if (button) {
+        button.setAttribute("aria-label", `Switch to ${light ? "dark" : "light"} theme`);
+        button.title = `Switch to ${light ? "dark" : "light"} theme`;
+        button.innerHTML = `<span aria-hidden="true">${light ? "☼" : "◐"}</span>`;
+    }
+}
+
+function encodeFileBase64(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 32768) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+    }
+    return btoa(binary);
+}
+
+async function renderCommandAttachments() {
+    const holder = document.getElementById("ccAttachmentList");
+    const input = document.getElementById("ccAttachments");
+    if (!holder || !customerSession.active()) return;
+    const generation = ++commandAttachmentGeneration;
+    if (input && input.dataset.bound !== "true") {
+        input.dataset.bound = "true";
+        input.addEventListener("change", async () => {
+            const uploads = [...(input.files || [])];
+            input.value = "";
+            for (const file of uploads) {
+                if (file.size < 1 || file.size > 1048576) {
+                    setText("commandMessage", `${file.name}: files must be between 1 byte and 1 MiB.`);
+                    continue;
+                }
+                if (!/\.(txt|md|markdown|csv|json|py|js|ts|html|css|java|go|rs|sql|xml|yaml|yml|toml)$/i.test(file.name)) {
+                    setText("commandMessage", `${file.name}: choose a supported UTF-8 text file.`);
+                    continue;
+                }
+                try {
+                    const bytes = new Uint8Array(await file.arrayBuffer());
+                    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+                    if (text.includes("\0")) throw new Error("Binary content is not supported.");
+                    const result = await api("/files", {
+                        method: "POST",
+                        body: { name: file.name, content_base64: encodeFileBase64(bytes) },
+                    });
+                    if (selectedCommandFileIds.size < 10) selectedCommandFileIds.add(result.id);
+                    setText("commandMessage", `${file.name} uploaded to this workspace.`);
+                } catch (error) {
+                    setText("commandMessage", `${file.name}: ${error.message || "Upload failed."}`);
+                }
+            }
+            await renderCommandAttachments();
+        });
+    }
+    try {
+        const { files = [] } = await api("/files");
+        if (!holder.isConnected || generation !== commandAttachmentGeneration) return;
+        const selected = new Set(selectedCommandFileIds);
+        selectedCommandFileIds.clear();
+        for (const file of files) {
+            if (selected.has(file.id)) selectedCommandFileIds.add(file.id);
+        }
+        holder.innerHTML = files.length ? files.map(file => `
+            <label class="attachment-item" title="${escapeHtml(file.name)} · ${Number(file.size)} bytes">
+                <input type="checkbox" value="${escapeHtml(file.id)}"
+                    ${selectedCommandFileIds.has(file.id) ? "checked" : ""}>
+                <span>${escapeHtml(file.name)}</span>
+                <small>${Math.ceil(Number(file.size || 0) / 1024)} KB</small>
+            </label>`).join("") : '<span class="task-meta">No workspace files uploaded.</span>';
+        holder.querySelectorAll("input[type=checkbox]").forEach(checkbox => {
+            checkbox.addEventListener("change", () => {
+                if (checkbox.checked) selectedCommandFileIds.add(checkbox.value);
+                else selectedCommandFileIds.delete(checkbox.value);
+                if (selectedCommandFileIds.size > 10) {
+                    checkbox.checked = false;
+                    selectedCommandFileIds.delete(checkbox.value);
+                    setText("commandMessage", "A workflow can include up to 10 files.");
+                }
+            });
+        });
+    } catch (error) {
+        holder.textContent = error.message || "Workspace files are unavailable.";
+    }
+}
+
+function setupWorkspaceChrome() {
+    const app = document.querySelector(".app");
+    const themeButton = document.getElementById("themeToggle");
+    const sidebarButton = document.getElementById("sidebarToggle");
+    const searchDialog = document.getElementById("globalSearchDialog");
+    const searchForm = document.getElementById("globalSearchForm");
+    const searchInput = document.getElementById("globalSearchInput");
+    const searchResults = document.getElementById("globalSearchResults");
+    const notificationDialog = document.getElementById("notificationsDialog");
+    const notificationList = document.getElementById("notificationList");
+    const notificationCount = document.getElementById("notificationCount");
+    let ownerId = "";
+    let notificationItems = [];
+    let notificationTimer = null;
+    let notificationRequest = null;
+    let searchRequest = null;
+
+    setTheme(localStorage.getItem("nex-ai:theme") === "light" ? "light" : "dark");
+    if (localStorage.getItem("nex-ai:sidebar") === "collapsed") {
+        app.classList.add("sidebar-collapsed");
+        sidebarButton?.setAttribute("aria-expanded", "false");
+        sidebarButton?.setAttribute("aria-label", "Expand navigation");
+        if (sidebarButton?.lastElementChild) sidebarButton.lastElementChild.textContent = "Expand navigation";
+    }
+    themeButton?.addEventListener("click", () => {
+        const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+        setTheme(next);
+        localStorage.setItem("nex-ai:theme", next);
+    });
+    sidebarButton?.addEventListener("click", () => {
+        const collapsed = app.classList.toggle("sidebar-collapsed");
+        sidebarButton.setAttribute("aria-expanded", String(!collapsed));
+        sidebarButton.setAttribute("aria-label", `${collapsed ? "Expand" : "Collapse"} navigation`);
+        if (sidebarButton.lastElementChild) {
+            sidebarButton.lastElementChild.textContent = `${collapsed ? "Expand" : "Collapse"} navigation`;
+        }
+        localStorage.setItem("nex-ai:sidebar", collapsed ? "collapsed" : "expanded");
+    });
+
+    const openDialog = dialog => {
+        if (customerSession.active() && dialog && !dialog.open) dialog.showModal();
+    };
+    document.getElementById("globalSearchOpen")?.addEventListener("click", () => {
+        openDialog(searchDialog);
+        searchInput?.focus();
+    });
+    document.getElementById("notificationsOpen")?.addEventListener("click", () => {
+        openDialog(notificationDialog);
+        void refreshNotifications(false);
+    });
+    document.getElementById("profileSignOut")?.addEventListener("click", () => customerSession.logout());
+    document.querySelectorAll("[data-profile-view]").forEach(button => {
+        button.addEventListener("click", () => {
+            button.closest("details")?.removeAttribute("open");
+            openNavigation(button.dataset.profileView);
+        });
+    });
+    document.addEventListener("keydown", event => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+            event.preventDefault();
+            openDialog(searchDialog);
+            searchInput?.focus();
+        }
+        if (event.key === "Escape") {
+            document.querySelector(".profile-menu")?.removeAttribute("open");
+        }
+    });
+
+    const readNotificationIds = () => {
+        if (!ownerId) return new Set();
+        try {
+            return new Set(JSON.parse(localStorage.getItem(`nex-ai:notifications:${ownerId}`) || "[]"));
+        } catch {
+            return new Set();
+        }
+    };
+    const renderNotifications = () => {
+        const read = readNotificationIds();
+        const isRead = item => item.read || read.has(item.key);
+        const unread = notificationItems.filter(item => !isRead(item));
+        notificationCount.hidden = unread.length === 0;
+        notificationCount.textContent = unread.length > 99 ? "99+" : String(unread.length);
+        document.getElementById("notificationsOpen")?.setAttribute(
+            "aria-label", unread.length ? `${unread.length} unread notifications` : "Notifications",
+        );
+        if (!notificationList) return;
+        notificationList.innerHTML = notificationItems.length ? notificationItems.map(item => `
+            <button type="button" class="notification-item ${isRead(item) ? "" : "unread"}"
+                data-notification-view="${escapeHtml(item.view)}"
+                data-notification-id="${escapeHtml(item.id || "")}"
+                data-notification-query="${escapeHtml(item.query || "")}">
+                <strong>${escapeHtml(item.title)}</strong>
+                <span>${escapeHtml(item.detail)}</span>
+                <small>${escapeHtml(item.when || "Workspace update")} · ${isRead(item) ? "Read" : "Unread"}</small>
+            </button>`).join("") : '<div class="task-meta">No workflow or approval updates are available yet.</div>';
+    };
+    async function refreshNotifications(background = true) {
+        if (!customerSession.active()) return;
+        notificationRequest?.abort();
+        notificationRequest = new AbortController();
+        try {
+            if (!ownerId) {
+                const me = await api("/auth/me", { signal: notificationRequest.signal });
+                ownerId = me.id;
+                const profile = document.getElementById("profileMenuLabel");
+                if (profile) profile.textContent = me.email;
+                const avatar = document.querySelector(".profile-avatar");
+                if (avatar) avatar.textContent = String(me.email || "N").slice(0, 1).toUpperCase();
+            }
+            const options = background ? { background: true, signal: notificationRequest.signal } : {
+                signal: notificationRequest.signal,
+            };
+            const [approvalData, workflowData, commandData] = await Promise.all([
+                api("/workforce/approvals", options),
+                api("/workflows", options),
+                api("/computer/agent/commands", options),
+            ]);
+            if (!approvalData || !workflowData || !customerSession.active()) return;
+            const approvals = (approvalData.approvals || []).map(item => ({
+                key: `approval:${item.kind}:${item.id}:${item.status || item.approval_status || ""}`,
+                id: item.id,
+                view: item.kind === "plan" ? "Workforce" : "Approvals",
+                title: item.kind === "plan" ? "Workflow plan needs review" : "A tool action needs your approval",
+                detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.tool || "typed action"}`,
+                when: item.updated_at || "Approval pending",
+            }));
+            const workflows = (workflowData.workflows || [])
+                .filter(item => ["failed", "paused", "completed", "needs_clarification"].includes(item.status))
+                .slice(0, 20)
+                .map(item => ({
+                    key: `workflow:${item.id}:${item.status}:${item.updated_at}`,
+                    id: item.id,
+                    view: "Workforce",
+                    title: `Workflow ${item.status.replaceAll("_", " ")}`,
+                    detail: item.objective,
+                    when: item.updated_at,
+                }));
+            const deviceApprovals = (commandData.commands || [])
+                .filter(item => item.state === "awaiting_approval")
+                .map(item => ({
+                    key: `computer:${item.id}:${item.state}`,
+                    id: item.id,
+                    view: "Approvals",
+                    title: "Local Agent action needs approval",
+                    detail: `${item.action} · ${item.device_name || "paired device"}`,
+                    when: item.created_at,
+                }));
+            const billingData = await api("/billing/notifications", options)
+                .catch(() => ({ notifications: [] }));
+            const billing = (billingData.notifications || []).map(item => ({
+                key: `billing:${item.id}`,
+                id: item.id,
+                view: "Billing & Team",
+                title: item.title,
+                detail: item.detail,
+                when: item.created_at,
+                billing: true,
+                read: Boolean(item.read_at),
+            }));
+            notificationItems = [...approvals, ...deviceApprovals, ...workflows, ...billing].slice(0, 50);
+            renderNotifications();
+        } catch (error) {
+            if (error.name !== "AbortError" && notificationList?.isConnected) {
+                notificationList.textContent = error.message || "Notifications are unavailable.";
+            }
         }
     }
+    notificationList?.addEventListener("click", event => {
+        const item = event.target.closest("[data-notification-view]");
+        if (!item) return;
+        const found = notificationItems.find(value => value.id === item.dataset.notificationId);
+        if (!found) return;
+        if (found.billing) {
+            void api(`/billing/notifications/${encodeURIComponent(found.id)}/read`, { method: "POST" })
+                .catch(() => {});
+        }
+        const read = readNotificationIds();
+        read.add(found.key);
+        localStorage.setItem(`nex-ai:notifications:${ownerId}`, JSON.stringify([...read].slice(-100)));
+        renderNotifications();
+        notificationDialog.close();
+        if (found.id?.startsWith("WF-")) window.nexOpenWorkflowId = found.id;
+        openNavigation(found.view);
+    });
+    document.getElementById("notificationsMarkRead")?.addEventListener("click", () => {
+        if (!ownerId) return;
+        void api("/billing/notifications/read-all", { method: "POST" }).catch(() => {});
+        const read = readNotificationIds();
+        for (const item of notificationItems) read.add(item.key);
+        localStorage.setItem(`nex-ai:notifications:${ownerId}`, JSON.stringify([...read].slice(-100)));
+        renderNotifications();
+    });
+    searchForm?.addEventListener("submit", async event => {
+        event.preventDefault();
+        const query = searchInput.value.trim();
+        if (!query) return;
+        searchRequest?.abort();
+        searchRequest = new AbortController();
+        const { signal } = searchRequest;
+        searchResults.textContent = "Searching workspace data…";
+        try {
+            const [workforce, projects, workflows, evidence] = await Promise.all([
+                api("/workforce/status", { background: true, signal }),
+                api("/projects", { background: true, signal }),
+                api("/workflows", { background: true, signal }),
+                api("/knowledge/search", {
+                    method: "POST", signal,
+                    body: { query, top_k: 5, context_tokens: 600 },
+                }).catch(() => null),
+            ]);
+            if (signal.aborted || !searchResults.isConnected) return;
+            const term = query.toLocaleLowerCase();
+            const entries = [];
+            for (const project of projects?.projects || []) {
+                if (`${project.name} ${project.goal}`.toLocaleLowerCase().includes(term)) {
+                    entries.push({ type: "Project", title: project.name, detail: project.goal, view: "Customer Workspace" });
+                }
+            }
+            for (const task of workforce?.tasks || []) {
+                if (`${task.title} ${task.id} ${task.assigned_to || ""}`.toLocaleLowerCase().includes(term)) {
+                    entries.push({ type: "Task", title: task.title, detail: `${task.id} · ${task.state} · ${task.assigned_to || "Unassigned"}`, view: "Tasks" });
+                }
+            }
+            for (const agent of workforce?.agents || []) {
+                if (`${agent.name} ${agent.specialty} ${agent.goal}`.toLocaleLowerCase().includes(term)) {
+                    entries.push({ type: "Agent", title: agent.name, detail: `${agent.specialty} · ${agent.state}`, view: "Agents" });
+                }
+            }
+            for (const workflow of workflows?.workflows || []) {
+                if (`${workflow.objective} ${workflow.id} ${workflow.status}`.toLocaleLowerCase().includes(term)) {
+                    entries.push({ type: "Workflow", title: workflow.objective, detail: `${workflow.id} · ${workflow.status}`, view: "Workforce", id: workflow.id });
+                }
+            }
+            for (const source of evidence?.sources || []) {
+                entries.push({ type: "Knowledge source", title: source.name || source.citation_key || "Authorized source",
+                    detail: source.excerpt || source.source_uri || "Indexed workspace evidence", view: "Knowledge", query });
+            }
+            for (const memory of evidence?.memories || []) {
+                entries.push({ type: "Workspace memory", title: memory.memory_type || "Memory",
+                    detail: memory.excerpt || memory.content || "Authorized workspace memory", view: "Memory", query });
+            }
+            searchResults.innerHTML = entries.length ? entries.slice(0, 30).map(item => `
+                <button type="button" class="search-result" data-search-view="${escapeHtml(item.view)}"
+                    data-search-id="${escapeHtml(item.id || "")}" data-search-query="${escapeHtml(item.query || "")}">
+                    <strong>${escapeHtml(item.title)}</strong>
+                    <small>${escapeHtml(item.type)} · ${escapeHtml(item.detail)}</small>
+                </button>`).join("") : '<div class="task-meta">No matching projects, tasks, agents, workflows, or authorized knowledge were found.</div>';
+        } catch (error) {
+            if (error.name !== "AbortError") searchResults.textContent = error.message || "Search failed.";
+        }
+    });
+    searchResults?.addEventListener("click", event => {
+        const item = event.target.closest("[data-search-view]");
+        if (!item) return;
+        searchDialog.close();
+        if (item.dataset.searchId.startsWith("WF-")) window.nexOpenWorkflowId = item.dataset.searchId;
+        if (item.dataset.searchQuery) window.nexKnowledgeSearchQuery = item.dataset.searchQuery;
+        openNavigation(item.dataset.searchView);
+    });
+
+    window.addEventListener("nex-session", event => {
+        if (!event.detail?.active) {
+            clearInterval(notificationTimer);
+            notificationTimer = null;
+            notificationRequest?.abort();
+            searchRequest?.abort();
+            ownerId = "";
+            notificationItems = [];
+            notificationCount.hidden = true;
+            if (searchDialog?.open) searchDialog.close();
+            if (notificationDialog?.open) notificationDialog.close();
+            document.querySelector(".profile-menu")?.removeAttribute("open");
+            selectedCommandFileIds.clear();
+            return;
+        }
+        void refreshNotifications(false);
+        if (notificationTimer) clearInterval(notificationTimer);
+        notificationTimer = setInterval(() => void refreshNotifications(true), 30000);
+        if (document.getElementById("commandGoalForm")) void renderCommandAttachments();
+    });
+    document.getElementById("commandGoalForm")?.addEventListener("submit", () => {
+        searchRequest?.abort();
+    });
 }
 
 function loadTasks(tasks) {
@@ -160,53 +577,6 @@ function formatExecutionResult(value) {
         .join("");
 }
 
-async function createWorkforceGoal() {
-    const goal = prompt("Enter your workforce goal:");
-
-    if (!goal || !goal.trim()) {
-        return;
-    }
-
-    const button = document.getElementById("createGoalBtn");
-
-    try {
-        if (button) {
-            button.disabled = true;
-            button.textContent = "Creating...";
-        }
-
-        const data = await api("/plan", {
-            method: "POST",
-            body: {
-                goal: goal.trim()
-            }
-        });
-
-        if (data.status !== "plan_created" || !data.plan?.tasks) {
-            throw new Error(data.error || "Planning failed");
-        }
-
-        setText(
-            "backendStatus",
-            `Workforce created — ${data.plan.tasks.length} tasks`
-        );
-
-        await loadDashboard();
-
-    } catch (error) {
-        setText(
-            "backendStatus",
-            `Planning failed: ${error.message}`
-        );
-
-    } finally {
-        if (button) {
-            button.disabled = false;
-            button.textContent = "Create Workforce Goal";
-        }
-    }
-}
-
 /* Nex AI Workforce Control */
 (function setupWorkforceNavigation() {
     let dashboardHTML = "";
@@ -281,6 +651,74 @@ async function createWorkforceGoal() {
 
         dashboardHTML = main.innerHTML;
 
+        function bindDashboardControls() {
+            const form = document.getElementById("commandGoalForm");
+            if (form && !form.dataset.bound) {
+                form.dataset.bound = "true";
+                form.addEventListener("submit", async event => {
+                    event.preventDefault();
+                    const objective = document.getElementById("ccObjective").value.trim();
+                    if (!objective) return;
+                    const button = document.getElementById("ccSubmit");
+                    const message = document.getElementById("commandMessage");
+                    const body = {
+                        objective,
+                        token_budget: Number(document.getElementById("ccBudget").value),
+                        parallelism: 2,
+                        planner_provider: document.getElementById("ccPlanner").value || null,
+                        attachment_ids: [...selectedCommandFileIds],
+                    };
+                    if (body.attachment_ids.length > 10) {
+                        message.textContent = "A workflow can include up to 10 attachments.";
+                        return;
+                    }
+                    const selected = [...form.querySelectorAll('input[name="agent_names"]:checked')]
+                        .map(input => input.value);
+                    if (selected.length) body.agent_names = selected;
+                    button.disabled = true;
+                    message.textContent = "Preparing a plan for your review…";
+                    try {
+                        const result = await api("/workflows/analyze", { method: "POST", body });
+                        if (!result?.workflow?.id) throw new Error("The plan could not be opened.");
+                        window.nexOpenWorkflowId = result.workflow.id;
+                        message.textContent = "Plan ready. Execution is paused until you approve it.";
+                        openNavigation("Workforce");
+                    } catch (error) {
+                        message.textContent = error.message || "Plan creation failed.";
+                    } finally {
+                        if (button.isConnected) button.disabled = false;
+                    }
+                });
+            }
+            const openWorkforceButton = document.getElementById("openWorkforce");
+            if (openWorkforceButton && !openWorkforceButton.dataset.bound) {
+                openWorkforceButton.dataset.bound = "true";
+                openWorkforceButton.addEventListener("click", () => openNavigation("Workforce"));
+            }
+            const openAgentsButton = document.getElementById("openAgents");
+            if (openAgentsButton && !openAgentsButton.dataset.bound) {
+                openAgentsButton.dataset.bound = "true";
+                openAgentsButton.addEventListener("click", () => openNavigation("Agents"));
+            }
+            const approvals = document.getElementById("commandApprovals");
+            if (approvals && !approvals.dataset.bound) {
+                approvals.dataset.bound = "true";
+                approvals.addEventListener("click", event => {
+                    const button = event.target.closest("[data-approval-open]");
+                    if (!button) return;
+                    if (button.dataset.approvalKind === "plan") {
+                        window.nexOpenWorkflowId = button.dataset.approvalOpen;
+                    } else {
+                        delete window.nexOpenWorkflowId;
+                    }
+                    openNavigation("Workforce");
+                });
+            }
+            if (customerSession.active()) void renderCommandAttachments();
+        }
+
+        bindDashboardControls();
+
         document.querySelectorAll(".nav-item").forEach(item => {
             item.addEventListener("click", () => {
                 if (!customerSession.active()) return;
@@ -295,21 +733,31 @@ async function createWorkforceGoal() {
                     renderAllTasks();
                 } else if (item.textContent.trim() === "Agents") {
                     renderAgents();
+                } else if (item.textContent.trim() === "AI Models") {
+                    renderModels();
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
                     renderKnowledgeDashboard("documents");
                 } else if (item.textContent.trim() === "Execution") {
                     renderExecution();
+                } else if (item.textContent.trim() === "Devices") {
+                    renderComputerDashboard();
                 } else if (item.textContent.trim() === "Customer Workspace") {
                   renderCustomerWorkspace();
+                } else if (item.textContent.trim() === "Projects & Kanban") {
+                    renderProjects();
+                } else if (item.textContent.trim() === "Approvals") {
+                    renderApprovals();
+                } else if (item.textContent.trim() === "Deliverables") {
+                    renderDeliverables();
                 } else if (item.textContent.trim() === "Account") {
                     renderAccount();
+                } else if (item.textContent.trim() === "Billing & Team") {
+                    renderBilling();
                 } else if (item.textContent.trim() === "Dashboard") {
                     main.innerHTML = dashboardHTML;
-                    document.getElementById("createGoalBtn").addEventListener("click", createWorkforceGoal);
-                    document.getElementById("openWorkforce").onclick = () =>
-                        document.querySelectorAll(".nav-item")[1].click();
+                    bindDashboardControls();
                     loadDashboard();
                 } else {
                     main.innerHTML = `
@@ -340,6 +788,7 @@ async function createWorkforceGoal() {
 
     document.addEventListener("DOMContentLoaded", () => {
         setupNavigation();
+        setupWorkspaceChrome();
         document.getElementById("logoutButton").addEventListener("click", () => customerSession.logout());
         startAccountFlow();
         window.addEventListener("hashchange", startAccountFlow);
@@ -1495,6 +1944,380 @@ async function showExecutionDetails(execution, backAction) {
     document.getElementById("backFromExecutionDetails").addEventListener("click", () => {
         if (typeof backAction === "function") {
             backAction();
+        }
+    });
+}
+
+let projectsPageController;
+let approvalsPageController;
+let deliverablesPageController;
+
+async function renderProjects() {
+    const main = document.querySelector(".main");
+    if (!main || !customerSession.active()) return;
+    projectsPageController?.abort();
+    const controller = projectsPageController = new AbortController();
+    const { signal } = controller;
+    main.innerHTML = `
+        <header class="topbar"><div><div class="eyebrow">Workspace planning</div><h1>Projects &amp; Kanban</h1>
+            <p class="subtitle">Projects, task status, and the dependency structure of saved workflows.</p></div>
+            <button type="button" class="wf-secondary" id="projectCreateShortcut">New project</button></header>
+        <section class="card"><div class="km-tabs" role="tablist" aria-label="Project views">
+            <button type="button" data-project-tab="projects" aria-selected="true">Projects</button>
+            <button type="button" data-project-tab="kanban" aria-selected="false">Kanban board</button>
+            <button type="button" data-project-tab="workflows" aria-selected="false">Workflow maps</button>
+        </div><div id="projectsWorkspace" aria-live="polite">Loading projects and task status…</div></section>
+        <p id="projectsMessage" class="wf-message" role="status" aria-live="polite"></p>`;
+    document.getElementById("projectCreateShortcut").addEventListener("click", () =>
+        openNavigation("Customer Workspace"));
+    const workspace = document.getElementById("projectsWorkspace");
+    const say = text => { if (workspace.isConnected) setText("projectsMessage", text); };
+    let projects = [];
+    let tasks = [];
+    let workflows = [];
+    let activeTab = "projects";
+    let selectedProject = "";
+
+    const statusOf = task => task.state || task.status || "unknown";
+    const laneOf = task => {
+        const state = statusOf(task);
+        if (["completed", "done"].includes(state)) return "completed";
+        if (["failed", "cancelled", "rejected"].includes(state)) return "attention";
+        if (["running", "paused", "waiting"].includes(state)) return "active";
+        return "ready";
+    };
+    const renderProjectsList = () => {
+        const selected = projects.find(item => item.id === selectedProject);
+        const projectTasks = tasks.filter(task => task.project_id === selectedProject);
+        workspace.innerHTML = `
+            <div class="content-grid">
+                <section class="km-panel"><h2>Your projects</h2>
+                    <p class="task-meta">${projects.length} saved project${projects.length === 1 ? "" : "s"}</p>
+                    ${projects.length ? projects.map(project => {
+                        const items = tasks.filter(task => task.project_id === project.id);
+                        const completed = items.filter(task => statusOf(task) === "completed").length;
+                        return `<article class="wf-task">
+                            <div class="wf-task-top"><div><h3>${escapeHtml(project.name)}</h3>
+                                <span class="task-meta">${items.length} tasks · ${completed} completed</span></div>
+                                <span class="badge">${escapeHtml(project.status || "active")}</span></div>
+                            <p class="task-meta">${escapeHtml(project.goal)}</p>
+                            <button type="button" class="wf-secondary" data-project-open="${escapeHtml(project.id)}">Open project</button>
+                        </article>`;
+                    }).join("") : '<p class="task-meta">No projects have been saved yet. Create one to start organizing work.</p>'}
+                </section>
+                <section class="km-panel" id="projectDetail">
+                    ${selected ? `<h2>${escapeHtml(selected.name)}</h2>
+                        <p>${escapeHtml(selected.goal)}</p>
+                        <div class="wf-metrics"><span>${projectTasks.length} tasks</span>
+                        <span>${projectTasks.filter(task => statusOf(task) === "completed").length} completed</span>
+                        <span>${projectTasks.filter(task => statusOf(task) === "failed").length} failed</span></div>
+                        <div class="wf-buttons"><button type="button" class="wf-secondary" data-project-kanban="${escapeHtml(selectedProject)}">View project Kanban</button>
+                            <button type="button" class="wf-secondary" data-project-customer>Project workspace</button></div>
+                        <div class="workflow-timeline wf-gap">${projectTasks.length ? projectTasks.map(task => `
+                            <div class="workflow-step"><span class="workflow-step-marker">${escapeHtml(String(task.progress ?? "•"))}</span>
+                                <div class="workflow-step-body"><strong>${escapeHtml(task.title || task.id)}</strong>
+                                    <p>${escapeHtml(task.assigned_to || "Unassigned")} · ${escapeHtml(statusOf(task))} · ${escapeHtml(task.phase || "Ready")}</p></div></div>
+                        `).join("") : '<p class="task-meta">This project has no tasks yet.</p>'}</div>`
+                        : '<h2>Project details</h2><p class="task-meta">Choose a project to view its current task state.</p>'}
+                </section>
+            </div>`;
+    };
+    const renderKanban = filterProject => {
+        const columns = [
+            ["ready", "Ready"], ["active", "In progress"], ["completed", "Completed"], ["attention", "Needs attention"],
+        ];
+        const visibleTasks = filterProject ? tasks.filter(task => task.project_id === filterProject) : tasks;
+        workspace.innerHTML = `
+            <div class="card-header"><div><h2>Task board</h2><span class="task-meta">Server states only; actions use the task control API.</span></div>
+                <label class="task-meta">Project<select id="kanbanProjectFilter"><option value="">All projects</option>
+                    ${projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join("")}
+                </select></label></div>
+            <div class="wf-kanban">${columns.map(([lane, title]) => {
+                const items = visibleTasks.filter(task => laneOf(task) === lane);
+                return `<section class="kanban-column"><h2>${title}<span class="view">${items.length}</span></h2>
+                    ${items.length ? items.map(task => {
+                        const id = escapeHtml(task.id);
+                        const state = statusOf(task);
+                        const action = state === "paused" ? "resume"
+                            : ["assigned", "waiting", "running"].includes(state) ? "pause" : "";
+                        return `<article class="wf-task" data-kanban-task="${id}">
+                            <div class="wf-task-top"><div><h3>${escapeHtml(task.title || "Untitled task")}</h3>
+                                <span class="task-meta">${escapeHtml(task.id)} · ${escapeHtml(task.assigned_to || "Unassigned")}</span></div>
+                                <span class="badge wf-state-${escapeHtml(state)}">${escapeHtml(state)}</span></div>
+                            <p class="task-meta">${escapeHtml(task.project_id ? (projects.find(p => p.id === task.project_id)?.name || task.project_id) : "No project")}</p>
+                            ${task.approval_status === "awaiting_approval" ? '<p class="task-meta">Waiting for human approval.</p>' : ""}
+                            <div class="wf-buttons">
+                                ${state === "assigned" && task.approval_status !== "awaiting_approval"
+                                    ? '<button class="wf-secondary" data-kanban-action="execute">Run</button>' : ""}
+                                ${action ? `<button class="wf-secondary" data-kanban-action="${action}">${action === "resume" ? "Resume" : "Pause"}</button>` : ""}
+                                ${["assigned", "waiting", "running", "paused"].includes(state)
+                                    ? '<button class="wf-secondary danger" data-kanban-action="cancel">Cancel</button>' : ""}
+                                ${task.approval_status === "awaiting_approval"
+                                    ? '<button class="wf-secondary" data-kanban-approval>Review approval</button>' : ""}
+                            </div>
+                        </article>`;
+                    }).join("") : '<p class="task-meta">No tasks in this state.</p>'}
+                </section>`;
+            }).join("")}</div>`;
+        const filter = document.getElementById("kanbanProjectFilter");
+        if (filter) filter.value = filterProject || "";
+    };
+    const renderWorkflowMaps = () => {
+        workspace.innerHTML = workflows.length ? workflows.map(workflow => `
+            <article class="wf-task">
+                <div class="wf-task-top"><div><h2>${escapeHtml(workflow.objective)}</h2>
+                    <span class="task-meta">${escapeHtml(workflow.id)} · ${workflow.task_counts.total} tasks · ${workflow.progress}%</span></div>
+                    <span class="badge wf-state-${escapeHtml(workflow.status)}">${escapeHtml(workflow.status)}</span></div>
+                <div class="workflow-timeline wf-gap">${(workflow.plan?.tasks || []).map((task, index) => `
+                    <div class="workflow-step"><span class="workflow-step-marker">${index + 1}</span>
+                        <div class="workflow-step-body"><strong>${escapeHtml(task.title)}</strong>
+                            <p>${escapeHtml(task.assigned_to)} · ${escapeHtml(task.key)} · ${task.estimated_tokens} estimated tokens</p>
+                            <p>${task.dependencies?.length ? `Depends on: ${task.dependencies.map(escapeHtml).join(", ")}` : "No dependencies"}${task.tool ? ` · ${escapeHtml(task.tool)} tool` : ""}</p>
+                        </div></div>`).join("")}</div>
+                <button type="button" class="wf-secondary" data-workflow-review="${escapeHtml(workflow.id)}">Open workflow controls</button>
+            </article>`).join("") : '<p class="task-meta">No workflows have been created.</p>';
+    };
+    const renderTab = () => {
+        document.querySelectorAll("[data-project-tab]").forEach(button => {
+            const active = button.dataset.projectTab === activeTab;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-selected", String(active));
+        });
+        if (activeTab === "kanban") renderKanban("");
+        else if (activeTab === "workflows") renderWorkflowMaps();
+        else renderProjectsList();
+    };
+    try {
+        const [projectData, taskData, workflowData] = await Promise.all([
+            api("/projects", { signal }), api("/tasks", { signal }), api("/workflows", { signal }),
+        ]);
+        if (signal.aborted || !workspace.isConnected) return;
+        projects = projectData.projects || [];
+        tasks = taskData.tasks || [];
+        workflows = workflowData.workflows || [];
+        selectedProject = projects[0]?.id || "";
+        renderTab();
+        main.querySelectorAll("[data-project-tab]").forEach(button => button.addEventListener("click", () => {
+            activeTab = button.dataset.projectTab;
+            renderTab();
+        }));
+        workspace.addEventListener("click", async event => {
+            const open = event.target.closest("[data-project-open]");
+            const kanban = event.target.closest("[data-project-kanban]");
+            const action = event.target.closest("[data-kanban-action]");
+            const approval = event.target.closest("[data-kanban-approval]");
+            const workflow = event.target.closest("[data-workflow-review]");
+            if (open) { selectedProject = open.dataset.projectOpen; renderProjectsList(); return; }
+            if (kanban) { activeTab = "kanban"; renderTab(); document.getElementById("kanbanProjectFilter").value = kanban.dataset.projectKanban; renderKanban(kanban.dataset.projectKanban); return; }
+            if (event.target.closest("[data-project-customer]")) { openNavigation("Customer Workspace"); return; }
+            if (workflow) { window.nexOpenWorkflowId = workflow.dataset.workflowReview; openNavigation("Workforce"); return; }
+            if (approval) { openNavigation("Approvals"); return; }
+            if (action) {
+                const card = action.closest("[data-kanban-task]");
+                const id = card?.dataset.kanbanTask;
+                if (!id) return;
+                action.disabled = true;
+                try {
+                    if (action.dataset.kanbanAction === "execute") {
+                        await api(`/tasks/${encodeURIComponent(id)}/execute`, { method: "POST" });
+                    } else {
+                        await api(`/tasks/${encodeURIComponent(id)}/${action.dataset.kanbanAction}`, { method: "POST" });
+                    }
+                    const taskData = await api("/tasks", { signal });
+                    tasks = taskData.tasks || [];
+                    renderKanban(document.getElementById("kanbanProjectFilter")?.value || "");
+                    say(`Task ${id} updated.`);
+                } catch (error) {
+                    say(error.message || "Task control failed.");
+                    action.disabled = false;
+                }
+            }
+        });
+        workspace.addEventListener("change", event => {
+            if (event.target.id === "kanbanProjectFilter") renderKanban(event.target.value);
+        });
+    } catch (error) {
+        if (error.name !== "AbortError" && workspace.isConnected) {
+            workspace.textContent = error.message || "Projects are unavailable.";
+        }
+    }
+}
+
+async function renderApprovals() {
+    const main = document.querySelector(".main");
+    if (!main || !customerSession.active()) return;
+    approvalsPageController?.abort();
+    const controller = approvalsPageController = new AbortController();
+    const { signal } = controller;
+    main.innerHTML = `
+        <header class="topbar"><div><div class="eyebrow">Decisions</div><h1>Approval center</h1>
+            <p class="subtitle">Review exact workflow plans, typed tool requests, and local-device actions before they proceed.</p></div></header>
+        <section class="stats wf-stats" id="approvalSummary"></section>
+        <section class="card"><div class="card-header"><div><h2>Items requiring your attention</h2>
+            <span class="task-meta">Approving an item authorizes only the server-recorded request shown below.</span></div>
+            <button class="wf-secondary" id="approvalRefresh">Refresh</button></div>
+            <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>`;
+    const holder = document.getElementById("approvalWorkspace");
+    const count = document.getElementById("approvalSummary");
+    const load = async () => {
+        holder.textContent = "Loading approval queue…";
+        try {
+            const [approvalData, commandData] = await Promise.all([
+                api("/workforce/approvals", { signal }),
+                api("/computer/agent/commands", { signal }),
+            ]);
+            if (signal.aborted || !holder.isConnected) return;
+            const approvals = approvalData.approvals || [];
+            const commands = (commandData.commands || []).filter(command =>
+                ["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(command.state));
+            count.innerHTML = `<div class="card"><div class="stat-label">Plans to review</div><div class="stat-value">${approvals.filter(item => item.kind === "plan").length}</div></div>
+                <div class="card"><div class="stat-label">Tool requests</div><div class="stat-value">${approvals.filter(item => item.kind === "tool").length}</div></div>
+                <div class="card"><div class="stat-label">Local actions</div><div class="stat-value">${commands.length}</div></div>`;
+            const rows = [
+                ...approvals.map(item => ({ ...item, source: "workflow" })),
+                ...commands.map(item => ({ ...item, source: "computer", kind: "computer" })),
+            ];
+            holder.innerHTML = rows.length ? rows.map(item => {
+                if (item.source === "workflow" && item.kind === "plan") {
+                    return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.objective)}</h3>
+                        <span class="task-meta">${escapeHtml(item.id)} · updated ${escapeHtml(item.updated_at)}</span></div>
+                        <span class="badge">Plan review</span></div>
+                        <p class="task-meta">Execution remains paused until you inspect and approve the exact plan.</p>
+                        <button class="wf-secondary" type="button" data-approval-plan="${escapeHtml(item.id)}">Review plan</button></article>`;
+                }
+                if (item.source === "workflow") {
+                    return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.title)}</h3>
+                        <span class="task-meta">${escapeHtml(item.id)} · ${escapeHtml(item.project_id || "Workspace")}</span></div>
+                        <span class="badge">Tool approval</span></div>
+                        <p class="task-meta">Requested tool: ${escapeHtml(item.tool || "typed tool request")}</p>
+                        <details><summary>Inspect exact request parameters</summary><pre class="computer-result">${escapeHtml(JSON.stringify(item.arguments || {}, null, 2))}</pre></details>
+                        <div class="wf-buttons"><button type="button" data-approval-task="approve" data-approval-id="${escapeHtml(item.id)}">Approve exact request</button>
+                        <button type="button" class="wf-secondary danger" data-approval-task="reject" data-approval-id="${escapeHtml(item.id)}">Reject request</button></div></article>`;
+                }
+                const canApprove = item.state === "awaiting_approval";
+                return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.action)}</h3>
+                    <span class="task-meta">${escapeHtml(item.device_name || item.device_record_id)} · ${escapeHtml(item.id)} · ${escapeHtml(item.state)}</span></div>
+                    <span class="badge">Local Agent action</span></div>
+                    <p class="task-meta">The action runs on your paired device. Inspect its exact parameters before approving.</p>
+                    <details><summary>Inspect exact local action</summary><pre class="computer-result">${escapeHtml(JSON.stringify({
+                        parameters: item.parameters, required_permissions: item.required_permissions,
+                        workflow_id: item.workflow_id, task_id: item.task_id,
+                    }, null, 2))}</pre></details>
+                    ${canApprove ? `<button type="button" data-approval-computer="approve" data-approval-id="${escapeHtml(item.id)}"
+                        data-approval-action="${escapeHtml(item.action)}" data-approval-parameters="${escapeHtml(JSON.stringify(item.parameters || {}))}">Approve and dispatch exact action</button>`
+                        : '<p class="task-meta">This action has already been approved; check Devices for its latest execution state.</p>'}
+                    ${["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(item.state)
+                        ? `<button type="button" class="wf-secondary danger" data-approval-computer="cancel" data-approval-id="${escapeHtml(item.id)}">Deny / cancel</button>` : ""}
+                </article>`;
+            }).join("") : '<p class="task-meta">No plans or sensitive actions are waiting for approval.</p>';
+        } catch (error) {
+            if (!signal.aborted) holder.textContent = error.message || "Approvals are unavailable.";
+        }
+    };
+    document.getElementById("approvalRefresh").addEventListener("click", load);
+    holder.addEventListener("click", async event => {
+        const plan = event.target.closest("[data-approval-plan]");
+        const task = event.target.closest("[data-approval-task]");
+        const computer = event.target.closest("[data-approval-computer]");
+        if (plan) {
+            window.nexOpenWorkflowId = plan.dataset.approvalPlan;
+            openNavigation("Workforce");
+            return;
+        }
+        if (task) {
+            const taskId = task.dataset.approvalId;
+            const decision = task.dataset.approvalTask;
+            if (!window.confirm(`${decision === "approve" ? "Approve" : "Reject"} this exact tool request for task ${taskId}?`)) return;
+            task.disabled = true;
+            try {
+                await api(`/tasks/${encodeURIComponent(taskId)}/${decision}`, { method: "POST" });
+                await load();
+            } catch (error) { task.disabled = false; window.alert(error.message); }
+            return;
+        }
+        if (computer) {
+            const id = computer.dataset.approvalId;
+            const action = computer.dataset.approvalComputer;
+            const message = action === "approve"
+                ? `Approve and dispatch ${computer.dataset.approvalAction} with these exact parameters?\n\n${JSON.stringify(JSON.parse(computer.dataset.approvalParameters || "{}"), null, 2)}`
+                : "Deny or cancel this exact local action?";
+            if (!window.confirm(message)) return;
+            computer.disabled = true;
+            try {
+                await api(`/computer/agent/commands/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+                await load();
+            } catch (error) { computer.disabled = false; window.alert(error.message); }
+        }
+    });
+    await load();
+}
+
+async function renderDeliverables() {
+    const main = document.querySelector(".main");
+    if (!main || !customerSession.active()) return;
+    deliverablesPageController?.abort();
+    const controller = deliverablesPageController = new AbortController();
+    const { signal } = controller;
+    main.innerHTML = `
+        <header class="topbar"><div><div class="eyebrow">Published work</div><h1>Deliverables</h1>
+            <p class="subtitle">Reviewed artifacts created by your saved workflows, with integrity metadata and authenticated downloads.</p></div></header>
+        <section class="card"><div id="deliverablesWorkspace" aria-live="polite">Loading saved workflow artifacts…</div></section>
+        <dialog id="deliverablePreviewDialog" class="workspace-dialog" aria-labelledby="deliverablePreviewTitle">
+            <form method="dialog" class="dialog-close-row"><button class="icon-button" aria-label="Close preview">×</button></form>
+            <h2 id="deliverablePreviewTitle">Deliverable preview</h2><pre id="deliverablePreview" class="deliverable-preview"></pre>
+        </dialog>`;
+    const holder = document.getElementById("deliverablesWorkspace");
+    try {
+        const { workflows = [] } = await api("/workflows", { signal });
+        if (signal.aborted || !holder.isConnected) return;
+        const results = await Promise.allSettled(workflows.slice(0, 30).map(async workflow => ({
+            workflow,
+            response: await api(`/workflows/${encodeURIComponent(workflow.id)}/deliverables`, { signal }),
+        })));
+        if (signal.aborted || !holder.isConnected) return;
+        const entries = results.filter(result => result.status === "fulfilled")
+            .flatMap(result => (result.value.response.deliverables || []).map(deliverable => ({
+                workflow: result.value.workflow, deliverable,
+            })));
+        holder.innerHTML = entries.length ? entries.map(({ workflow, deliverable }) => `
+            <article class="deliverable-row"><div><strong>${escapeHtml(deliverable.name || deliverable.format)}</strong>
+                <div class="task-meta">${escapeHtml(workflow.objective)}</div>
+                <div class="task-meta">${escapeHtml(deliverable.format)} · ${Number(deliverable.size)} bytes ·
+                    ${deliverable.accepted ? "Reviewer accepted" : "Review pending"} · SHA-256 ${escapeHtml(deliverable.sha256)}</div>
+                <div class="task-meta">${escapeHtml(deliverable.created_at)} · ${escapeHtml(workflow.id)}</div></div>
+                <div class="wf-buttons"><button type="button" data-deliverable-preview="${escapeHtml(deliverable.download)}"
+                    data-deliverable-name="${escapeHtml(deliverable.name || deliverable.format)}"
+                    data-deliverable-type="${escapeHtml(deliverable.content_type || "")}">Preview / download</button></div>
+            </article>`).join("") : '<p class="task-meta">No deliverables have been published by your workflows yet.</p>';
+    } catch (error) {
+        if (!signal.aborted) holder.textContent = error.message || "Deliverables are unavailable.";
+    }
+    holder.addEventListener("click", async event => {
+        const button = event.target.closest("[data-deliverable-preview]");
+        if (!button) return;
+        button.disabled = true;
+        try {
+            const blob = await customerSession.download(button.dataset.deliverablePreview);
+            const safeName = button.dataset.deliverableName || "deliverable";
+            const contentType = button.dataset.deliverableType;
+            if (contentType.startsWith("text/") || contentType === "application/json") {
+                const preview = document.getElementById("deliverablePreview");
+                const dialog = document.getElementById("deliverablePreviewDialog");
+                document.getElementById("deliverablePreviewTitle").textContent = safeName;
+                preview.textContent = (await blob.text()).slice(0, 64000);
+                dialog.showModal();
+            } else {
+                const url = URL.createObjectURL(blob);
+                const anchor = document.createElement("a");
+                anchor.href = url;
+                anchor.download = safeName;
+                anchor.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }
+        } catch (error) {
+            window.alert(error.message || "Download failed.");
+        } finally {
+            if (button.isConnected) button.disabled = false;
         }
     });
 }

@@ -1,9 +1,12 @@
 from agent_executor import execute_agent, generate_plan
 from research_report import build_research_task_plan
 import accounts
+from billing import PUBLIC_ROUTES as BILLING_PUBLIC_ROUTES
+from billing import router as billing_router
 import workspace
 from knowledge import router as knowledge_router
 from workforce import api as workforce_api
+from model_api import router as model_router
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
 from workforce.worker import WorkflowWorker
@@ -19,6 +22,7 @@ from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 import jwt
 import os
 import secrets
@@ -32,6 +36,14 @@ from computer_agent.approval_store import PersistentApprovalManager
 from computer_agent.permissions import ActionCategory, PolicyError
 from computer_agent.runtime.linux_adapter import LinuxDesktopAdapter
 from computer_agent.device_registry import DeviceRegistry, DeviceRegistryError
+from computer_agent.automation import (
+    AutomationStore,
+    CAPABILITIES as COMPUTER_CAPABILITIES,
+    make_envelope as make_computer_envelope,
+    validate_envelope as validate_computer_envelope,
+)
+from computer_agent.api import create_router as computer_agent_router
+from nex_config import validate_startup_config
 import sqlite3
 import uuid
 import json
@@ -42,10 +54,15 @@ from fastapi import WebSocket, WebSocketDisconnect
 @asynccontextmanager
 async def lifespan(app):
     global _device_registry, _computer_agent_service, _workflow_worker
+    settings = validate_startup_config(database_path=DATABASE)
     db = database()
     with db.exclusive():
         initialize_storage(db)
-        _workflow_worker = WorkflowWorker(database, execute_agent, _agent_connections.connected)
+        _workflow_worker = WorkflowWorker(
+            database, execute_agent, _agent_connections.connected,
+            concurrency=settings.worker_concurrency,
+            max_concurrent_workflows=settings.max_concurrent_workflows,
+        )
         _workflow_worker.start()
         try:
             yield
@@ -83,6 +100,12 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+_trusted_hosts = tuple(
+    item.strip().lower() for item in os.getenv("NEX_TRUSTED_HOSTS", "").split(",")
+    if item.strip()
+)
+if _trusted_hosts:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(_trusted_hosts))
 
 
 @app.middleware("http")
@@ -90,7 +113,9 @@ async def api_key_auth(request: Request, call_next):
     if not allowed_browser_request(request, browser_origins):
         return JSONResponse({"detail": "Untrusted origin"}, 403)
     path = api_path(request.scope)
-    if request.method == "OPTIONS" or path in {"/health", "/computer/agent/pair"}:
+    if request.method == "OPTIONS" or path in {
+        "/health", "/computer/agent/pair", *BILLING_PUBLIC_ROUTES,
+    }:
         return await call_next(request)
 
     mode = os.getenv("NEX_ENV", "production").strip().lower()
@@ -98,7 +123,7 @@ async def api_key_auth(request: Request, call_next):
     if mode == "development":
         return await call_next(request)
 
-    if mode != "production":
+    if mode not in {"production", "staging", "testing"}:
         return JSONResponse(
             status_code=503,
             content={"detail": "Invalid server environment configuration"},
@@ -702,6 +727,8 @@ _computer_agent_lock = threading.Lock()
 
 _device_registry = None
 _device_registry_lock = threading.Lock()
+_automation_store = None
+_automation_store_lock = threading.Lock()
 
 
 def get_device_registry():
@@ -745,6 +772,15 @@ def get_computer_agent_service():
                 )
 
     return _computer_agent_service
+
+
+def get_automation_store():
+    global _automation_store
+    if _automation_store is None:
+        with _automation_store_lock:
+            if _automation_store is None:
+                _automation_store = AutomationStore(database)
+    return _automation_store
 
 
 def computer_agent_error(exc):
@@ -997,6 +1033,7 @@ class AgentConnectionManager:
         self._online = frozenset()
         self._send_locks = {}
         self._pending = {}
+        self._owners = {}
         self._lock = asyncio.Lock()
 
     def connected(self, device_record_id):
@@ -1005,6 +1042,13 @@ class AgentConnectionManager:
 
     @staticmethod
     def _validate_command(command):
+        if isinstance(command, dict) and command.get("protocol_version") == 2:
+            validate_computer_envelope(
+                command,
+                owner_id=command.get("customer_id"),
+                device_record_id=command.get("device_record_id"),
+            )
+            return
         if not isinstance(command, dict):
             raise ValueError("Command must be an object")
 
@@ -1074,6 +1118,7 @@ class AgentConnectionManager:
             self._connections.setdefault(
                 device_record_id, set()
             ).add(websocket)
+            self._owners[device_record_id] = device["owner_id"]
             self._online = frozenset(self._connections)
 
             self._send_locks.setdefault(websocket, asyncio.Lock())
@@ -1095,7 +1140,12 @@ class AgentConnectionManager:
 
                 if not connections:
                     self._connections.pop(device_record_id, None)
+                    owner_id = self._owners.pop(device_record_id, None)
                     self._online = frozenset(self._connections)
+                else:
+                    owner_id = None
+            else:
+                owner_id = None
 
             self._send_locks.pop(websocket, None)
 
@@ -1112,6 +1162,14 @@ class AgentConnectionManager:
                         future.set_exception(
                             ConnectionError("Device disconnected")
                         )
+        if owner_id:
+            try:
+                await asyncio.to_thread(
+                    get_device_registry().connection_event,
+                    owner_id, device_record_id, "offline",
+                )
+            except Exception:
+                pass
 
     async def send_command(
         self, device_record_id, command, timeout_seconds=30
@@ -1126,6 +1184,14 @@ class AgentConnectionManager:
             or not 0 < timeout_seconds <= 120
         ):
             raise ValueError("Invalid command timeout")
+
+        if command.get("protocol_version") == 2:
+            owner_id = self._owners.get(device_record_id)
+            if owner_id is None or command.get("device_record_id") != device_record_id:
+                raise ValueError("Device command is not bound to its authenticated connection")
+            validate_computer_envelope(
+                command, owner_id=owner_id, device_record_id=device_record_id,
+            )
 
         key = (device_record_id, command["command_id"])
 
@@ -1180,11 +1246,12 @@ class AgentConnectionManager:
         if not isinstance(message, dict):
             return False
 
-        if set(message) != {
-            "type", "command_id", "action", "success", "message"
-        }:
+        legacy_fields = {"type", "command_id", "action", "success", "message"}
+        command_fields = {
+            "type", "command_id", "action", "success", "result", "error",
+        }
+        if set(message) not in (legacy_fields, command_fields):
             return False
-
         if message.get("type") != "command_result":
             return False
 
@@ -1203,9 +1270,23 @@ class AgentConnectionManager:
         if type(message.get("success")) is not bool:
             return False
 
-        result_message = message.get("message")
-        if not isinstance(result_message, str) or len(result_message) > 1000:
-            return False
+        if set(message) == legacy_fields:
+            result_message = message.get("message")
+            if not isinstance(result_message, str) or len(result_message) > 1000:
+                return False
+        else:
+            result = message.get("result")
+            error = message.get("error")
+            try:
+                packed_result = json.dumps(
+                    result, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                )
+            except (TypeError, ValueError, RecursionError):
+                return False
+            if (not isinstance(result, dict)
+                    or len(packed_result.encode("utf-8")) > 48 * 1024
+                    or (error is not None and (not isinstance(error, str) or len(error) > 500))):
+                return False
 
         key = (device_record_id, command_id)
 
@@ -1252,6 +1333,7 @@ class AgentConnectionManager:
             connections = list(
                 self._connections.pop(device_record_id, set())
             )
+            self._owners.pop(device_record_id, None)
             self._online = frozenset(self._connections)
 
             for websocket in connections:
@@ -1270,13 +1352,12 @@ class AgentConnectionManager:
         # Network operations happen outside the manager lock.
         for websocket in connections:
             try:
-                await websocket.send_json({
+                await self.send_ws_json(websocket, {
                     "type": "device_revoked",
                     "reason": "Device access revoked by owner",
                 })
             except Exception:
                 pass
-
             try:
                 await websocket.close(
                     code=4410,
@@ -1285,12 +1366,48 @@ class AgentConnectionManager:
             except Exception:
                 pass
 
+    async def cancel_command(self, device_record_id, command_id):
+        key = (device_record_id, command_id)
+        async with self._lock:
+            pending = self._pending.get(key)
+            if pending is None:
+                return False
+            _future, websocket, _action = pending
+        await self.send_ws_json(websocket, {
+            "type": "cancel_command", "command_id": command_id,
+        })
+        return True
+
+    async def notify_owner(self, owner_id, message):
+        async with self._lock:
+            targets = [
+                websocket
+                for device_id, connections in self._connections.items()
+                if self._owners.get(device_id) == owner_id
+                for websocket in connections
+            ]
+        for websocket in targets:
+            try:
+                await self.send_ws_json(websocket, message)
+            except Exception:
+                pass
+        return len(targets)
+
 
 _agent_connections = AgentConnectionManager()
 app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
+app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
+app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(knowledge_router(database, get_current_customer))
+app.include_router(computer_agent_router(
+    database,
+    get_current_customer,
+    get_automation_store,
+    get_computer_agent_service,
+    _agent_connections,
+))
 
 
 
@@ -1386,7 +1503,7 @@ async def computer_agent_websocket(websocket: WebSocket):
             await websocket.close(code=4406)
             return
 
-        if hello["protocol_version"] != 1:
+        if hello["protocol_version"] not in (1, 2):
             await websocket.close(code=4406)
             return
 
@@ -1409,11 +1526,20 @@ async def computer_agent_websocket(websocket: WebSocket):
             )
             return
 
+        await asyncio.to_thread(
+            get_device_registry().store_capabilities,
+            device["owner_id"], device["id"], hello["capabilities"],
+            hello["protocol_version"],
+        )
+        await asyncio.to_thread(
+            get_device_registry().connection_event,
+            device["owner_id"], device["id"], "online",
+        )
 
         await _agent_connections.send_ws_json(websocket, {
             "type": "server_status",
             "status": "connected",
-            "protocol_version": 1,
+            "protocol_version": hello["protocol_version"],
         })
 
         # Continuous single-reader loop for heartbeat and command results.

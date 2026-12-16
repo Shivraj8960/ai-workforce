@@ -369,6 +369,40 @@ def test_docx_extraction_prompt_injection_defense_and_secret_redaction(team):
         assert "[REDACTED CREDENTIAL]" in text
 
 
+def test_declared_pypdf_extracts_text_from_synthetic_pdf():
+    pytest.importorskip("pypdf")
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+    )
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=320, height=240)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): writer._add_object(font),
+        }),
+    })
+    stream = DecodedStreamObject()
+    content = b"BT /F1 12 Tf 24 180 Td (Synthetic PDF extraction check) Tj ET"
+    stream.set_data(content)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    output = io.BytesIO()
+    writer.write(output)
+
+    extracted = knowledge.extract_document_text(
+        "synthetic.pdf", output.getvalue(), "application/pdf",
+    )
+    assert "Synthetic PDF extraction check" in extracted
+
+
 def test_embedding_provider_batch_cache_validation_and_semantic_ranking(team, monkeypatch):
     class FakeEmbedding(embedding_provider.EmbeddingProvider):
         name = "fake"
@@ -562,11 +596,12 @@ def test_document_job_restart_recovery_and_synthetic_backup_restore(tmp_path):
 
     snapshot, restored = tmp_path / "snapshot.db", tmp_path / "restored.db"
     from database.maintenance import backup, restore, verify
+    from database.schema import VERSION
     backup(db.path, snapshot)
     verify(snapshot)
     restore(snapshot, restored)
     with Database(restored).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == VERSION
         assert conn.execute("SELECT count(*) FROM knowledge_jobs").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM knowledge_chunks_fts").fetchone()[0] == 0
         assert conn.execute("""

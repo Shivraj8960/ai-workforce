@@ -1,0 +1,31 @@
+.computer-layout { display:grid; gap:18px; }
+.computer-toolbar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.computer-card { border:1px solid #29364b; background:#101722; border-radius:12px; padding:18px; margin:12px 0; }
+.computer-card h3 { margin:0 0 8px; font-size:16px; }
+.computer-meta { color:#9eabc0; font-size:13px; line-height:1.55; }
+.computer-badges { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
+.computer-badge { display:inline-flex; padding:4px 8px; border-radius:20px; background:#192638; color:#c8d5ec; font-size:11px; }
+.computer-badge.off { color:#f2b4ad; background:#38201f; }
+.computer-form { display:grid; gap:10px; margin-top:12px; }
+.computer-form label { display:grid; gap:6px; color:#bdc8d9; font-size:13px; }
+.computer-form input,.computer-form select,.computer-form textarea {
+    background:#0b111a; color:#f3f6fa; border:1px solid #354359; border-radius:7px; padding:9px;
+    font:inherit; min-width:0;
+}
+.computer-form textarea { min-height:100px; resize:vertical; font-family:monospace; }
+.computer-form .computer-inline { display:flex; align-items:center; gap:8px; }
+.computer-form .computer-inline input[type="checkbox"] { min-width:auto; }
+.computer-button { border:1px solid #34445d; border-radius:7px; padding:8px 11px; background:#19263a; color:#edf3ff; cursor:pointer; }
+.computer-button:hover { background:#263852; }
+.computer-button.danger { background:#522a2a; border-color:#804342; }
+.computer-button:disabled { opacity:.5; cursor:not-allowed; }
+.computer-note { border-left:3px solid #e4aa59; padding:9px 12px; color:#d2c3a8; background:#211d17; font-size:13px; }
+.computer-code { display:block; white-space:pre-wrap; overflow-wrap:anywhere; padding:10px; border-radius:7px; background:#080d14; color:#bfe5ca; }
+.computer-result { max-height:220px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:#bcc8d8; background:#0a1018; padding:10px; border-radius:7px; font-size:12px; }
+.computer-command { display:grid; gap:8px; padding:10px 0; border-top:1px solid #29364b; }
+.computer-command:first-child { border-top:0; }
+.computer-error { color:#ffb6ad; min-height:1.3em; }
+@media(max-width:650px) {
+    .computer-card { padding:13px; }
+    .computer-toolbar { align-items:stretch; }
+}

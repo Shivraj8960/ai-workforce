@@ -4,6 +4,12 @@ async function renderKnowledgeDashboard(startSection = "documents") {
     const main = document.querySelector(".main");
     if (!main || !customerSession.active()) return;
     if (knowledgeDashboardTimer) clearInterval(knowledgeDashboardTimer);
+    let pendingSearchQuery = window.nexKnowledgeSearchQuery || "";
+    let pendingAgentFilter = window.nexMemoryAgentFilter || "";
+    if (pendingSearchQuery) startSection = "search";
+    if (pendingAgentFilter) startSection = "memories";
+    delete window.nexKnowledgeSearchQuery;
+    delete window.nexMemoryAgentFilter;
     let timer;
     let bases = [];
     let projects = [];
@@ -297,7 +303,7 @@ async function renderKnowledgeDashboard(startSection = "documents") {
         document.getElementById("knowledgeWorkspace").innerHTML = `
             <section class="km-panel"><h2>Search authorized knowledge</h2>
                 <form id="kmSearch" class="wf-form">
-                    <label>Search query<textarea name="query" maxlength="8000" rows="3" required></textarea></label>
+                    <label>Search query<textarea name="query" maxlength="8000" rows="3" required>${esc(pendingSearchQuery)}</textarea></label>
                     <div class="wf-form-grid">
                         <label>Knowledge base<select name="base_id"><option value="">All your bases</option>${baseOptions()}</select></label>
                         <label>Project filter<select name="project_id">${projectOptions()}</select></label>
@@ -351,6 +357,10 @@ async function renderKnowledgeDashboard(startSection = "documents") {
                     : '<p class="task-meta">No document citations were recorded for this task.</p>';
             } catch (error) { say("knowledgeMessage", fail(error)); }
         });
+        if (pendingSearchQuery) {
+            pendingSearchQuery = "";
+            document.getElementById("kmSearch").requestSubmit();
+        }
     };
 
     const renderMemories = async () => {
@@ -387,6 +397,11 @@ async function renderKnowledgeDashboard(startSection = "documents") {
         document.querySelector('[data-km-tab="memories"]').classList.add("active");
         const list = document.getElementById("kmMemoryList");
         let memories = [];
+        const agentFilter = document.getElementById("kmMemoryAgent");
+        if (pendingAgentFilter && [...agentFilter.options].some(option => option.value === pendingAgentFilter)) {
+            agentFilter.value = pendingAgentFilter;
+        }
+        pendingAgentFilter = "";
         const loadMemories = async () => {
             try {
                 const response = await api("/knowledge/memories");
@@ -409,7 +424,7 @@ async function renderKnowledgeDashboard(startSection = "documents") {
                     </article>`).join("") : '<p class="task-meta">No memory matches this filter.</p>';
             } catch (error) { list.textContent = fail(error); }
         };
-        document.getElementById("kmMemoryAgent").addEventListener("change", loadMemories);
+        agentFilter.addEventListener("change", loadMemories);
         document.getElementById("kmMemoryProject").addEventListener("change", loadMemories);
         document.getElementById("kmMemoryCreate").addEventListener("submit", async event => {
             event.preventDefault();

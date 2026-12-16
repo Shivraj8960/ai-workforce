@@ -1,5 +1,8 @@
 """Exercise the shipped HTML/JS against the real API and a loopback SMTP sink."""
 
+import base64
+import json
+import os
 import secrets
 import shutil
 import socket
@@ -23,8 +26,9 @@ def browser_origin(inbox, monkeypatch):
 
     async def application(scope, receive, send):
         if scope["type"] == "http" and scope["path"] in {
-            "/", "/session.js", "/account.js", "/app.js", "/workforce.js", "/workforce.css",
-            "/knowledge.js", "/knowledge.css",
+            "/", "/session.js", "/account.js", "/app.js", "/app.css", "/workforce.js", "/workforce.css",
+            "/knowledge.js", "/knowledge.css", "/computer.js", "/computer.css",
+            "/models.js", "/billing.js", "/pricing.html", "/pricing.js",
         }:
             return await frontend(scope, receive, send)
         await main.app(scope, receive, send)
@@ -243,6 +247,166 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
         main._workflow_worker.invoke = previous_workflow_invoke
 
 
+def test_task7_shell_projects_approvals_attachments_and_deliverables(browser_origin, monkeypatch):
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("task7-user", "task7@test.invalid", digest)
+        conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id='task7-user'")
+
+    prior_invoke = main._workflow_worker.invoke
+    prior_plan = main.generate_plan
+    attachment_context_seen = []
+
+    def invoke(agent, title, description, context, options):
+        if "Customer-approved synthetic brief." in str(context):
+            attachment_context_seen.append(True)
+        if options.get("observe"):
+            options["observe"]({
+                "provider": "synthetic", "model": "task7-browser",
+                "outcome": "completed", "duration_ms": 1,
+                "input_tokens": 40, "output_tokens": 20, "estimated": False,
+            })
+        if options["review"]:
+            return {"status": "completed", "provider": "synthetic",
+                    "result": '{"verdict":"accept","feedback":"Synthetic evidence was checked."}'}
+        return {
+            "status": "completed", "provider": "synthetic",
+            "result": f"Reviewed synthetic deliverable for {title}\nNEXT AGENT CONTEXT\n"
+                      "The uploaded synthetic evidence was considered.",
+        }
+
+    def project_plan(goal, observe=None):
+        return json.dumps([
+            {"title": "Review the project goal", "description": goal,
+             "assigned_to": "analyst", "dependencies": []},
+            {"title": "Prepare project research", "description": goal,
+             "assigned_to": "researcher", "dependencies": [1]},
+            {"title": "Draft project summary", "description": goal,
+             "assigned_to": "writer", "dependencies": [2]},
+        ])
+
+    main._workflow_worker.invoke = invoke
+    main.generate_plan = project_plan
+    screenshots = Path(os.environ.get(
+        "NEX_TEST_ARTIFACT_DIR", "/tmp/opencode/nex-task7-screenshots",
+    )) / "screenshots"
+    screenshots.mkdir(parents=True, exist_ok=True)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+                args=["--disable-background-networking"],
+            )
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(10000)
+            page.on("pageerror", lambda error: pytest.fail(f"Browser page error: {error}"))
+            page.goto(browser_origin)
+            page.locator("#loginEmail").fill("task7@test.invalid")
+            page.locator("#loginPassword").fill(password)
+            page.locator("#loginButton").click()
+            expect(page.locator("#employeeCount")).to_have_text("6")
+            expect(page.locator("#globalSearchOpen")).to_be_visible()
+            page.screenshot(path=str(screenshots / "command-center-dark.png"), full_page=True)
+
+            page.locator("#themeToggle").click()
+            expect(page.locator("html")).to_have_attribute("data-theme", "light")
+            page.screenshot(path=str(screenshots / "command-center-light.png"), full_page=True)
+            page.locator("#themeToggle").click()
+            page.locator("#sidebarToggle").click()
+            assert "sidebar-collapsed" in page.locator(".app").get_attribute("class")
+            page.locator("#sidebarToggle").click()
+
+            page.locator("#globalSearchOpen").click()
+            page.locator("#globalSearchInput").fill("Writer")
+            page.locator("#globalSearchForm button[type=submit]").click()
+            expect(page.locator("#globalSearchResults")).to_contain_text("Writer")
+            page.locator(".search-result").filter(has_text="Writer").first.click()
+            expect(page.locator("[data-wf-agent]")).to_have_count(6)
+            writer = page.locator('[data-wf-agent="Writer"]')
+            writer.locator("[data-wf-open-agent]").click()
+            expect(page.locator("#agentIdentity h2")).to_have_text("Writer")
+            expect(page.locator("#agentIdentity")).to_contain_text("Capabilities")
+            expect(page.locator("#agentIdentity")).to_contain_text("Model routing")
+            page.screenshot(path=str(screenshots / "agent-workspace.png"), full_page=True)
+            page.locator("[data-agent-memory]").first.click()
+            expect(page.locator("#knowledgeWorkspace")).to_be_visible()
+            expect(page.locator("#kmMemoryAgent")).to_have_value("Writer")
+
+            page.locator('.nav-item[data-view="Dashboard"]').click()
+            expect(page.locator("#ccObjective")).to_be_visible()
+            page.locator("#ccAttachments").set_input_files({
+                "name": "brief.md", "mimeType": "text/markdown",
+                "buffer": b"Customer-approved synthetic brief.",
+            })
+            expect(page.locator("#ccAttachmentList")).to_contain_text("brief.md")
+            expect(page.locator("#ccAttachmentList input[type=checkbox]")).to_be_checked()
+            page.locator("#ccObjective").fill(
+                "Write a concise report for the board based on the attached evidence."
+            )
+            page.locator("#ccSubmit").click()
+            detail = page.locator("#wfAutonomousDetail")
+            expect(detail).to_contain_text("Plan review · draft")
+            expect(detail).to_contain_text("brief.md")
+
+            page.locator('.nav-item[data-view="Approvals"]').click()
+            expect(page.locator("#approvalWorkspace")).to_contain_text("Plan review")
+            page.screenshot(path=str(screenshots / "approval-center.png"), full_page=True)
+            page.locator("[data-approval-plan]").click()
+            detail = page.locator("#wfAutonomousDetail")
+            expect(detail).to_contain_text("Plan review · draft")
+            detail.locator('[data-wf-workflow-action="approve"]').click()
+            expect(detail).to_contain_text("Plan review · approved")
+            detail.locator('[data-wf-workflow-action="start"]').click()
+            expect(detail).to_contain_text("Plan review · completed", timeout=20000)
+            assert attachment_context_seen, "Attached UTF-8 text must reach a consent-permitted local model context."
+
+            page.locator("#notificationsOpen").click()
+            expect(page.locator("#notificationList")).to_contain_text("Workflow completed")
+            page.screenshot(path=str(screenshots / "notifications.png"), full_page=True)
+            page.keyboard.press("Escape")
+
+            page.locator('.nav-item[data-view="Deliverables"]').click()
+            expect(page.locator("#deliverablesWorkspace")).to_contain_text("Reviewer accepted", timeout=10000)
+            page.screenshot(path=str(screenshots / "deliverables.png"), full_page=True)
+            page.locator("[data-deliverable-preview]").first.click()
+            expect(page.locator("#deliverablePreviewDialog")).to_be_visible()
+            expect(page.locator("#deliverablePreview")).to_contain_text("Reviewed synthetic deliverable")
+            page.keyboard.press("Escape")
+            expect(page.locator("#deliverablePreviewDialog")).to_be_hidden()
+
+            page.locator('.nav-item[data-view="Customer Workspace"]').click()
+            project_form = page.locator("#customerGoalForm")
+            project_form.locator("[name=projectName]").fill("Task 7 synthetic project")
+            project_form.locator("[name=goal]").fill(
+                "Prepare a simple project plan for this synthetic browser test."
+            )
+            project_form.locator("#generateCustomerPlan").click()
+            expect(page.locator("#customerPlanMessage")).to_contain_text(
+                "created successfully", timeout=10000
+            )
+            page.locator('.nav-item[data-view="Projects"]').click()
+            expect(page.locator("#projectsWorkspace")).to_contain_text("Task 7 synthetic project")
+            page.locator('[data-project-tab="kanban"]').click()
+            expect(page.locator(".wf-kanban")).to_be_visible()
+            page.screenshot(path=str(screenshots / "projects-kanban.png"), full_page=True)
+            page.locator('[data-project-tab="workflows"]').click()
+            expect(page.locator("#projectsWorkspace")).to_contain_text(
+                "Write a concise report for the board"
+            )
+
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.locator('.nav-item[data-view="Dashboard"]').click()
+            expect(page.locator("#commandGoalForm")).to_be_visible()
+            page.screenshot(path=str(screenshots / "command-center-mobile.png"), full_page=True)
+            browser.close()
+    finally:
+        main._workflow_worker.invoke = prior_invoke
+        main.generate_plan = prior_plan
+
+
 def test_knowledge_dashboard_indexes_searches_and_manages_memory(browser_origin, monkeypatch):
     monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
     monkeypatch.setenv("NEX_AI_FALLBACKS", "")
@@ -354,7 +518,7 @@ def test_admin_console_requires_reauthentication_and_respects_role_changes(brows
             page.locator("#loginEmail").fill(account + "@test.invalid")
             page.locator("#loginPassword").fill(password)
             page.locator("#loginButton").click()
-            page.get_by_text("Account", exact=True).click()
+            page.locator('.nav-item[data-view="Account"]').click()
             expect(page.locator("#profile")).to_contain_text("Verified")
 
         page.goto(browser_origin)
@@ -381,4 +545,115 @@ def test_admin_console_requires_reauthentication_and_respects_role_changes(brows
         page.get_by_text("Execution", exact=True).click()
         expect(page.locator("#loginMessage")).to_contain_text("expired")
         expect(page.locator(".sidebar")).to_be_hidden()
+        browser.close()
+
+
+def test_authenticated_model_dashboard_saves_policy_and_encrypted_credentials(
+    browser_origin, monkeypatch,
+):
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    monkeypatch.setenv("NEX_AI_CUSTOMER_PROVIDERS_ENABLED", "true")
+    monkeypatch.setenv(
+        "NEX_AI_CREDENTIAL_ENCRYPTION_KEY",
+        base64.b64encode(b"synthetic-model-key-material-32!").decode(),
+    )
+    monkeypatch.setenv("NEX_AI_CREDENTIAL_ACTIVE_KEY_VERSION", "1")
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("models-browser", "models@test.invalid", digest)
+        conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id='models-browser'")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+            args=["--disable-background-networking"],
+        )
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+        page.goto(browser_origin)
+        page.locator("#loginEmail").fill("models@test.invalid")
+        page.locator("#loginPassword").fill(password)
+        page.locator("#loginButton").click()
+        expect(page.locator("#employeeCount")).to_have_text("6")
+
+        page.locator('.nav-item[data-view="AI Models"]').click()
+        expect(page.get_by_role("heading", name="AI Models")).to_be_visible()
+        expect(page.locator("#modelProviderList")).to_contain_text("Ollama")
+        expect(page.locator("#modelProviderList")).to_contain_text("Unknown")
+        policy = page.locator("#modelPolicyForm")
+        policy.locator("[name=execution_mode]").select_option("local_only")
+        policy.locator("[name=response_cache_enabled]").check()
+        policy.locator("button").click()
+        expect(page.locator("#modelPolicyMessage")).to_have_text("Routing policy saved.")
+
+        credential = page.locator("#modelCredentialForm")
+        credential.locator("[name=provider]").select_option("openai")
+        synthetic_key = "synthetic-browser-provider-key-012345"
+        credential.locator("[name=api_key]").fill(synthetic_key)
+        credential.locator("button").click()
+        expect(page.locator("#modelCredentialMessage")).to_contain_text(
+            "Encrypted credential saved"
+        )
+        expect(credential.locator("[name=api_key]")).to_have_value("")
+        assert synthetic_key not in page.locator("body").inner_text()
+        assert not page.evaluate("localStorage.length || sessionStorage.length || document.cookie")
+        assert not errors
+        with main.database().read() as conn:
+            assert conn.execute("""
+                SELECT execution_mode,response_cache_enabled FROM ai_model_preferences
+                WHERE owner_id='models-browser'
+            """).fetchone()[:] == ("local_only", 1)
+            saved = conn.execute("""
+                SELECT ciphertext FROM ai_provider_credentials
+                WHERE owner_id='models-browser' AND provider='openai'
+            """).fetchone()[0]
+            assert synthetic_key.encode() not in saved
+        browser.close()
+
+
+def test_public_pricing_and_authenticated_billing_onboarding(browser_origin, monkeypatch):
+    monkeypatch.delenv("NEX_BILLING_PROVIDER", raising=False)
+    monkeypatch.delenv("NEX_BILLING_ALLOW_MOCK", raising=False)
+    monkeypatch.delenv("NEX_BILLING_WEBHOOK_SECRET", raising=False)
+    email = "billing-browser@test.invalid"
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("billing-browser", email, digest)
+        conn.execute("""
+            UPDATE customers SET email_verified_at=unixepoch() WHERE id='billing-browser'
+        """)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+            args=["--disable-background-networking"],
+        )
+        page = browser.new_page()
+        page.set_default_timeout(6000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+
+        page.goto(browser_origin + "/pricing.html")
+        expect(page.locator(".pricing-intro h1")).to_contain_text("Clear plans")
+        expect(page.locator(".billing-plan h2")).to_have_text("Free")
+        page.goto(browser_origin)
+        page.locator("#loginEmail").fill(email)
+        page.locator("#loginPassword").fill(password)
+        page.locator("#loginButton").click()
+        expect(page.locator("#employeeCount")).to_have_text("6")
+        page.get_by_role("button", name="Billing & Team").click()
+        expect(page.get_by_role("heading", name="Billing & Team")).to_be_visible()
+        page.locator("#billingOnboarding input[name=name]").fill("Browser Billing Team")
+        page.get_by_role("button", name="Create organization").click()
+        expect(page.get_by_text("Available credits")).to_be_visible()
+        expect(page.locator(".billing-plan h3")).to_have_text("Free")
+        expect(page.locator("#billingMembers")).to_contain_text(email)
+        expect(page.locator("#billingMessage")).to_have_text("")
+        assert not page.evaluate("Boolean(localStorage.length || sessionStorage.length || document.cookie)")
+        assert not errors
         browser.close()

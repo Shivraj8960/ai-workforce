@@ -36,15 +36,24 @@ const customerSession = (() => {
     let rotating = null;
     let generation = 0;
     let timer;
+    const activeStreams = new Set();
     const idleMs = 30 * 60 * 1000;
     const expired = "Your session has expired. Please sign in again.";
+    function announce(active) {
+        if (typeof window === "undefined" || typeof CustomEvent === "undefined") return;
+        window.dispatchEvent(new CustomEvent("nex-session", { detail: { active } }));
+    }
     const publicRoutes = new Set([
         "/auth/login", "/auth/register", "/auth/verify-email", "/auth/resend-verification",
         "/auth/forgot-password", "/auth/reset-password"
     ]);
+    const publicReadRoutes = new Set(["/billing/plans"]);
     const backgroundRoutes = new Set([
         "/workforce/status", "/workflows", "/projects", "/knowledge/bases",
-        "/knowledge/memories", "/knowledge/usage", "/knowledge/settings"
+        "/workforce/approvals", "/files", "/knowledge/memories", "/knowledge/usage",
+        "/knowledge/settings", "/computer/agent/commands", "/billing/overview",
+        "/billing/notifications", "/billing/invoices", "/billing/usage",
+        "/billing/organization", "/billing/organization/members"
     ]);
     function isBackgroundRoute(path) {
         return backgroundRoutes.has(path)
@@ -56,7 +65,10 @@ const customerSession = (() => {
     function clear() {
         generation++;
         clearTimeout(timer);
+        for (const controller of activeStreams) controller.abort();
+        activeStreams.clear();
         rotating = credentials = null;
+        announce(false);
     }
 
     function expire() {
@@ -87,9 +99,12 @@ const customerSession = (() => {
             until: Date.now() + data.expires_in * 1000, deadline: data.session_expires_at * 1000
         };
         touch();
+        announce(true);
     }
 
-    async function send(path, { method = "GET", body, headers: customHeaders, offset } = {}, bearer) {
+    async function send(path, {
+        method = "GET", body, headers: customHeaders, offset, signal,
+    } = {}, bearer) {
         if (customHeaders) throw new Error("Custom request headers are not permitted.");
         const url = new URL(buildApiUrl(path));
         if (offset !== undefined) {
@@ -104,7 +119,7 @@ const customerSession = (() => {
         const response = await fetch(url, {
             method, headers, body: JSON.stringify(body), credentials: "omit",
             redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
-            signal: path.startsWith("/auth/") ? AbortSignal.timeout(15000) : undefined
+            signal: signal || (path.startsWith("/auth/") ? AbortSignal.timeout(15000) : undefined)
         });
         const data = await response.json().catch(() => null);
         if (!response.ok) {
@@ -150,6 +165,13 @@ const customerSession = (() => {
 
     async function request(path, options) {
         if (path === "/health") return send(path, options);
+        if (publicReadRoutes.has(path)) {
+            if (options?.method && options.method !== "GET" || options?.body !== undefined
+                || options?.background) {
+                throw new Error("Invalid public request.");
+            }
+            return send(path, options);
+        }
         if (!active() || publicRoutes.has(path) || path === "/auth/refresh") throw new Error(expired);
         // A status poll is not user activity. Never rotate tokens or extend
         // the tab lock while a dashboard is sitting unattended.
@@ -207,6 +229,98 @@ const customerSession = (() => {
         }
     }
 
+    async function stream(path, { signal, onEvent, after = 0 } = {}) {
+        if (!/^\/workflows\/WF-[a-f0-9]{32}\/events\/stream$/.test(path)
+            || typeof onEvent !== "function"
+            || !Number.isSafeInteger(after) || after < 0) {
+            throw new Error("Invalid event stream.");
+        }
+        if (!active()) throw new Error(expired);
+        const start = generation;
+        if (credentials.until - Date.now() < 60000 || rotating) await rotate();
+        if (generation !== start || !active()) throw new Error(expired);
+
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+        activeStreams.add(controller);
+        const access = credentials.access;
+        try {
+            const url = new URL(buildApiUrl(path));
+            url.searchParams.set("after", String(after));
+            const response = await fetch(url, {
+                method: "GET",
+                headers: { Authorization: "Bearer " + access, Accept: "text/event-stream" },
+                credentials: "omit", redirect: "error", cache: "no-store",
+                referrerPolicy: "no-referrer", signal: controller.signal,
+            });
+            if (!response.ok || !response.body) {
+                throw new Error(`Event stream unavailable (${response.status}).`);
+            }
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let fields = { data: [] };
+            let frameLength = 0;
+            const dispatch = () => {
+                if (!fields.data.length) {
+                    fields = { data: [] };
+                    frameLength = 0;
+                    return;
+                }
+                if (generation !== start || !active()) throw new Error(expired);
+                const packet = {
+                    id: fields.id || "",
+                    event: fields.event || "message",
+                    data: fields.data.join("\n"),
+                };
+                onEvent(packet);
+                fields = { data: [] };
+                frameLength = 0;
+            };
+            while (true) {
+                if (generation !== start || !active()) throw new Error(expired);
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let boundary;
+                while ((boundary = buffer.indexOf("\n")) >= 0) {
+                    let line = buffer.slice(0, boundary);
+                    buffer = buffer.slice(boundary + 1);
+                    if (line.endsWith("\r")) line = line.slice(0, -1);
+                    const lineBytes = new TextEncoder().encode(line).length;
+                    if (lineBytes > 65536) throw new Error("Event stream line exceeds its limit.");
+                    if (!line) {
+                        dispatch();
+                    } else if (!line.startsWith(":")) {
+                        frameLength += lineBytes;
+                        if (frameLength > 65536) throw new Error("Event stream frame exceeds its limit.");
+                        const colon = line.indexOf(":");
+                        const field = colon < 0 ? line : line.slice(0, colon);
+                        const raw = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+                        if (field === "data") fields.data.push(raw);
+                        else if (field === "id" && /^[0-9]{1,18}$/.test(raw)) fields.id = raw;
+                        else if (field === "event" && raw.length <= 100) fields.event = raw;
+                    }
+                }
+                if (buffer.length > 65536) throw new Error("Event stream line exceeds its limit.");
+            }
+            buffer += decoder.decode();
+            if (buffer) {
+                const line = buffer.replace(/\r$/, "");
+                if (line.startsWith("data:")) fields.data.push(line.slice(5).replace(/^ /, ""));
+            }
+            dispatch();
+        } catch (error) {
+            if (generation !== start || !active()) throw new Error(expired);
+            throw error;
+        } finally {
+            activeStreams.delete(controller);
+            signal?.removeEventListener("abort", abort);
+        }
+    }
+
     async function logout(all = false) {
         const start = generation;
         let message = "Signed out.";
@@ -222,7 +336,7 @@ const customerSession = (() => {
         }
     }
 
-    return { request, download, submit, logout, clear, active };
+    return { request, download, stream, submit, logout, clear, active };
 })();
 
 const api = customerSession.request;

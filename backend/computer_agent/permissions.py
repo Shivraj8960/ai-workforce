@@ -35,6 +35,10 @@ class PermissionEngine:
         "capture_screen",
         "get_active_window",
         "browser_read",
+        "browser_screenshot",
+        "file_list",
+        "file_read",
+        "stop",
     }
 
     LOCAL_ACTIONS = {
@@ -43,6 +47,19 @@ class PermissionEngine:
         "scroll",
         "open_app",
         "file_modify",
+        "mouse_move",
+        "browser_click",
+        "browser_fill",
+        "browser_select",
+        "browser_scroll",
+        "browser_close_tab",
+        "browser_upload",
+        "browser_download",
+        "file_write",
+        "file_copy",
+        "file_move",
+        "file_delete",
+        "file_restore",
     }
 
     EXTERNAL_ACTIONS = {
@@ -50,6 +67,12 @@ class PermissionEngine:
         "send_message",
         "delete_remote",
         "purchase",
+        "browser_submit",
+        "browser_send_message",
+        "browser_purchase",
+        "browser.navigate",
+        "browser_open",
+        "browser_new_tab",
     }
 
     def check(self, action: str, category: ActionCategory) -> PolicyDecision:

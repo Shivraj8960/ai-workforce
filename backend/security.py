@@ -76,7 +76,8 @@ class BodyLimit:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = api_path(scope)
-        limit = 2 * 1024**2 if (
+        upload_limit = int(os.getenv("NEX_MAX_UPLOAD_BYTES", str(2 * 1024**2)))
+        limit = upload_limit if (
             path == "/files" or path.startswith("/knowledge/bases/") and path.endswith("/documents")
         ) else 256 * 1024
         if path.startswith(("/auth/", "/admin/")):

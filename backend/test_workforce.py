@@ -1,5 +1,6 @@
 """Isolated, authenticated end-to-end workforce and tool regressions."""
 
+import base64
 import json
 import sqlite3
 import threading
@@ -16,7 +17,7 @@ import providers
 from database import Database, atomic, schema
 from database.maintenance import backup, migrate, rollback, verify
 from database.repositories import Customers
-from workforce import tools
+from workforce import planning, tools
 
 
 @pytest.fixture
@@ -100,6 +101,16 @@ def fake_workflow_provider(prompt, **options):
 
 def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, monkeypatch):
     monkeypatch.setattr(providers, "generate", fake_workflow_provider)
+    # Synthetic model verification for this offline provider stub. Product
+    # metadata remains unverified unless a live evaluation establishes it.
+    with main.database().transaction() as conn:
+        for owner in ("a", "b"):
+            conn.execute("""
+                INSERT INTO ai_models(owner_id,provider,model,availability,
+                    capabilities_json,source)
+                VALUES (?, 'ollama', ?, 'available',
+                        '[\"text_generation\",\"structured_output\"]', 'verification')
+            """, (owner, providers.model_for("ollama")))
     created = team("/workflows/analyze", {
         "objective": "Write a market report for investors with competitive analysis",
         "token_budget": 20000, "parallelism": 2, "max_replans": 2,
@@ -113,7 +124,6 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
     assert team.get("/workflows", owner="b")["workflows"] == []
     team.get(f"/workflows/{workflow_id}", owner="b", status=404)
     assert team.snapshot()["tasks"] == []
-
     invalid = json.loads(json.dumps(created["plan"]))
     invalid["tasks"][0]["dependencies"] = [invalid["tasks"][0]["key"]]
     team(f"/workflows/{workflow_id}/plan", invalid, method="PUT", status=422)
@@ -142,6 +152,92 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
     events = team.get(f"/workflows/{workflow_id}/events/after/0")["events"]
     assert any(item["kind"] == "workflow.completed" for item in events)
     assert any(item["kind"] == "deliverable.created" for item in events)
+    stream = team.client.get(
+        f"/workflows/{workflow_id}/events/stream", headers=team.auth["a"]
+    )
+    assert stream.status_code == 200
+    assert stream.headers["content-type"].startswith("text/event-stream")
+    assert "event: workflow.completed" in stream.text
+
+
+def test_command_center_agent_and_planner_provider_selection_is_scoped(team, monkeypatch):
+    calls = []
+
+    def generate(objective, analysis, names, *, provider=None):
+        calls.append((names, provider))
+        return planning.build_plan(objective, analysis, names)
+
+    monkeypatch.setattr(planning, "generate_plan", generate)
+    monkeypatch.setenv("NEX_AI_PLAN_WITH_PROVIDER", "false")
+    team("/workflows/analyze", {
+        "objective": "Prepare a concise research summary for this workspace",
+        "planner_provider": "ollama",
+    }, status=409)
+
+    monkeypatch.setenv("NEX_AI_PLAN_WITH_PROVIDER", "true")
+    result = team("/workflows/analyze", {
+        "objective": "Prepare a concise research summary for this workspace",
+        "agent_names": ["Writer"],
+        "planner_provider": "ollama",
+        "parallelism": 1,
+    }, status=201)
+    assert calls == [(["Writer"], "ollama")]
+    assert result["workflow"]["plan"]["tasks"]
+    assert all(task["assigned_to"] == "Writer" for task in result["workflow"]["plan"]["tasks"])
+
+    team("/workflows/analyze", {
+        "objective": "Prepare a concise research summary for this workspace",
+        "agent_names": ["Agent owned by another workspace"],
+    }, status=422)
+
+
+def test_workflow_attachments_are_owner_scoped_utf8_and_read_before_work(team):
+    uploaded = team("/files", {
+        "name": "brief.md",
+        "content_base64": base64.b64encode(b"Customer-approved synthetic brief.").decode("ascii"),
+    }, status=201)
+    workflow = team("/workflows/analyze", {
+        "objective": "Write a concise report based on the attached brief",
+        "attachment_ids": [uploaded["id"]],
+        "token_budget": 20000,
+    }, status=201)["workflow"]
+    reads = [task for task in workflow["plan"]["tasks"] if task["tool"] == "file_read"]
+    assert len(reads) == 1
+    assert reads[0]["arguments"] == {"file_id": uploaded["id"]}
+    assert reads[0]["review"] is False
+    by_key = {task["key"]: task for task in workflow["plan"]["tasks"]}
+
+    def depends_on_attachment(key):
+        return key == reads[0]["key"] or any(
+            depends_on_attachment(dependency)
+            for dependency in by_key[key]["dependencies"]
+        )
+
+    assert all(depends_on_attachment(task["key"]) for task in workflow["plan"]["tasks"])
+    assert workflow["analysis"]["attachments"] == [{"id": uploaded["id"], "name": "brief.md"}]
+
+    team("/workflows/analyze", {
+        "objective": "Write a concise report based on an unavailable attachment",
+        "attachment_ids": [uploaded["id"]],
+    }, owner="b", status=422)
+    team("/workflows/analyze", {
+        "objective": "Write a concise report based on a missing attachment",
+        "attachment_ids": ["f" * 32],
+    }, status=422)
+    team("/workflows/analyze", {
+        "objective": "Write a concise report based on a duplicate attachment",
+        "attachment_ids": [uploaded["id"], uploaded["id"]],
+    }, status=422)
+
+    with main.database().transaction() as conn:
+        conn.execute(
+            "UPDATE customer_files SET content=? WHERE owner_id='a' AND id=?",
+            (b"\xff\x00", uploaded["id"]),
+        )
+    team("/workflows/analyze", {
+        "objective": "Write a concise report from the unsupported attachment",
+        "attachment_ids": [uploaded["id"]],
+    }, status=422)
 
 
 def test_autonomous_clarification_rebuilds_plan_and_requires_review(team):
@@ -583,33 +679,36 @@ def test_provider_retries_token_metrics_and_persisted_history(team, monkeypatch)
     task = team.job("Draft copy")
     attempts = []
 
-    def transient(*args):
+    def transient(*args, **kwargs):
         attempts.append(1)
         if len(attempts) == 1:
             raise providers.ProviderError("temporary")
-        return {"result": "Done", "input_tokens": 44, "output_tokens": 5}
+        return {
+            "result": "Done", "input_tokens": 44, "output_tokens": 5,
+            "tool_calls": [], "estimated": False,
+        }
 
     monkeypatch.setattr(providers, "_request", transient)
     data = team.run(task)
-    assert result(data) == "Done" and json.loads(data["result"])["attempts"] == 2
+    assert result(data) == "Done" and json.loads(data["result"])["attempts"] == 1
     assert profile(team, "Writer")["metrics"]["input_tokens"] == 44
     calls = team.get("/agents/Writer/activity")["calls"]
-    assert [c["outcome"] for c in calls] == ["completed", "temporary"]
+    assert [c["outcome"] for c in calls] == ["completed"]
+    assert calls[0]["retries"] == 1
     assert team.get("/agents/Writer/activity", owner="b")["calls"] == []
-    assert "retry" in {m["kind"] for m in team.get(f"/tasks/{task['id']}/messages")["messages"]}
     with Database(main.DATABASE).read() as conn:
-        assert conn.execute("SELECT result,attempt FROM execution_history").fetchone()[:] == ("Done", 2)
+        assert conn.execute("SELECT result,attempt FROM execution_history").fetchone()[:] == ("Done", 1)
         assert conn.execute("SELECT sum(output_tokens) FROM agent_calls").fetchone()[0] == 5
     attempts.clear()
 
-    def down(*args):
+    def down(*args, **kwargs):
         attempts.append(1)
         raise TimeoutError("private provider failure")
 
     monkeypatch.setattr(providers, "_request", down)
     broken = team.job("Write again")
     data = team.run(broken)
-    assert data["task"]["status"] == "failed" and len(attempts) == 2
+    assert data["task"]["status"] == "failed" and len(attempts) == 4
     assert "private provider failure" not in str(data)
     assert profile(team, "Writer")["state"] == "failed"
     monkeypatch.setattr(providers, "_request", transient)

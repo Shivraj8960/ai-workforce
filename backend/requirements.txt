@@ -1,13 +1,11 @@
-fastapi
-uvicorn
-openai
-pwdlib[argon2]
-bcrypt>=4.1,<6
-PyJWT
-python-dotenv
-pydantic
-dbus-next
-websockets>=17.0,<18.0
-httpx
-pypdf>=5,<7
-pytest
+-c constraints.txt
+fastapi>=0.141,<0.142
+uvicorn>=0.53,<0.54
+pwdlib[argon2]>=0.4.2,<0.5
+bcrypt>=5,<6
+PyJWT>=2.15,<3
+pydantic>=2.13,<2.14
+dbus-next>=0.2.3,<0.3
+websockets>=17,<18
+pypdf>=6,<7
+cryptography>=50,<51

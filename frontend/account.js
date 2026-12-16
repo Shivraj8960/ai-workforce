@@ -52,6 +52,7 @@ function renderAuth(page, notice = "", token = "") {
                 ${page === "login" ? `<button data-page="register">Create account</button>
                     <button data-page="forgot">Forgot password?</button>
                     <button data-page="resend">Resend verification</button>` : ""}
+                <a href="/pricing.html">View plans</a>
             </nav>
         </section>`;
     main.hidden = false;
@@ -82,9 +83,9 @@ function renderAuth(page, notice = "", token = "") {
             } else if (result === "password_reset") {
                 showLoginScreen("Password reset. Sign in with your new password.");
             } else if (result === "verification_required") {
-                showLoginScreen("Check your inbox to verify your email before signing in.");
+                showLoginScreen("Please verify your email before signing in. If configured email delivery succeeds, check your inbox for the link.");
             } else {
-                showLoginScreen("If your account is eligible, a link will arrive by email.");
+                showLoginScreen("If your account is eligible and email delivery succeeds, a link will arrive by email.");
             }
         } catch (error) {
             message.textContent = error.message;
@@ -168,7 +169,7 @@ async function renderAccount() {
         verify.onclick = async () => {
             try {
                 await customerSession.submit("/auth/resend-verification", { email: me.email });
-                feedback.textContent = "Check your inbox for a verification link.";
+                feedback.textContent = "Request accepted. If email delivery is configured and succeeds, check your inbox for a verification link.";
             } catch (error) {
                 report(error);
             }

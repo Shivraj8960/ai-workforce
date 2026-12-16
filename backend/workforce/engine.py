@@ -159,7 +159,7 @@ class Execution:
         for attempt in range(retries + 1):
             self.attempts += 1
             token_limit, budget_error, reservation = self.resource_allowance(
-                agent, description, context, tool
+                agent, description, context, tool, review=review
             )
             if budget_error:
                 return {"status": "failed", "result": budget_error,
@@ -195,10 +195,16 @@ class Execution:
                         }
                 return self.invoke(agent["name"], self.task.title, description, context, {
                     "specialty": agent["specialty"], "provider": agent["provider"],
-                    "timeout": max(0, deadline-time.monotonic()), "review": review,
+                    "timeout": max(1, int(deadline-time.monotonic())), "review": review,
                     "instructions": "\n".join([agent["role"], agent["goal"], agent["instructions"]]),
                     "token_limit": token_limit,
                     "observe": observed.append, "stopped": stop.is_set, "on_delta": count, "authorize": authorize,
+                    "model_gateway": {
+                        "db": self.db, "owner": self.owner,
+                        "task_id": self.task.id,
+                        "external_context_allowed": self.work.external_context_allowed,
+                        "selection": reservation.get("model_selection") if reservation else None,
+                    },
                 })
 
             result = self.bounded(run, stop, deadline, streamed)
@@ -229,10 +235,42 @@ class Execution:
             context += "\nPrevious provider call failed. Retry the same request."
             time.sleep(min(0.1 * (2**attempt), max(0, deadline-time.monotonic())))
 
-    def resource_allowance(self, agent, description, context, tool):
+    def resource_allowance(self, agent, description, context, tool, *, review=False):
         """Reserve a conservative input envelope and hard-cap provider output."""
         if tool:
             return 1, None, None
+        input_reserve = max(256, (
+            len(description) + len(context) + len(agent["instructions"]) + 2000
+        ) // 4)
+        from model_gateway import (
+            PROVIDER_RETRY_BUDGET, ModelRoutingError, select as select_model,
+        )
+
+        with self.db.read() as conn:
+            budget_row = conn.execute("""
+                SELECT t.cost_budget_micros task_cost_budget,w.cost_budget_micros workflow_cost_budget
+                FROM tasks t LEFT JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
+                WHERE t.owner_id=? AND t.id=? AND t.run_id=? AND t.status='running'
+            """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
+        if not budget_row:
+            return 0, "Execution lease expired.", None
+        model_selection = None
+        if (budget_row["task_cost_budget"] is not None
+                or budget_row["workflow_cost_budget"] is not None):
+            try:
+                model_selection = select_model(
+                    self.db, self.owner, agent,
+                    external_context_allowed=self.work.external_context_allowed,
+                    task_id=self.task.id, input_tokens=input_reserve,
+                    required_capabilities=(
+                        ("text_generation", "structured_output") if review
+                        else ("text_generation",)
+                    ),
+                )
+            except ModelRoutingError:
+                return 0, (
+                    "No model with configured prices and capabilities can honor the execution budget."
+                ), None
         with self.db.transaction() as conn:
             row = conn.execute("""
                 SELECT t.token_budget,t.tokens_used,t.cost_budget_micros task_cost_budget,
@@ -257,45 +295,70 @@ class Execution:
                     available,
                     row["workflow_budget"] - row["workflow_used"] - row["workflow_reserved_tokens"],
                 )
-            input_reserve = max(256, (
-                len(description) + len(context) + len(agent["instructions"]) + 2000
-            ) // 4)
             if available <= input_reserve:
                 return 0, "Execution token budget exhausted.", None
             output_limit = min(2048, available - input_reserve)
-            cost_budgeted = row["workflow_id"] and row["workflow_cost_budget"] is not None
+            cost_budgeted = (
+                row["task_cost_budget"] is not None
+                or row["workflow_cost_budget"] is not None
+            )
             reserve_cost = 0
             if cost_budgeted:
                 from decimal import Decimal, InvalidOperation, ROUND_CEILING
                 try:
-                    input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
-                    output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+                    if model_selection:
+                        all_rates = list(model_selection.prices_by_provider.values())
+                        if (not all_rates or any(
+                            type(item.get("input")) is not int
+                            or type(item.get("output")) is not int
+                            for item in all_rates
+                        )):
+                            raise InvalidOperation
+                        input_rate = Decimal(max(item["input"] for item in all_rates)) / 1_000_000_000
+                        output_rate = Decimal(max(item["output"] for item in all_rates)) / 1_000_000_000
+                        attempt_factor = (
+                            max(1, len(model_selection.candidates))
+                            * (PROVIDER_RETRY_BUDGET + 1)
+                        )
+                    else:
+                        input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
+                        output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
+                        attempt_factor = 1
                     if (not input_rate.is_finite() or not output_rate.is_finite()
                             or input_rate < 0 or output_rate < 0):
                         raise InvalidOperation
-                    remaining_cost = (
-                        row["workflow_cost_budget"] - row["workflow_cost_used"]
-                        - row["workflow_reserved_cost"]
-                    )
-                    if row["task_cost_budget"] is not None:
-                        remaining_cost = min(
-                            remaining_cost,
-                            row["task_cost_budget"] - row["task_cost_used"] - row["task_reserved_cost"],
+                    remaining_cost = None
+                    if row["workflow_cost_budget"] is not None:
+                        remaining_cost = (
+                            row["workflow_cost_budget"] - row["workflow_cost_used"]
+                            - row["workflow_reserved_cost"]
                         )
+                    if row["task_cost_budget"] is not None:
+                        task_remaining = (
+                            row["task_cost_budget"] - row["task_cost_used"]
+                            - row["task_reserved_cost"]
+                        )
+                        remaining_cost = (
+                            task_remaining if remaining_cost is None
+                            else min(remaining_cost, task_remaining)
+                        )
+                    if remaining_cost is None:
+                        raise InvalidOperation
                     input_cost = int((
-                        input_rate * input_reserve * 1000
+                        input_rate * input_reserve * 1000 * attempt_factor
                     ).to_integral_value(rounding=ROUND_CEILING))
                     if remaining_cost < input_cost:
                         return 0, "Execution cost budget exhausted.", None
                     if output_rate:
                         max_output = int(
-                            Decimal(remaining_cost - input_cost) / (output_rate * 1000)
+                            Decimal(remaining_cost - input_cost)
+                            / (output_rate * 1000 * attempt_factor)
                         )
                         output_limit = min(output_limit, max_output)
                     if output_limit < 1:
                         return 0, "Execution cost budget exhausted.", None
                     output_cost = int((
-                        output_rate * output_limit * 1000
+                        output_rate * output_limit * 1000 * attempt_factor
                     ).to_integral_value(rounding=ROUND_CEILING))
                     reserve_cost = input_cost + output_cost
                     if reserve_cost > remaining_cost:
@@ -317,7 +380,7 @@ class Execution:
             return output_limit, None, {
                 "tokens": reserved_tokens, "cost_micros": reserve_cost,
                 "workflow_id": row["workflow_id"], "input_tokens": input_reserve,
-                "output_tokens": output_limit,
+                "output_tokens": output_limit, "model_selection": model_selection,
             }
 
     def collaborate(self):

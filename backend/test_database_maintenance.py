@@ -205,3 +205,148 @@ def test_backup_with_uncheckpointed_wal_and_restore_cannot_replay(tmp_path):
     with pytest.raises(ValueError, match="checksum"):
         rollback(snapshot, tmp_path / "invalid.db")
     assert not (tmp_path / "invalid.db").exists()
+
+
+def test_schema10_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "synthetic-v7.db", tmp_path / "synthetic-v7.snapshot"
+    with monkeypatch.context() as v7:
+        v7.setattr(schema, "REVISIONS", schema.REVISIONS[:7])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            conn.execute("""
+                INSERT INTO customers(id,email,password_hash)
+                VALUES ('synthetic-owner','owner@test.invalid','synthetic-hash')
+            """)
+    backup(source, snapshot)
+    verify(snapshot)
+
+    rolled_back = tmp_path / "rollback-v7.db"
+    rollback(snapshot, rolled_back)
+    with closing(sqlite3.connect(rolled_back)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("SELECT id FROM customers").fetchone()[0] == "synthetic-owner"
+
+    upgraded = tmp_path / "synthetic-v10.db"
+    migrate(snapshot, upgraded, approved=True)
+    db = Database(upgraded)
+    with db.transaction() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 10
+        conn.execute("""
+            INSERT INTO ai_model_preferences(owner_id,execution_mode)
+            VALUES ('synthetic-owner','local_only')
+        """)
+        conn.execute("""
+            INSERT INTO ai_models(owner_id,provider,model,availability,source)
+            VALUES ('synthetic-owner','ollama','synthetic-local','unverified','discovered')
+        """)
+        conn.execute("""
+            INSERT INTO ai_provider_credentials(owner_id,provider,key_version,ciphertext)
+            VALUES ('synthetic-owner','openai',1,?)
+        """, (b"x" * 29,))
+        conn.execute("""
+            INSERT INTO ai_response_cache(
+                owner_id,cache_key,provider,model,configuration_version,response,expires_at
+            ) VALUES ('synthetic-owner',?,'ollama','synthetic-local','test-v1','synthetic response',
+                      unixepoch()+60)
+        """, (b"k" * 32,))
+        conn.execute("""
+            INSERT INTO billing_subscriptions(
+                id,owner_id,plan_id,status,payment_provider,current_period_start,current_period_end
+            ) VALUES('synthetic-subscription','synthetic-owner','plan_free','active','disabled',
+                     unixepoch(),unixepoch()+2592000)
+        """)
+        conn.execute("""
+            INSERT INTO billing_credit_journals(
+                id,owner_id,idempotency_key,event_type,description
+            ) VALUES('synthetic-journal','synthetic-owner','restore-test','operator_adjustment',
+                     'synthetic restore entry')
+        """)
+        conn.execute("""
+            INSERT INTO billing_credit_entries(
+                owner_id,journal_id,debit_account,credit_account,amount
+            ) VALUES('synthetic-owner','synthetic-journal','operator_adjustment',
+                      'customer_wallet',11)
+        """)
+        conn.execute("""
+            INSERT INTO billing_synthetic_provider_intents(
+                id,owner_id,provider,operation,idempotency_key,request_sha256
+            ) VALUES('0123456789abcdef0123456789abcdef','synthetic-owner','stripe','checkout',
+                     'synthetic-checkout-idempotency','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+        """)
+        schema.verify_integrity(conn)
+
+    snapshot10, restored10 = tmp_path / "synthetic-v10.snapshot", tmp_path / "restored-v10.db"
+    backup(upgraded, snapshot10)
+    verify(snapshot10)
+    with pytest.raises(ValueError, match="restore"):
+        rollback(snapshot10, tmp_path / "unsafe-v10-rollback.db")
+    restore(snapshot10, restored10)
+    with Database(restored10).read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("""
+            SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
+        """).fetchone()[0] == "local_only"
+        assert conn.execute("""
+            SELECT availability FROM ai_models
+            WHERE owner_id='synthetic-owner' AND model='synthetic-local'
+        """).fetchone()[0] == "unverified"
+        assert conn.execute("""
+            SELECT length(ciphertext) FROM ai_provider_credentials
+            WHERE owner_id='synthetic-owner' AND provider='openai'
+        """).fetchone()[0] == 29
+        assert conn.execute("""
+            SELECT response FROM ai_response_cache WHERE owner_id='synthetic-owner'
+        """).fetchone()[0] == "synthetic response"
+        assert conn.execute("""
+            SELECT amount FROM billing_credit_entries
+            WHERE owner_id='synthetic-owner' AND journal_id='synthetic-journal'
+        """).fetchone()[0] == 11
+        assert conn.execute("""
+            SELECT status FROM billing_subscriptions
+            WHERE owner_id='synthetic-owner' AND id='synthetic-subscription'
+        """).fetchone()[0] == "active"
+        assert tuple(conn.execute("""
+            SELECT provider,state,network_attempts
+            FROM billing_synthetic_provider_intents
+            WHERE owner_id='synthetic-owner'
+        """).fetchone()) == ("stripe", "not_submitted", 0)
+        schema.verify_integrity(conn)
+    verify(snapshot10)
+
+
+def test_schema8_snapshot_rolls_back_and_upgrades_to_schema10_in_isolation(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "synthetic-v8.db", tmp_path / "synthetic-v8.snapshot"
+    with monkeypatch.context() as v8:
+        v8.setattr(schema, "REVISIONS", schema.REVISIONS[:8])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            conn.execute("""
+                INSERT INTO customers(id,email,password_hash)
+                VALUES('synthetic-v8-owner','v8@test.invalid','synthetic-hash')
+            """)
+    backup(source, snapshot)
+    verify(snapshot)
+
+    rolled_back = tmp_path / "rolled-back-v8.db"
+    rollback(snapshot, rolled_back)
+    with closing(sqlite3.connect(rolled_back)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("""
+            SELECT id FROM customers WHERE id='synthetic-v8-owner'
+        """).fetchone()[0] == "synthetic-v8-owner"
+        assert conn.execute("""
+            SELECT count(*) FROM sqlite_schema
+            WHERE type='table' AND name='billing_plans'
+        """).fetchone()[0] == 0
+
+    upgraded = tmp_path / "synthetic-v10-from-v8.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("""
+            SELECT id FROM billing_plans WHERE slug='free'
+        """).fetchone()[0] == "plan_free"
+        assert conn.execute("""
+            SELECT id FROM customers WHERE id='synthetic-v8-owner'
+        """).fetchone()[0] == "synthetic-v8-owner"
+        schema.verify_integrity(conn)

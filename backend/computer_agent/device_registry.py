@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import stat
@@ -312,6 +313,7 @@ class DeviceRegistry:
                 "device_id": canonical_device_id,
                 "device_record_id": device_record_id,
                 "device_token": token,
+                "customer_id": pairing["owner_id"],
                 "status": "active",
             }
 
@@ -341,20 +343,98 @@ class DeviceRegistry:
 
             return dict(row)
 
+    def store_capabilities(self, owner_id, device_record_id, capabilities, protocol_version=1):
+        if (not isinstance(capabilities, dict) or len(capabilities) > 100
+                or type(protocol_version) is not int or protocol_version not in (1, 2)):
+            raise DeviceRegistryError("Invalid device capabilities")
+        packed = json.dumps(
+            capabilities, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        )
+        if len(packed.encode("utf-8")) > 8192:
+            raise DeviceRegistryError("Device capabilities exceed their limit")
+        with self.db.transaction() as connection:
+            device = connection.execute("""
+                SELECT 1 FROM devices WHERE owner_id=? AND id=? AND status='active'
+            """, (owner_id, device_record_id)).fetchone()
+            if not device:
+                raise DeviceRegistryError("Device is unavailable")
+            exists = connection.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_capabilities'
+            """).fetchone()
+            if not exists:
+                return
+            connection.execute("""
+                INSERT INTO device_capabilities(
+                    owner_id,device_record_id,protocol_version,capabilities_json,updated_at
+                ) VALUES(?,?,?,?,unixepoch())
+                ON CONFLICT(owner_id,device_record_id) DO UPDATE SET
+                    protocol_version=excluded.protocol_version,
+                    capabilities_json=excluded.capabilities_json,updated_at=unixepoch()
+            """, (owner_id, device_record_id, protocol_version, packed))
+
+    def connection_event(self, owner_id, device_record_id, event, detail=""):
+        if event not in {"online", "offline", "rejected", "revoked", "credential_rotated"}:
+            raise ValueError("Invalid device connection event")
+        with self.db.transaction() as connection:
+            exists = connection.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_connection_events'
+            """).fetchone()
+            if exists:
+                connection.execute("""
+                    INSERT INTO device_connection_events(owner_id,device_record_id,event,detail)
+                    SELECT ?,?,?,? WHERE EXISTS (
+                        SELECT 1 FROM devices WHERE owner_id=? AND id=?
+                    )
+                """, (owner_id, device_record_id, event, detail[:200], owner_id, device_record_id))
+
+    def rotate_credential(self, owner_id, device_record_id):
+        """Replace the device secret atomically and return it exactly once."""
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise DeviceRegistryError("Valid owner_id is required")
+        token = secrets.token_urlsafe(32)
+        with self.db.transaction() as connection:
+            changed = connection.execute("""
+                UPDATE devices SET token_hash=?,last_seen=NULL
+                WHERE owner_id=? AND id=? AND status='active'
+            """, (self._hash(token), owner_id, device_record_id)).rowcount
+            if changed != 1:
+                raise DeviceRegistryError("Device not found or inactive")
+            audit(connection, owner_id, "device.credential_rotated", device_record_id)
+        self.connection_event(owner_id, device_record_id, "credential_rotated")
+        return token
+
     def list_devices(self, owner_id):
         with self.db.read() as connection:
-            rows = connection.execute(
-                """
-                SELECT id, device_id, device_name, status,
-                       created_at, last_seen, revoked_at
-                FROM devices
-                WHERE owner_id = ?
-                ORDER BY created_at DESC
-                """,
-                (owner_id,),
-            ).fetchall()
-
-            return [dict(row) for row in rows]
+            has_capabilities = connection.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_capabilities'
+            """).fetchone()
+            if has_capabilities:
+                rows = connection.execute("""
+                    SELECT d.id,d.device_id,d.device_name,d.status,d.created_at,d.last_seen,
+                        d.revoked_at,c.protocol_version,c.capabilities_json,c.updated_at capabilities_updated_at
+                    FROM devices d LEFT JOIN device_capabilities c
+                      ON c.owner_id=d.owner_id AND c.device_record_id=d.id
+                    WHERE d.owner_id=? ORDER BY d.created_at DESC
+                """, (owner_id,)).fetchall()
+                result = []
+                for row in rows:
+                    item = dict(row)
+                    item["device_record_id"] = item["id"]
+                    item["capabilities"] = json.loads(item.pop("capabilities_json") or "{}")
+                    result.append(item)
+                return result
+            rows = connection.execute("""
+                SELECT id,device_id,device_name,status,created_at,last_seen,revoked_at
+                FROM devices WHERE owner_id=? ORDER BY created_at DESC
+            """, (owner_id,)).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["device_record_id"] = item["id"]
+                item["capabilities"] = {}
+                result.append(item)
+            return result
 
     def revoke_device(self, owner_id, device_record_id):
         with self.db.transaction() as connection:

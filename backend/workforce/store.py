@@ -1,7 +1,6 @@
 """Tenant-scoped workforce projections and transactional transitions."""
 
 import json
-import os
 import re
 import time
 import uuid
@@ -337,12 +336,55 @@ class Workforce(Owned):
         return Work(claim, agent, reviewer, shared, args, [], external_context_allowed)
 
     def call(self, agent, info, claim=None):
-        self.conn.execute("""
+        execution_mode = info.get("execution_mode", "auto")
+        if execution_mode not in {
+            "auto", "best_quality", "fast", "low_cost", "free_tier", "local_only", "manual",
+        }:
+            execution_mode = "auto"
+        route_reason = info.get("route_reason")
+        if not isinstance(route_reason, dict):
+            route_reason = {}
+        route_json = json.dumps(route_reason, separators=(",", ":"), sort_keys=True)
+        if len(route_json) > 8192:
+            route_json = "{}"
+        cost = info.get("cost_micros")
+        if type(cost) is not int or cost < 0:
+            cost = None
+        cost_status = info.get("cost_status")
+        if cost_status not in {"unknown", "configured_estimate", "provider_reported"}:
+            cost_status = "unknown"
+        cache_hit = int(info.get("cache_hit") is True)
+        retries = info.get("retries", 0)
+        if type(retries) is not int or not 0 <= retries <= 2:
+            retries = 0
+        call = self.conn.execute("""
             INSERT INTO agent_calls(owner_id,task_id,run_id,agent,provider,model,outcome,duration_ms,
-                                    input_tokens,output_tokens,estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                                    input_tokens,output_tokens,estimated,execution_mode,route_reason_json,
+                                    cost_micros,cost_status,cache_hit,retries)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (self.owner_id, claim.task.id if claim else None, claim.run_id if claim else None,
               agent, info.get("provider"), info.get("model"), info["outcome"], info["duration_ms"],
-              info.get("input_tokens", 0), info.get("output_tokens", 0), info.get("estimated", False)))
+              info.get("input_tokens", 0), info.get("output_tokens", 0), info.get("estimated", False),
+              execution_mode, route_json, cost, cost_status, cache_hit, retries))
+        from billing import record_usage
+
+        record_usage(
+            self.conn, self.owner_id,
+            idempotency_key=f"agent-call:{call.lastrowid}",
+            category="ai_model_call",
+            quantity=info.get("input_tokens", 0) + info.get("output_tokens", 0),
+            unit="tokens",
+            cost_micros=cost,
+            details={"provider": info.get("provider"), "model": info.get("model")},
+        )
+        provider = info.get("provider")
+        if provider not in providers.names():
+            return
+        from model_gateway import record_provider_health
+
+        record_provider_health(
+            self.conn, self.owner_id, provider, info.get("outcome", "unknown")
+        )
 
     def settle_budget(self, claim, reservation, observations):
         """Replace a pre-call reservation with measured or conservative usage."""
@@ -359,22 +401,20 @@ class Workforce(Owned):
         if estimated:
             tokens = max(tokens, reservation["tokens"])
 
-        cost = 0
-        cost_rates_available = False
-        try:
-            from decimal import Decimal, ROUND_CEILING
-            input_rate = Decimal(os.getenv("NEX_AI_INPUT_COST_PER_1K_USD", ""))
-            output_rate = Decimal(os.getenv("NEX_AI_OUTPUT_COST_PER_1K_USD", ""))
-            if (input_rate.is_finite() and output_rate.is_finite()
-                    and input_rate >= 0 and output_rate >= 0):
-                cost_rates_available = True
-                cost = int((
-                    (input_rate * input_tokens + output_rate * output_tokens) * 1000
-                ).to_integral_value(rounding=ROUND_CEILING))
-        except Exception:
-            pass
-        if estimated or not cost_rates_available:
-            cost = max(cost, reservation["cost_micros"])
+        completed = [item for item in observations if item.get("outcome") == "completed"]
+        known_costs = [
+            item["cost_micros"] for item in completed
+            if type(item.get("cost_micros")) is int and item["cost_micros"] >= 0
+        ]
+        cost_is_known = (
+            bool(completed) and len(known_costs) == len(completed) and not estimated
+            and all(
+                item.get("outcome") == "completed"
+                and item.get("retries", 0) == 0
+                for item in observations
+            )
+        )
+        cost = sum(known_costs) if cost_is_known else reservation["cost_micros"]
 
         changed = self.conn.execute("""
             UPDATE tasks SET tokens_used=tokens_used+?,

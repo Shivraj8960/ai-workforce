@@ -2,6 +2,8 @@
 function renderWorkforce(agentOnly = false) {
     const main = document.querySelector(".main");
     if (!main || !customerSession.active()) return;
+    let requestedWorkflow = window.nexOpenWorkflowId || null;
+    delete window.nexOpenWorkflowId;
     main.innerHTML = `
         <header class="topbar"><div><h1>${agentOnly ? "AI Agents" : "AI Workforce"}</h1>
             <div class="subtitle">Persistent six-agent orchestration · live workspace state</div></div>
@@ -25,11 +27,17 @@ function renderWorkforce(agentOnly = false) {
             <form class="wf-form" id="wfObjectiveForm">
                 <label>Objective<input name="objective" maxlength="8000" required
                     placeholder="Research, analyze, and prepare a reviewed market report"></label>
+                <div>
+                    <label>Specialists <span class="task-meta">(optional — default is the full team)</span></label>
+                    <div id="wfObjectiveAgents" class="command-team"><small>Loading your team…</small></div>
+                </div>
                 <div class="wf-form-grid">
                     <label>Token budget<input name="token_budget" type="number" min="1" max="1000000" value="50000"></label>
                     <label>Parallel tasks<input name="parallelism" type="number" min="1" max="6" value="2"></label>
                     <label>Maximum replans<input name="max_replans" type="number" min="0" max="5" value="2"></label>
                     <label>Deadline (seconds)<input name="deadline_seconds" type="number" min="60" max="604800" value="86400"></label>
+                    <label>Planning provider<select name="planner_provider" id="wfPlannerProvider"><option value="">Bounded default</option></select>
+                        <span class="task-meta" id="wfPlannerPolicy">Provider-assisted planning follows workspace policy.</span></label>
                     <label>Project<select name="project_id" id="wfObjectiveProject"><option value="">No project</option></select></label>
                 </div>
                 <button id="wfAnalyzeObjective">Analyze and create plan</button>
@@ -76,13 +84,41 @@ function renderWorkforce(agentOnly = false) {
 
     const stop = new AbortController();
     let timer;
+    let streamController = null;
+    let streamWorkflow = null;
     let authorizedProviders = [];
     let refreshing = false;
-    let selectedWorkflow = null;
+    let selectedWorkflow = requestedWorkflow;
     let workflowCursor = 0;
     const current = () => main.querySelector("#wfAgents")?.isConnected && customerSession.active();
     const say = (element, text) => { if (element?.isConnected) element.textContent = text; };
     const fail = error => { if (error.status === 401) return; return error.message || "Request failed."; };
+    stop.signal.addEventListener("abort", () => streamController?.abort(), { once: true });
+    const followWorkflow = id => {
+        if (!id || streamWorkflow === id || !customerSession.active()) return;
+        streamController?.abort();
+        streamWorkflow = id;
+        streamController = new AbortController();
+        customerSession.stream(
+            `/workflows/${encodeURIComponent(id)}/events/stream`,
+            {
+                after: workflowCursor,
+                signal: streamController.signal,
+                onEvent: event => {
+                    if (selectedWorkflow !== id || !current()) return;
+                    const cursor = Number(event.id);
+                    if (Number.isSafeInteger(cursor) && cursor > workflowCursor) workflowCursor = cursor;
+                    void loadAutonomous(true);
+                },
+            },
+        ).catch(error => {
+            if (!streamController?.signal.aborted && current()) {
+                say(document.getElementById("wfConnection"), fail(error) || "Live updates disconnected");
+            }
+        }).finally(() => {
+            if (streamWorkflow === id) streamWorkflow = null;
+        });
+    };
     const loadAutonomous = async (background = false) => {
         if (agentOnly || !current()) return;
         try {
@@ -130,6 +166,12 @@ function renderWorkforce(agentOnly = false) {
             if (events.length) workflowCursor = eventData.last_event_id;
             const status = item.status;
             const draft = status === "draft" || status === "needs_clarification";
+            if (["approved", "queued", "running", "paused"].includes(status)) followWorkflow(id);
+            else if (streamWorkflow === id) {
+                streamController?.abort();
+                streamController = null;
+                streamWorkflow = null;
+            }
             const controls = [];
             if (status === "draft") controls.push('<button data-wf-workflow-action="approve">Approve this exact plan</button>');
             if (status === "approved" && item.approval_expired)
@@ -144,6 +186,15 @@ function renderWorkforce(agentOnly = false) {
                 controls.push('<button class="wf-secondary" data-wf-workflow-action="replan">Prepare bounded replan</button>');
             const planText = escapeHtml(JSON.stringify(item.plan, null, 2));
             const missing = (item.analysis.missing_information || []).map(text => `<li>${escapeHtml(text)}</li>`).join("");
+            const attachmentRows = (item.analysis.attachments || []).map(file => `
+                <div class="wf-event"><b>${escapeHtml(file.name)}</b> · text file read task ·
+                    workspace file ${escapeHtml(file.id)}</div>`).join("");
+            const planSteps = (item.plan.tasks || []).map((task, index) => `
+                <div class="workflow-step"><span class="workflow-step-marker">${index + 1}</span>
+                    <div class="workflow-step-body"><strong>${escapeHtml(task.title)}</strong>
+                        <p>${escapeHtml(task.assigned_to)} · ${escapeHtml(task.key)} · ${task.estimated_tokens} estimated tokens</p>
+                        <p>${task.dependencies?.length ? `Depends on ${task.dependencies.map(escapeHtml).join(", ")}` : "Ready to begin"}
+                            ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p></div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} · SHA-256 ${escapeHtml(file.sha256)}
@@ -161,7 +212,12 @@ function renderWorkforce(agentOnly = false) {
                         <form class="wf-form" id="wfClarifyForm"><label>Clarify the objective
                             <textarea name="objective" maxlength="8000" required>${escapeHtml(item.objective)}</textarea></label>
                             <button>Update analysis and plan</button></form>` : ""}
-                    <label class="wf-form">Reviewable plan JSON<textarea id="wfPlanJson" rows="14">${planText}</textarea></label>
+                    ${attachmentRows ? `<h3>Attached workspace files</h3>${attachmentRows}
+                        <p class="task-meta">File contents are shared with local models, or with external providers only when workspace privacy settings explicitly allow it.</p>` : ""}
+                    <h3>Workflow plan</h3><div class="workflow-timeline">${planSteps}</div>
+                    <details class="wf-plan-advanced"><summary>Inspect or edit the exact plan JSON</summary>
+                        <label class="wf-form">Reviewable plan JSON<textarea id="wfPlanJson" rows="14">${planText}</textarea></label>
+                    </details>
                     ${draft ? '<button class="wf-secondary" data-wf-save-plan>Save plan edits</button>' : ""}
                     <div class="wf-buttons">${controls.join("")}</div>
                     <h3>Deliverables</h3>${files || '<p class="task-meta">No artifacts published yet.</p>'}
@@ -195,6 +251,29 @@ function renderWorkforce(agentOnly = false) {
                 if (accountRelease) accountRelease.disabled = !data.controls.emergency_stop;
             }
             authorizedProviders = data.providers || [];
+            const plannerSelect = document.getElementById("wfPlannerProvider");
+            if (plannerSelect) {
+                const previousProvider = plannerSelect.value;
+                plannerSelect.innerHTML = `<option value="">Bounded default</option>${data.planning_provider_enabled
+                    ? authorizedProviders.map(provider =>
+                        `<option value="${escapeHtml(provider)}">${escapeHtml(provider)}</option>`).join("")
+                    : ""}`;
+                plannerSelect.disabled = !data.planning_provider_enabled || authorizedProviders.length === 0;
+                plannerSelect.value = authorizedProviders.includes(previousProvider) && data.planning_provider_enabled
+                    ? previousProvider : "";
+                const policy = document.getElementById("wfPlannerPolicy");
+                if (policy) policy.textContent = data.planning_provider_enabled
+                    ? "Optional provider-assisted planning is enabled by workspace policy."
+                    : "Provider-assisted planning is disabled by workspace policy.";
+            }
+            const plannerAgents = document.getElementById("wfObjectiveAgents");
+            if (plannerAgents) {
+                const selectedNames = new Set([...plannerAgents.querySelectorAll("input:checked")].map(input => input.value));
+                plannerAgents.innerHTML = agents.map(agent => `<label title="${escapeHtml(agent.specialty)}">
+                    <input type="checkbox" name="wf_agent_names" value="${escapeHtml(agent.name)}"
+                        ${selectedNames.has(agent.name) ? "checked" : ""}>
+                    <span>${escapeHtml(agent.name)}</span></label>`).join("");
+            }
             document.getElementById("wfConnection").textContent = "Session connected · refreshed live";
             for (const [id, value] of Object.entries({
                 wfAvailable: statistics.available, wfTotal: statistics.total,
@@ -256,7 +335,8 @@ function renderWorkforce(agentOnly = false) {
                     <span>${agent.metrics.input_tokens + agent.metrics.output_tokens} tokens${agent.metrics.estimated_calls ? " · some estimated" : ""}</span>
                     <span>${agent.metrics.avg_ms} ms avg.</span></div>
                     ${agent.running_task ? `<div class="wf-current">Working on ${escapeHtml(agent.running_task)}</div>` : ""}
-                    <div class="wf-buttons"><button class="wf-secondary" data-wf-agent-action="${agent.paused ? "resume" : "pause"}">${agent.paused ? "Resume agent" : "Pause agent"}</button>
+                    <div class="wf-buttons"><button class="wf-secondary" data-wf-open-agent>Open agent workspace</button>
+                    <button class="wf-secondary" data-wf-agent-action="${agent.paused ? "resume" : "pause"}">${agent.paused ? "Resume agent" : "Pause agent"}</button>
                     <button class="wf-secondary" data-wf-configure="${escapeHtml(agent.name)}">Configure</button></div>
                 </article>`).join("");
             const list = document.getElementById("wfTasks");
@@ -368,6 +448,10 @@ function renderWorkforce(agentOnly = false) {
         for (const key of ["token_budget", "parallelism", "max_replans", "deadline_seconds"])
             body[key] = Number(body[key]);
         body.project_id ||= null;
+        body.planner_provider ||= null;
+        const selectedNames = [...form.querySelectorAll('input[name="wf_agent_names"]:checked')]
+            .map(input => input.value);
+        if (selectedNames.length) body.agent_names = selectedNames;
         const button = document.getElementById("wfAnalyzeObjective");
         button.disabled = true;
         try {
@@ -400,6 +484,10 @@ function renderWorkforce(agentOnly = false) {
         const card = event.target.closest("[data-wf-agent]");
         if (!card) return;
         const name = card.dataset.wfAgent;
+        if (event.target.closest("[data-wf-open-agent]")) {
+            await renderAgentInterface(name);
+            return;
+        }
         const action = event.target.closest("[data-wf-agent-action]")?.dataset.wfAgentAction;
         if (action) {
             try { await api(`/agents/${encodeURIComponent(name)}/${action}`, { method: "POST" }); await display(); }
@@ -516,4 +604,204 @@ function renderWorkforce(agentOnly = false) {
     });
     display();
     timer = setInterval(() => { if (!current()) { clearInterval(timer); stop.abort(); return; } display(); }, 3000);
+}
+
+async function renderAgentInterface(name) {
+    const main = document.querySelector(".main");
+    if (!main || !customerSession.active()) return;
+    main.innerHTML = `
+        <header class="topbar">
+            <div><div class="eyebrow">Specialist workspace</div><h1>${escapeHtml(name)}</h1>
+                <p class="subtitle">Agent profile, assigned work, and recent activity.</p></div>
+            <button class="wf-secondary" type="button" data-agent-back>Back to agents</button>
+        </header>
+        <section class="wf-agent-interface"><article class="card" id="agentIdentity"><div class="task-meta">Loading agent identity…</div></article>
+            <article class="card"><h2>Assign this specialist work</h2>
+                <form class="wf-form" id="agentAssignForm">
+                    <label>Task title<input name="title" maxlength="200" required placeholder="Describe the outcome"></label>
+                    <label>Instructions<textarea name="description" maxlength="16000" rows="4" required></textarea></label>
+                    <label>Project<select name="project_id"><option value="">No project</option></select></label>
+                    <label class="wf-check"><input type="checkbox" name="review"> Request a Reviewer check</label>
+                    <button type="submit">Assign work</button><span class="wf-message" role="status"></span>
+                </form>
+            </article>
+        </section>
+        <section class="content-grid wf-gap">
+            <article class="card"><div class="card-header"><div><h2>Assigned work</h2><span class="task-meta">Tasks currently routed to this specialist</span></div>
+                <span class="view" id="agentTaskCount">Loading…</span></div><div id="agentTasks"></div></article>
+            <article class="card"><div class="card-header"><div><h2>Recent activity</h2><span class="task-meta">Provider calls and execution history</span></div></div>
+                <div id="agentActivity" class="wf-activity"></div></article>
+        </section>`;
+
+    const identity = document.getElementById("agentIdentity");
+    const taskHolder = document.getElementById("agentTasks");
+    const activityHolder = document.getElementById("agentActivity");
+    try {
+        const encodedName = encodeURIComponent(name);
+        const [snapshot, activity, history, projects, memoryData] = await Promise.all([
+            api("/workforce/status"),
+            api(`/agents/${encodedName}/activity`),
+            api("/workforce/history"),
+            api("/projects"),
+            api(`/knowledge/agents/${encodedName}/memories`),
+        ]);
+        if (!identity.isConnected) return;
+        const profile = snapshot.agents.find(agent => agent.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+        if (!profile) throw new Error("Agent profile is unavailable in this workspace.");
+        const tasks = snapshot.tasks.filter(task =>
+            String(task.assigned_to || "").toLocaleLowerCase() === profile.name.toLocaleLowerCase());
+        identity.innerHTML = `
+            <div class="wf-agent-identity"><span class="wf-avatar">${escapeHtml(profile.name.slice(0, 1))}</span>
+                <div><h2>${escapeHtml(profile.name)}</h2><p>${escapeHtml(profile.specialty)}</p></div>
+                <span class="badge">${profile.paused ? "Paused" : profile.available ? "Available" : "Working"}</span></div>
+            <div class="wf-metrics">
+                <span>${profile.metrics.calls} provider calls</span><span>${profile.metrics.successful} completed</span>
+                <span>${profile.metrics.input_tokens + profile.metrics.output_tokens} tokens</span>
+                <span>${profile.metrics.avg_ms} ms avg.</span></div>
+            <div class="wf-agent-info wf-gap">
+                <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty)}</p></div>
+                <div><h3>Role</h3><p>${escapeHtml(profile.role)}</p></div>
+                <div><h3>Goal</h3><p>${escapeHtml(profile.goal)}</p></div>
+                <div><h3>Capabilities</h3><p>${escapeHtml(profile.capabilities.join(" · "))}</p></div>
+                <div><h3>Current assignment</h3><p>${escapeHtml(profile.running_task || "No task is running")}</p></div>
+                <div><h3>Model routing</h3><p>${escapeHtml(profile.provider || "Workspace automatic routing")} ·
+                    ${profile.timeout_seconds}s timeout · ${profile.retries} retries</p></div>
+            </div>
+            <div class="wf-buttons">
+                <button type="button" class="wf-secondary" data-agent-toggle="${profile.paused ? "resume" : "pause"}">
+                    ${profile.paused ? "Resume specialist" : "Pause specialist"}
+                </button>
+                <button type="button" class="wf-secondary" data-agent-configure>Configure profile</button>
+                <button type="button" class="wf-secondary" data-agent-memory>Memory settings</button>
+            </div>
+            <div id="agentConfiguration"></div>`;
+        document.getElementById("agentTaskCount").textContent = `${tasks.length} task${tasks.length === 1 ? "" : "s"}`;
+        taskHolder.innerHTML = tasks.length ? tasks.slice().reverse().map(task => `
+            <div class="task" data-agent-task="${escapeHtml(task.id)}">
+                <div class="task-top"><span class="task-name">${escapeHtml(task.title)}</span>
+                    <span class="badge wf-state-${escapeHtml(task.state)}">${escapeHtml(task.state)}</span></div>
+                <div class="task-meta">${escapeHtml(task.id)} · ${escapeHtml(task.phase || "Ready")} · ${task.progress}%</div>
+                <div class="wf-buttons">
+                    ${task.state === "assigned" && task.approval_status !== "awaiting_approval"
+                        ? '<button class="wf-secondary" data-agent-task-action="execute">Run task</button>' : ""}
+                    ${task.state === "paused" ? '<button class="wf-secondary" data-agent-task-action="resume">Resume</button>' :
+                        ["assigned", "waiting", "running"].includes(task.state)
+                            ? '<button class="wf-secondary" data-agent-task-action="pause">Pause</button>' : ""}
+                    ${["assigned", "waiting", "running", "paused"].includes(task.state)
+                        ? '<button class="wf-secondary danger" data-agent-task-action="cancel">Cancel</button>' : ""}
+                    ${task.approval_status === "awaiting_approval"
+                        ? '<span class="task-meta">Waiting for approval</span>' : ""}
+                </div>
+            </div>`).join("") : '<div class="task-meta">No work is currently assigned to this specialist.</div>';
+        const calls = (activity.calls || []).slice(0, 6).map(item => `
+            <div class="wf-event"><b>${escapeHtml(item.outcome)}</b> · ${escapeHtml(item.provider || "—")}
+                ${escapeHtml(item.model || "")} · ${escapeHtml(item.duration_ms)} ms
+                <div>${escapeHtml(item.created_at)}</div></div>`).join("");
+        const executions = (history.history || []).filter(item => item.agent === profile.name).slice(0, 5).map(item => `
+            <div class="wf-event"><b>${escapeHtml(item.status)}</b> · ${escapeHtml(item.title)}
+                · ${escapeHtml(item.created_at)}<div>${formatExecutionResult(item.result)}</div></div>`).join("");
+        activityHolder.innerHTML = `<div><h3>Provider activity</h3>${calls || '<p class="task-meta">No provider activity recorded.</p>'}</div>
+            <div><h3>Recent executions</h3>${executions || '<p class="task-meta">No execution history recorded.</p>'}</div>`;
+        const memories = memoryData.memories || [];
+        activityHolder.insertAdjacentHTML("afterend", `
+            <section class="card wf-gap" id="agentMemorySettings">
+                <div class="card-header"><div><h2>Agent memory</h2>
+                    <span class="task-meta">${memories.length} active memory records · retention follows workspace privacy settings</span></div>
+                    <button type="button" class="wf-secondary" data-agent-memory>Manage memory</button></div>
+                ${memories.length ? memories.slice(0, 5).map(memory => `
+                    <div class="wf-event"><b>${escapeHtml(memory.memory_type)}</b> · ${escapeHtml(memory.visibility)} ·
+                        ${escapeHtml(memory.provenance)} · ${escapeHtml(memory.expires_at || "No expiry")}
+                        <p>${escapeHtml(memory.content)}</p></div>`).join("")
+                    : '<p class="task-meta">No active memory records are saved for this agent.</p>'}
+            </section>`);
+        const projectSelect = document.querySelector("#agentAssignForm select[name=project_id]");
+        projectSelect.innerHTML = '<option value="">No project</option>' + (projects.projects || []).map(project =>
+            `<option value="${escapeHtml(project.id)}">${escapeHtml(project.name)}</option>`).join("");
+
+        main.querySelector("[data-agent-back]").addEventListener("click", () => renderWorkforce(true));
+        main.querySelector("[data-agent-toggle]").addEventListener("click", async event => {
+            event.currentTarget.disabled = true;
+            try {
+                await api(`/agents/${encodedName}/${event.currentTarget.dataset.agentToggle}`, { method: "POST" });
+                await renderAgentInterface(profile.name);
+            } catch (error) {
+                event.currentTarget.disabled = false;
+                identity.querySelector(".wf-message")?.replaceChildren(document.createTextNode(error.message));
+            }
+        });
+        main.querySelector("[data-agent-configure]").addEventListener("click", () => {
+            const panel = document.getElementById("agentConfiguration");
+            panel.innerHTML = `<form class="wf-form" id="agentConfigureForm">
+                <h3>Configure ${escapeHtml(profile.name)}</h3>
+                <label>Role<input name="role" maxlength="200" value="${escapeHtml(profile.role)}" required></label>
+                <label>Goal<input name="goal" maxlength="8000" value="${escapeHtml(profile.goal)}" required></label>
+                <label>Additional instructions<textarea name="instructions" maxlength="4000" rows="4">${escapeHtml(profile.instructions || "")}</textarea></label>
+                <label>Provider<select name="provider"><option value="">Automatic</option>${(snapshot.providers || []).map(provider =>
+                    `<option value="${escapeHtml(provider)}" ${profile.provider === provider ? "selected" : ""}>${escapeHtml(provider)}</option>`).join("")}</select></label>
+                <div class="wf-form-grid"><label>Timeout (seconds)<input name="timeout_seconds" type="number" min="1" max="300" value="${profile.timeout_seconds}"></label>
+                    <label>Retries<input name="retries" type="number" min="0" max="2" value="${profile.retries}"></label></div>
+                <button type="submit">Save profile</button><span class="wf-message" role="status"></span></form>`;
+            panel.querySelector("form").addEventListener("submit", async event => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                const body = Object.fromEntries(new FormData(form));
+                body.timeout_seconds = Number(body.timeout_seconds);
+                body.retries = Number(body.retries);
+                body.provider ||= null;
+                try {
+                    await api(`/agents/${encodedName}/configure`, { method: "POST", body });
+                    await renderAgentInterface(profile.name);
+                } catch (error) {
+                    form.querySelector(".wf-message").textContent = error.message;
+                }
+            });
+        });
+        main.querySelectorAll("[data-agent-memory]").forEach(button => button.addEventListener("click", () => {
+            window.nexMemoryAgentFilter = profile.name;
+            if (typeof openNavigation === "function") openNavigation("Memory");
+            else renderKnowledgeDashboard("memories");
+        }));
+        taskHolder.addEventListener("click", async event => {
+            const button = event.target.closest("[data-agent-task-action]");
+            if (!button) return;
+            const taskId = button.closest("[data-agent-task]")?.dataset.agentTask;
+            if (!taskId) return;
+            button.disabled = true;
+            try {
+                if (button.dataset.agentTaskAction === "execute") {
+                    await api(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" });
+                } else {
+                    await api(`/tasks/${encodeURIComponent(taskId)}/${button.dataset.agentTaskAction}`, {
+                        method: "POST",
+                    });
+                }
+                await renderAgentInterface(profile.name);
+            } catch (error) {
+                button.disabled = false;
+                button.insertAdjacentText("afterend", ` ${error.message || "Task control failed."}`);
+            }
+        });
+        document.getElementById("agentAssignForm").addEventListener("submit", async event => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const body = Object.fromEntries(new FormData(form));
+            body.assigned_to = profile.name;
+            body.project_id ||= null;
+            body.review = form.elements.review.checked;
+            const button = form.querySelector("button");
+            button.disabled = true;
+            try {
+                await api("/tasks", { method: "POST", body });
+                form.reset();
+                await renderAgentInterface(profile.name);
+            } catch (error) {
+                form.querySelector(".wf-message").textContent = error.message;
+                button.disabled = false;
+            }
+        });
+    } catch (error) {
+        identity.textContent = error.message || "Unable to load this agent workspace.";
+        taskHolder.textContent = "Assigned work is unavailable.";
+        activityHolder.textContent = "Activity is unavailable.";
+    }
 }

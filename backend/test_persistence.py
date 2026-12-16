@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 import agent_executor
 import main
+import providers
 from auth import verify_password
 from computer_agent.approval_store import PersistentApprovalManager
 from computer_agent.permissions import ActionCategory, PolicyError
@@ -34,6 +35,12 @@ def app_env(monkeypatch):
     monkeypatch.setenv("NEX_ALLOW_PUBLIC_REGISTRATION", "true")
     for key in ("NEX_API_KEY", "NEX_JWT_SECRET", "NEX_RATE_LIMIT_SECRET"):
         monkeypatch.setenv(key, secrets.token_hex(32))
+    monkeypatch.setenv("NEX_SMTP_HOST", "smtp.synthetic.invalid")
+    monkeypatch.setenv("NEX_SMTP_PORT", "587")
+    monkeypatch.setenv("NEX_SMTP_SECURITY", "starttls")
+    monkeypatch.delenv("NEX_SMTP_USER", raising=False)
+    monkeypatch.delenv("NEX_SMTP_PASSWORD", raising=False)
+    monkeypatch.setenv("NEX_SMTP_FROM", "nex-test@test.invalid")
 
 
 @pytest.fixture
@@ -277,11 +284,12 @@ def test_atomic_result_failure_and_fresh_decision(store, monkeypatch):
 
 
 def test_provider_exceptions_do_not_leak_or_strand_claims(store, monkeypatch):
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise RuntimeError("sensitive provider detail")
 
-    for provider in ("execute_with_mercury", "execute_with_gemini", "execute_with_ollama"):
-        monkeypatch.setattr(agent_executor, provider, unavailable)
+    # execute_agent now invokes providers.generate directly; patching the old
+    # provider-specific compatibility helpers never reached the request path.
+    monkeypatch.setattr(providers, "generate", unavailable)
     with store.transaction() as conn:
         Tasks(conn, "a").create(Task(id="io", title="IO", owner_id="a", assigned_to="Writer"))
     with TestClient(main.app) as client:

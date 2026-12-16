@@ -1,12 +1,7 @@
-import os
 from typing import Dict
 
-from dotenv import load_dotenv
 import providers
-
-
-# Always load the .env file located beside this Python file.
-load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+from model_gateway import ModelRoutingError
 
 
 AGENT_CONFIG = {
@@ -208,7 +203,33 @@ def _execute_agent_once(
     if options.pop("review", False):
         prompt += ('\nFor this verification step omit all headings and handoff text. Return ONLY JSON: '
                    '{"verdict":"accept" or "revise","feedback":"specific findings"}.')
-    result = providers.generate(prompt, **options)
+        review = True
+    else:
+        review = False
+    gateway = options.pop("model_gateway", None)
+    if gateway is not None:
+        from model_gateway import generate as generate_model
+
+        selected_provider = options.pop("provider", None)
+        result = generate_model(
+            gateway["db"], gateway["owner"],
+            {"name": agent, "provider": selected_provider},
+            prompt,
+            external_context_allowed=gateway["external_context_allowed"],
+            task_id=gateway.get("task_id"),
+            token_limit=options.pop("token_limit", 2048),
+            timeout=options.pop("timeout", 90),
+            stream=options.pop("stream", None),
+            on_delta=options.pop("on_delta", None),
+            observe=options.pop("observe", None),
+            stopped=options.pop("stopped", lambda: False),
+            authorize=options.pop("authorize", None),
+            response_format="json" if review else None,
+            required_capabilities=("text_generation",),
+            selection=gateway.get("selection"),
+        )
+    else:
+        result = providers.generate(prompt, **options)
     return {"agent": agent, "task": task_title, "status": "completed", **result}
 
 
@@ -236,6 +257,8 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     try:
         return _execute_agent_once(agent, task_title, task_description, previous_context, options)
     except providers.ProviderError as exc:
+        code = str(exc)
+    except ModelRoutingError as exc:
         code = str(exc)
     except Exception:
         code = "internal"

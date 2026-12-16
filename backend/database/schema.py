@@ -9,7 +9,8 @@ SECURITY_ID = 0x4E455853
 REVISIONS = (
     "001_workforce.sql", "002_security.sql", "003_identity.sql",
     "004_workforce_engine.sql", "005_autonomous_workflows.sql",
-    "006_knowledge_memory.sql",
+    "006_knowledge_memory.sql", "007_computer_automation.sql", "008_ai_models.sql",
+    "009_billing.sql", "010_synthetic_payment_intents.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -26,6 +27,24 @@ OWNED_TABLES = {
         "memory_index_jobs", "memory_embeddings",
         "retrieval_events", "source_citations",
     ),
+    7: (
+        "device_capabilities", "device_connection_events",
+        "automation_permissions", "computer_commands",
+        "computer_command_events", "computer_checkpoints",
+        "browser_sessions", "automation_audit_events",
+    ),
+    8: (
+        "ai_model_preferences", "ai_agent_model_preferences",
+        "ai_provider_credentials", "ai_models", "ai_provider_circuit_breakers",
+        "ai_response_cache", "ai_model_evaluations",
+    ),
+    9: (
+        "billing_subscriptions", "billing_checkout_sessions", "billing_invoices",
+        "billing_refunds", "billing_credit_journals", "billing_credit_entries",
+        "billing_usage_events", "billing_notifications", "organizations",
+        "organization_members", "organization_invites", "billing_reconciliation_runs",
+    ),
+    10: ("billing_synthetic_provider_intents",),
 }
 
 

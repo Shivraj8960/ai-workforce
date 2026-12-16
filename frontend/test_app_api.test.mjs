@@ -9,7 +9,7 @@ const source = readFileSync(new URL("./session.js", import.meta.url), "utf8");
 function tab(fetch, origin = "https://app.test.invalid", prefix = "") {
     const screens = [];
     const client = vm.runInNewContext(`${source}\n({ api, customerSession, buildApiUrl })`, {
-        fetch, URL, AbortSignal, location: new URL(origin),
+        fetch, URL, AbortSignal, AbortController, TextDecoder, TextEncoder, location: new URL(origin),
         document: { querySelector: () => ({ content: prefix }) },
         showLoginScreen: text => screens.push(text),
         setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout
@@ -64,6 +64,23 @@ test("public calls omit credentials; only the session supplies customer authoriz
     }
 });
 
+test("public plan catalog is unauthenticated read-only and still omits ambient credentials", async () => {
+    const requests = [];
+    const { api } = tab(async (url, options) => {
+        requests.push({ url, options });
+        return Response.json({ plans: [] });
+    });
+    assert.deepEqual(await api("/billing/plans"), { plans: [] });
+    await assert.rejects(api("/billing/plans", { method: "POST", body: {} }));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url.pathname, "/billing/plans");
+    assert.equal(requests[0].options.method, "GET");
+    assert.equal(requests[0].options.credentials, "omit");
+    assert.equal(requests[0].options.redirect, "error");
+    assert.equal(requests[0].options.cache, "no-store");
+    assert.equal("Authorization" in requests[0].options.headers, false);
+});
+
 test("workflow dashboards may background-poll only allowlisted tenant read routes", async () => {
     const requests = [];
     const { api, customerSession } = tab(async (url, options) => {
@@ -106,6 +123,50 @@ test("deliverable downloads require an allowlisted path and customer bearer sess
     assert.equal(requests[1].options.cache, "no-store");
     await assert.rejects(customerSession.download(`/workflows/${workflow}/start`));
     await assert.rejects(customerSession.download("https://other.invalid/file"));
+    assert.equal(requests.length, 2);
+});
+
+test("workflow event streams resume from a validated cursor and use the customer session", async () => {
+    const requests = [];
+    const { customerSession } = tab(async (url, options) => {
+        requests.push({ url, options });
+        if (url.pathname === "/auth/login") return Response.json(session());
+        const frames = [
+            "id: 12\nevent: task.completed\ndata: {\"task_id\":\"",
+            "TASK-synthetic\"}\n\n",
+        ];
+        return new Response(new ReadableStream({
+            start(controller) {
+                const encoder = new TextEncoder();
+                for (const frame of frames) controller.enqueue(encoder.encode(frame));
+                controller.close();
+            },
+        }), { headers: { "Content-Type": "text/event-stream" } });
+    });
+    await customerSession.submit("/auth/login", {});
+    const workflow = "WF-" + "d".repeat(32);
+    const events = [];
+    await customerSession.stream(`/workflows/${workflow}/events/stream`, {
+        after: 8,
+        onEvent: event => events.push(event),
+    });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, "12");
+    assert.equal(events[0].event, "task.completed");
+    assert.deepEqual(JSON.parse(events[0].data), { task_id: "TASK-synthetic" });
+    assert.equal(requests[1].url.pathname, `/workflows/${workflow}/events/stream`);
+    assert.equal(requests[1].url.searchParams.get("after"), "8");
+    assert.equal(requests[1].options.headers.Accept, "text/event-stream");
+    assert.ok(requests[1].options.headers.Authorization.startsWith("Bearer "));
+    assert.equal(requests[1].options.credentials, "omit");
+    assert.equal(requests[1].options.redirect, "error");
+    assert.equal(requests[1].options.cache, "no-store");
+    await assert.rejects(customerSession.stream(`/workflows/${workflow}/events/stream`, {
+        after: -1, onEvent() {},
+    }));
+    await assert.rejects(customerSession.stream("/workflows/WF-invalid/events/stream", {
+        onEvent() {},
+    }));
     assert.equal(requests.length, 2);
 });
 

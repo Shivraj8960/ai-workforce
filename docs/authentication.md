@@ -17,15 +17,21 @@ application databases need the [verified offline upgrade](backend-storage.md).
 | --- | --- |
 | `NEX_ENV` | Defaults to `production`. Restrict `development` to local machines. |
 | `NEX_JWT_SECRET` | Independent random signing key of at least 32 bytes, stable across restarts. |
-| `NEX_RATE_LIMIT_SECRET` | Separate random key of at least 32 bytes for rate-limit pseudonyms. Required for device pairing. Auth-only installations without it derive a domain-separated rate key. |
-| `NEX_API_KEY` | Independent server-to-server credential for production `/` and API documentation. |
+| `NEX_RATE_LIMIT_SECRET` | Separate random key of at least 32 bytes for rate-limit pseudonyms. Required in staging/production. |
+| `NEX_API_KEY` | Independent server-to-server credential, required in staging/production for `/` and API documentation. |
 | `NEX_ALLOW_PUBLIC_REGISTRATION` | Set to `true` to allow production signups. Development permits registration by default. |
 | `NEX_REQUIRE_EMAIL_VERIFICATION` | Defaults to `true` for new registrations. Explicit `false` enables immediate sign-in for compatibility. It never grants verified status or admin privileges. |
-| `NEX_PUBLIC_ORIGIN` | Exact HTTPS origin serving the dashboard at `/`, without a trailing slash or path. Used for email links and browser-origin checks. |
-| `NEX_CORS_ORIGINS` | Optional comma-separated exact HTTPS origins; no wildcard or credentialed CORS. Defaults to same-origin only in production. |
-| `NEX_SMTP_HOST`, `NEX_SMTP_FROM` | SMTP relay hostname and authorized sender address. |
+| `NEX_PUBLIC_ORIGIN` | Exact HTTPS origin serving the dashboard at `/`, without a trailing slash or path. Required in staging/production. |
+| `NEX_CORS_ORIGINS` | Comma-separated exact HTTPS origins; required in staging/production, no wildcard or credentialed CORS. |
+| `NEX_TRUSTED_HOSTS` | Explicit comma-separated hostnames accepted by the backend; required in staging/production and must include the public-origin host. |
+| `NEX_AI_CREDENTIAL_ENCRYPTION_KEY` | Base64-encoded 32-byte key for encrypted customer model credentials. Staging/production may instead use a versioned key ring and active key version. |
+| `NEX_SMTP_HOST`, `NEX_SMTP_FROM` | SMTP relay hostname and authorized sender address; required in staging/production. |
 | `NEX_SMTP_SECURITY`, `NEX_SMTP_PORT` | `starttls` (default, port 587) or `tls` (implicit TLS, port 465); both verify the server certificate. Plain `local` mode is for an unauthenticated loopback test sink in development only. |
 | `NEX_SMTP_USER`, `NEX_SMTP_PASSWORD` | Supply both through the server's secret manager if the relay requires authentication. |
+| `NEX_DATABASE_PATH` | Absolute path to an owner-private SQLite database; staging must use its own isolated file and never a production path. |
+| `NEX_WORKFLOW_CONCURRENCY`, `NEX_MAX_CONCURRENT_WORKFLOWS` | Worker limits, bounded at startup. |
+| `NEX_MAX_UPLOAD_BYTES` | Request-body cap for file/knowledge uploads, bounded at startup. |
+| `NEX_BILLING_PROVIDER`, `NEX_BILLING_LIVE_ENABLED` | Keep billing `disabled` and live billing `false`. `true` is rejected; Stripe/Razorpay test-mode transports are not wired to billing routes and their tests use mocked responses. |
 
 Keep signing, rate-limit, service and SMTP credentials out of frontend files.
 Serve `frontend/` over HTTPS and route API requests to the backend on the
@@ -111,10 +117,13 @@ Admin status and role changes, password changes and self-deactivation require
 `current_password`. Password changes also require `new_password`. Privileged
 controls appear under **Account** after a new sign-in.
 
-For local verification install `backend/requirements-test.txt` and either
-Chrome/Chromium or the Playwright Chromium runtime. Run `python -m pytest
--q backend local_agent/tests` from the repository root with `PYTHONPATH=backend`
-and `PYTHON_DOTENV_DISABLED=1` in a clean environment. The pytest fixtures use
-temporary SQLite files, synthetic credentials, loopback SMTP and a loopback
-HTTP server for Chrome. Run `node --test frontend/test_app_api.test.mjs` for
-client-side credential, navigation and refresh checks.
+For local verification install `backend/requirements-test.txt` and
+`local_agent/requirements.txt`, then install the isolated Playwright Chromium
+runtime. Run `python -m pytest -q -rs` from `backend/` and
+`python -m pytest -q -rs local_agent/tests` from the repository root, with
+`PLAYWRIGHT_BROWSERS_PATH` set to a private test-only browser directory. The
+fixtures use temporary SQLite files, synthetic credentials, loopback SMTP and
+a loopback HTTP server. Run `node --test frontend/test_app_api.test.mjs` for
+client-side credential, navigation and refresh checks. `python nex_config.py
+--check` from `backend/` validates runtime configuration without displaying
+values.

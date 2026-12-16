@@ -1,6 +1,7 @@
 """Customer-session routes for the persistent workforce."""
 
 import json
+import os
 import sqlite3
 from typing import Annotated, Literal
 
@@ -75,7 +76,12 @@ def router(repository, current_customer):
     @api.get("/workforce/status")
     def status(customer=current):
         with repository(Workforce, customer) as workforce:
-            return workforce.snapshot()
+            return {
+                **workforce.snapshot(),
+                "planning_provider_enabled": (
+                    os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() == "true"
+                ),
+            }
 
     @api.get("/agents")
     def agents(customer=current):
@@ -140,10 +146,19 @@ def router(repository, current_customer):
             agent = workforce.agent(name)
             calls = workforce.conn.execute("""
                 SELECT task_id,run_id,provider,model,outcome,duration_ms,input_tokens,output_tokens,
-                       estimated,created_at FROM agent_calls
+                       estimated,execution_mode,route_reason_json,cost_micros,cost_status,
+                       cache_hit,retries,created_at FROM agent_calls
                 WHERE owner_id=? AND agent=? COLLATE NOCASE ORDER BY id DESC LIMIT 100
             """, (workforce.owner_id, agent["name"]))
-            return {"calls": [dict(r) for r in calls]}
+            result = []
+            for row in calls:
+                item = dict(row)
+                try:
+                    item["route_reason"] = json.loads(item.pop("route_reason_json"))
+                except (TypeError, ValueError):
+                    item["route_reason"] = {}
+                result.append(item)
+            return {"calls": result}
 
     @api.post("/tasks", status_code=201)
     def create_task(body: Job, customer=current):
