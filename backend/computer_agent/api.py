@@ -7,7 +7,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from computer_agent.automation import (
@@ -15,6 +15,7 @@ from computer_agent.automation import (
     make_envelope,
 )
 from computer_agent.permissions import PolicyError
+import phase4_agent
 
 
 class PermissionRequest(BaseModel):
@@ -286,12 +287,21 @@ def create_router(
             customer["id"], device_record_id, capability,
         )
 
-    @api.post("/computer/agent/devices/{device_record_id}/commands", status_code=201)
+    @api.post("/computer/agent/devices/{device_record_id}/commands", status_code=201,
+              responses={202: {"description": "Phase 4 command pending approval"}})
     async def request_command(
         device_record_id: str,
-        request: CommandRequest,
+        request: CommandRequest | phase4_agent.AgentCommandRequest,
+        http_request: Request,
+        response: Response,
         customer: dict = Depends(get_current_customer),
     ):
+        # The schemas forbid extra keys. A mixed envelope can never fall
+        # through to the other protocol's authorization or execution path.
+        if isinstance(request, phase4_agent.AgentCommandRequest):
+            phase4_agent.require_service_key(http_request)
+            response.status_code = 202
+            return phase4_agent.request_agent_command(device_record_id, request, customer)
         owner = customer["id"]
         store = get_automation_store()
         if emergency_stopped(owner):
@@ -407,10 +417,13 @@ def create_router(
 
     @api.get("/computer/agent/commands")
     def list_commands(
+        request: Request,
         device_record_id: str | None = None,
         limit: int = 50,
         customer: dict = Depends(get_current_customer),
     ):
+        if phase4_agent.use_phase4_listing(request):
+            return phase4_agent.list_agent_commands(customer)
         owner = customer["id"]
         if device_record_id is not None and not owned_device(owner, device_record_id):
             raise HTTPException(404, "Device not found")
@@ -421,9 +434,17 @@ def create_router(
     @api.get("/computer/agent/commands/{command_id}")
     def get_command(
         command_id: str,
+        request: Request,
         customer: dict = Depends(get_current_customer),
     ):
-        return get_automation_store().get_command(customer["id"], command_id)
+        if phase4_agent.use_phase4_listing(request):
+            return phase4_agent.get_agent_command(command_id, customer)
+        try:
+            return get_automation_store().get_command(customer["id"], command_id)
+        except HTTPException as exc:
+            if exc.status_code != 404 or not phase4_agent.development():
+                raise
+        return phase4_agent.get_agent_command(command_id, customer)
 
     @api.get("/computer/agent/automation-events")
     def list_automation_events(
@@ -440,12 +461,16 @@ def create_router(
 
     @api.post("/computer/agent/emergency-stop")
     async def emergency_stop(
-        request: EmergencyStopRequest,
+        http_request: Request,
+        request: EmergencyStopRequest | None = None,
         customer: dict = Depends(get_current_customer),
     ):
+        if request is None:
+            phase4_agent.require_service_key(http_request)
+            request = EmergencyStopRequest()
         owner = customer["id"]
-        store = get_automation_store()
-        with database().transaction() as conn:
+
+        def stop_automation(conn):
             conn.execute("""
                 INSERT INTO account_controls(owner_id,emergency_stop,stopped_at,updated_at)
                 VALUES(?,1,unixepoch(),unixepoch())
@@ -491,15 +516,26 @@ def create_router(
                 INSERT INTO automation_audit_events(owner_id,event,detail)
                 VALUES(?,'emergency_stop',?)
             """, (owner, request.reason))
+
+        stopped = await phase4_agent.emergency_stop(customer, stop_automation=stop_automation)
         notified = await agent_connections.notify_owner(owner, {
             "type": "emergency_stop", "reason": request.reason,
         })
-        return {"stopped": True, "devices_notified": notified}
+        return {**stopped, "stopped": True, "devices_notified": notified}
+
+    @api.post("/computer/agent/emergency-stop/reset")
+    async def reset_stop(customer: dict = Depends(phase4_agent.get_current_customer)):
+        await resume(customer["id"], both=True)
+        return {"status": "active", "message": "Emergency stop reset; devices must reconnect"}
 
     @api.post("/computer/agent/emergency-resume")
     async def emergency_resume(customer: dict = Depends(get_current_customer)):
-        owner = customer["id"]
+        return await resume(customer["id"], both=False)
+
+    async def resume(owner, *, both):
         with database().transaction() as conn:
+            if both:
+                phase4_agent.reset_emergency_stop(conn, owner)
             conn.execute("""
                 UPDATE account_controls SET emergency_stop=0,stopped_at=NULL,updated_at=unixepoch()
                 WHERE owner_id=?

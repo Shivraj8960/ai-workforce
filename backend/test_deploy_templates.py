@@ -40,6 +40,24 @@ class DeploymentTemplateTests(TestCase):
         self.assertIn("client_header_timeout 10s;", config)
         self.assertIn("client_body_timeout 30s;", config)
 
+    def test_phase4_device_header_is_scoped_to_non_browser_capture_uploads(self):
+        config = (ROOT / "deploy/nginx/nex-ai.conf").read_text()
+        websocket = config.split("location ~ ^/computer/agent/ws/", 1)[1].split("\n    }", 1)[0]
+        upload = config.split("location ~ ^/computer/agent/devices/", 1)[1].split("\n    }", 1)[0]
+        for location in (websocket, upload):
+            self.assertIn('if ($http_origin != "") { return 403; }', location)
+            self.assertIn('proxy_set_header Authorization "";', location)
+            self.assertIn('proxy_set_header X-API-Key "";', location)
+            self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", location)
+        self.assertIn('proxy_set_header X-Device-Credential "";', websocket)
+        self.assertIn('proxy_set_header Connection "upgrade";', websocket)
+        self.assertIn("/commands/[a-f0-9-]+/observation$", upload)
+        self.assertIn("if ($request_method != POST) { return 405; }", upload)
+        self.assertIn("client_max_body_size 5m;", upload)
+        self.assertIn("proxy_request_buffering off;", upload)
+        self.assertIn("proxy_set_header X-Device-Credential $http_x_device_credential;", upload)
+        self.assertEqual(config.count("$http_x_device_credential"), 1)
+
     def test_systemd_service_has_loopback_frame_and_state_bounds(self):
         service = (ROOT / "deploy/systemd/nex-ai.service").read_text()
 

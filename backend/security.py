@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -66,6 +67,12 @@ def api_path(scope):
     return path
 
 
+def observation_upload(scope):
+    return scope["method"] == "POST" and re.fullmatch(
+        r"/computer/agent/devices/[^/]+/commands/[^/]+/observation", api_path(scope)
+    ) is not None
+
+
 class BodyLimit:
     """Bound the body before FastAPI parses it, including chunked requests."""
 
@@ -82,6 +89,10 @@ class BodyLimit:
         ) else 256 * 1024
         if path.startswith(("/auth/", "/admin/")):
             limit = 16 * 1024
+        binary = observation_upload(scope)
+        if binary:
+            from vision_engine import MAX_SCREENSHOT_BYTES
+            limit = MAX_SCREENSHOT_BYTES
         lengths = [v for k, v in scope["headers"] if k == b"content-length"]
         if len(lengths) > 1 or (lengths and (not lengths[0].isdigit() or len(lengths[0]) > 12)):
             return await JSONResponse({"detail": "Invalid request length"}, 400)(scope, receive, send)
@@ -103,8 +114,9 @@ class BodyLimit:
             return await JSONResponse({"detail": "Invalid request length"}, 400)(scope, receive, send)
         if body and scope["method"] == "POST":
             types = [v.split(b";", 1)[0].strip().lower() for k, v in scope["headers"] if k == b"content-type"]
-            if types != [b"application/json"]:
-                return await JSONResponse({"detail": "Expected JSON"}, 415)(scope, receive, send)
+            expected = b"application/octet-stream" if binary else b"application/json"
+            if types != [expected]:
+                return await JSONResponse({"detail": f"Expected {expected.decode()}"}, 415)(scope, receive, send)
 
         async def replay():
             nonlocal body

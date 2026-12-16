@@ -37,6 +37,7 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: |
+            backend/requirements.txt
             backend/requirements-test.txt
             backend/constraints.txt
             local_agent/requirements.txt

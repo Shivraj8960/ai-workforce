@@ -17,6 +17,8 @@ from . import tools
 
 
 CAPABILITIES = {
+    "planner": "planning dependencies sequencing",
+    "computer_agent": "observation proposal",
     "researcher": "research sources evidence search verify investigate findings",
     "analyst": "analyze analysis metrics statistics data reason calculate forecast solve",
     "writer": "write draft report documentation content article summarize",
@@ -83,7 +85,8 @@ class Workforce(Owned):
             choices = [self.agent(assigned_to)]
         else:
             choices = [dict(row) for row in self.conn.execute(
-                "SELECT * FROM agent_status WHERE owner_id=? AND paused=0", (self.owner_id,)
+                """SELECT * FROM agent_status WHERE owner_id=? AND paused=0
+                   AND specialty NOT IN ('planner','computer_agent')""", (self.owner_id,)
             )]
         if tool:
             if tool not in tools.REGISTRY:

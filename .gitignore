@@ -84,6 +84,7 @@ backups/
 *.backup
 *.backup-*
 *.before-*
+*.before_*
 *.pre_*
 *.bak-*
 *.save

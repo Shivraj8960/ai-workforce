@@ -41,7 +41,6 @@ class FakeConfig:
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
 
-    
     async def test_execution_command_returns_disabled_result(self):
         command_id = str(uuid.uuid4())
 
@@ -77,8 +76,6 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Execution disabled", result["message"])
 
         self.assertTrue(self.agent.revoked)
-
-     
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()

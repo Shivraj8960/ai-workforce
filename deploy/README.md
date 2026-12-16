@@ -8,10 +8,11 @@ and provision its certificate at the configured certificate paths. It:
 
 - redirects HTTP to HTTPS and serves the frontend from `/var/www/nex-ai`;
 - proxies API requests to loopback Uvicorn on port 8000;
-- proxies `/computer/agent/ws` as a WebSocket and disables buffering for the
+- proxies `/computer/agent/ws` and the Phase 4 `/computer/agent/ws/{device_id}`
+  as WebSockets and disables buffering for the
   authenticated workflow event stream;
-- removes browser-supplied `X-API-Key` and `X-Device-Credential` headers and
-  overwrites forwarding headers with the Nginx peer address.
+- strips service keys, limits the device header to the non-browser observation
+  upload route, and overwrites forwarding headers with the Nginx peer address.
 
 The TLS server uses the non-deprecated `http2 on;` directive and therefore
 requires Nginx 1.25.1 or newer. Older Nginx releases are not supported by this
@@ -149,3 +150,110 @@ Never restore over the active database.
 Use the command sequence in [the release runbook](../docs/release-runbook.md).
 Its startup, deployment, restart, rollback, and database commands are operator
 instructions only; they were not run against an installed service or database.
+
+### View Logs
+
+Show recent backend logs:
+
+    sudo journalctl -u nex-ai.service -n 50 --no-pager
+
+Follow logs live:
+
+    sudo journalctl -u nex-ai.service -f
+
+### Troubleshooting
+
+If the service fails to start:
+
+    sudo systemctl status nex-ai.service --no-pager
+    sudo journalctl -u nex-ai.service -n 50 --no-pager
+
+Check the service configuration and executable paths before restarting. Do not expose secrets from the environment file in logs or support requests.
+
+## Local Agent protocols
+
+The release client in `local_agent/` exchanges a single-use pairing code at
+`/computer/agent/pair`, then authenticates `/computer/agent/ws` with the
+device bearer token. Its customer routes use a session JWT. The other client,
+`backend/local_agent_client.py`, uses the Phase 4 workflow below. Credentials,
+devices, command formats and approvals are specific to their protocol.
+
+Phase 4 computer-vision and browser setup, API examples, configuration, and
+security limits are documented in [`COMPUTER_USE.md`](../COMPUTER_USE.md).
+
+Phase 4 customer calls require a session JWT and, outside development, the
+service key. Send these calls from a trusted backend; the public listener
+strips `X-API-Key`. Never distribute it to browsers or agents. On shared GET
+paths, the service key selects Phase 4 (or use `?protocol=phase4` in development).
+The two command request schemas reject mixed fields. The backend checks
+customer ownership for each device, approval, command and history lookup.
+
+### Pairing, requests, and decisions
+
+Pair a device with `POST /computer/agent/devices`:
+
+```json
+{"name":"Office computer","permissions":["open_app","capture_screen"]}
+```
+
+The response contains a random `device_credential` shown once. Store it as a secret; only its hash is persisted. `GET /computer/agent/devices` lists the current customer's devices. `POST /computer/agent/devices/{device_id}/revoke` revokes the owned device, closes its WebSocket, and cancels pending work.
+
+Request an allowlisted action with `POST /computer/agent/devices/{device_id}/commands`:
+
+```json
+{"action":"open_app","payload":{"app_id":"calculator"},"client_request_id":"client-generated-unique-id"}
+```
+
+`open_app` accepts only `calculator`, `browser`, or `text_editor`; `capture_screen` accepts `{}`. Both require explicit customer approval. A successful request returns `202`, a `command_id`, `status: "pending_approval"`, and an approval token returned only once. The token must be stored by the client until the decision; the server persists only its hash. `GET /computer/agent/approvals` lists the authenticated customer's pending requests. Approve or deny with `POST /computer/agent/approvals/{request_id}/approve` or `/deny` and body `{"approval_token":"<one-time-token>"}`. Approval is bound to the exact device, action, and payload, expires after five minutes, and is consumed atomically once. An approval does not override device permissions, device connection state, or emergency stop.
+
+Retrieve status and result from `GET /computer/agent/commands/{command_id}`; `GET /computer/agent/commands` returns the latest 100 commands. Responses are scoped to the current customer. The command states are `pending_approval → approved → queued → executing → completed|failed`; rejection moves to `denied`, and expiry, revocation, stop, or safe cancellation moves to `expired` or `cancelled`. On restart, commands previously queued or executing are failed closed, never redispatched. In this validation-only release, every accepted Local Agent response is persisted as `failed` because desktop execution is disabled.
+
+`POST /computer/agent/emergency-stop` stops both protocols for this owner,
+cancels pending work and disconnects Phase 4 devices. Release-only resume
+does not clear Phase 4's independent stop. The service-authenticated
+`POST /computer/agent/emergency-stop/reset` resumes both; Phase 4 devices must
+reconnect. A stop cannot guarantee interruption of an in-flight OS action.
+
+### Local Agent WebSocket protocol
+
+The Local Agent connects to `/computer/agent/ws/{device_id}` using its paired credential in an `authenticate` JSON message, then exchanges bounded JSON command/result messages and heartbeats. Production requires `wss`; `ws` is accepted only when `NEX_ENV=development`. The validation-only client can be run with `python local_agent_client.py` after setting `NEX_AGENT_BACKEND_URL`, `NEX_AGENT_DEVICE_ID`, and `NEX_AGENT_CREDENTIAL` in a protected environment file. Do not put credentials in command-line arguments, URLs, source control, or logs. It reconnects with bounded exponential backoff, authenticates on each connection, independently validates the allowlist, and suppresses duplicate command IDs for the lifetime of the client process.
+
+By default, the Local Agent and backend do not execute desktop actions. The protocol rejects unknown actions and malformed payloads, and returns a structured unsuccessful result without using OS APIs. Desktop adapters remain fail closed until opt-in environment gates, capability reporting, authorization, approval, dispatch, validation, cancellation, and security tests are enabled and reviewed end-to-end.
+
+### Controlled desktop execution
+
+Desktop execution is disabled unless all of the following are configured:
+
+```env
+NEX_DESKTOP_EXECUTION_ENABLED=true
+NEX_DESKTOP_EXECUTION_PROFILE=approved
+```
+
+The Local Agent must also report the capability through the authenticated WebSocket and must not run as root. Wayland input and active-window automation are intentionally not implemented as bypasses: X11 requires `xdotool`, while Wayland screen capture requires `grim` and an explicit `NEX_DESKTOP_ALLOW_WAYLAND_CAPTURE=true` setting.
+
+| Action | Payload | Runtime condition | Privacy/bounds |
+|---|---|---|---|
+| `open_app` | `{"app_id":"calculator|browser|text_editor"}` | Opt-in enabled; allowlisted executable found | Fixed executable names; no shell or arbitrary paths |
+| `capture_screen` | `{}` | X11 or explicitly enabled Wayland capture | Writes only to configured capture directory, removes the file after hashing, max 20 MiB |
+| `get_active_window` | `{}` | X11 with `xdotool` | Returns title only, bounded to 200 characters |
+| `input_text` | `{"text":"..."}` | X11 with `xdotool` | 1-500 characters; no keylogging or clipboard collection |
+| `read_file` | `{"path":"relative/path"}` | Explicit filesystem roots | 64 KiB text limit; symlinks and credential/profile paths denied |
+| `write_file` | `{"path":"relative/path","content":"..."}` | Explicit filesystem roots | 64 KiB UTF-8 limit; symlinks and credential/profile paths denied |
+
+Configure restricted filesystem roots as a platform path-list, for example:
+
+```env
+NEX_DESKTOP_FS_ROOTS=/srv/nex-ai-workspace:/home/nex-agent/shared
+NEX_DESKTOP_CAPTURE_DIR=/home/nex-agent/captures
+```
+
+Restrict the capture directory and filesystem roots to dedicated non-privileged directories. `.ssh`, profile/config directories, keyrings, `.env`, `.netrc`, credentials, secrets, and password files are denied. The runtime does not accept executable paths, shell commands, shell redirection, environment-variable expansion, credential paths, or root execution.
+
+### Persistence, limits, and scaling
+
+SQLite migrations are versioned and transactional. Back up `workforce.db` before deploying; migrations preserve valid data and abort rather than silently dropping orphaned records. Foreign keys are enabled on backend connections. Device credentials and approval tokens are hashed; audit rows record lifecycle, rejection, revocation, rate-limit, and emergency-stop events without recording credentials. Current per-customer limits are five pairings/hour, twenty command requests/minute, ten approval attempts/minute, ten WebSocket authentication attempts/minute, and 120 WebSocket messages/minute.
+
+The authenticated WebSocket registry and pending-command futures are process-local. Run exactly one backend worker/replica for this feature; multiple workers cannot safely route a command to a device connected to another worker. A future multi-worker deployment should use Redis (or equivalent) for expiring device connection leases/heartbeats, per-device command streams, result routing, and atomic dispatch/cancellation claims, while keeping SQL as the durable source of truth for ownership, permissions, approvals, command state, and audit history. Redis must not become an authorization source, and commands must not be replayed automatically after a worker restart.
+
+The two WebSocket endpoints share the 64 KiB transport ceiling. The Phase 4
+parser independently enforces its original 8 KiB limit before decoding JSON.

@@ -20,6 +20,7 @@ from database.maintenance import backup, migrate, restore, rollback, verify
 from database.repositories import Agents, Customers, History, Memory, Projects
 from database.tasks import Tasks
 from models import Task
+from migrations import apply_migrations
 from research_report import build_research_task_plan
 
 
@@ -61,6 +62,85 @@ def legacy_devices(path):
         conn.execute("INSERT INTO devices VALUES('record','a',?,'Desktop',?,'active',?,NULL,NULL)",
                      (str(uuid.uuid4()), hashlib.sha256(token.encode()).hexdigest(), time.time()))
     return token
+
+
+def test_revision10_upgrade_preserves_custom_roles_and_workflow_guards(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v10.db", tmp_path / "v10.snapshot"
+    triggers = """SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND
+        name IN ('specialize_builtin','immutable_approved_workflow_task') ORDER BY name"""
+    with monkeypatch.context() as v10:
+        v10.setattr(schema, "REVISIONS", schema.REVISIONS[:10])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            Customers(conn).create("a", "a@test.invalid", "unused")
+            conn.execute("""
+                INSERT INTO agents(owner_id,name,role,goal,specialty)
+                VALUES ('a','Custom','Numbers','Count','analyst')
+            """)
+            guards = conn.execute(triggers).fetchall()
+            assert len(guards) == 2
+    backup(source, snapshot)
+    candidate = tmp_path / "v11.db"
+    migrate(snapshot, candidate, approved=True)
+    with Database(candidate).read() as conn:
+        assert [tuple(row) for row in conn.execute(triggers)] == guards
+        assert conn.execute("SELECT specialty FROM agents WHERE name='Custom'").fetchone()[0] == "analyst"
+        assert conn.execute("SELECT COUNT(*) FROM agent_devices").fetchone()[0] == 0
+    with closing(sqlite3.connect(source)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+
+
+def test_phase4_offline_import_preserves_sessions_and_restore_revokes_grants(tmp_path):
+    source, snapshot = tmp_path / "phase4.db", tmp_path / "phase4.snapshot"
+    legacy_workforce(source)
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        apply_migrations(conn)
+        conn.execute("UPDATE tasks SET assigned_to='Computer Agent' WHERE id='TASK-021'")
+        conn.execute("""
+            INSERT INTO agent_devices(id,owner_id,name,credential_hash)
+            VALUES('device','a','Synthetic','unused')
+        """)
+        conn.execute("""
+            INSERT INTO browser_sessions(id,owner_id,device_id,status,created_at,expires_at)
+            VALUES('session','a','device','active','2025','2099')
+        """)
+        conn.execute("""
+            INSERT INTO agent_commands(id,owner_id,device_id,client_request_id,action,payload,
+                                       status,created_at,updated_at,deadline_at)
+            VALUES('cmd','a','device','client','capture_screen','{}','pending_approval','2025','2025','2099')
+        """)
+        conn.execute("""
+            INSERT INTO agent_approvals(id,owner_id,command_id,token_hash,payload_hash,expires_at,created_at)
+            VALUES('grant','a','cmd','unused','unused','2099','2025')
+        """)
+    backup(source, snapshot)
+    candidate = tmp_path / "integrated.db"
+    migrate(snapshot, candidate, approved=True)
+    with Database(candidate).read() as conn:
+        assert conn.execute("SELECT count(*) FROM agent_schema_migrations").fetchone()[0] == 8
+        assert conn.execute("SELECT count(*) FROM browser_sessions").fetchone()[0] == 0
+        assert conn.execute("SELECT id FROM agent_browser_sessions").fetchone()[0] == "session"
+        assert conn.execute("SELECT status FROM agent_approvals").fetchone()[0] == "pending"
+        assert conn.execute("SELECT specialty FROM agents WHERE name='Computer Agent'").fetchone()[0] == "computer_agent"
+        with pytest.raises(RuntimeError, match="offline"):
+            apply_migrations(conn)
+    integrated, recovered = tmp_path / "integrated.snapshot", tmp_path / "restored.db"
+    backup(candidate, integrated)
+    restore(integrated, recovered)
+    with Database(recovered).read() as conn:
+        assert conn.execute("SELECT status FROM agent_devices").fetchone()[0] == "revoked"
+        assert conn.execute("SELECT status FROM agent_commands").fetchone()[0] == "cancelled"
+        assert conn.execute("SELECT status FROM agent_approvals").fetchone()[0] == "cancelled"
+        assert conn.execute("SELECT status FROM agent_browser_sessions").fetchone()[0] == "expired"
+    verify(snapshot)
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version=8")
+    partial = tmp_path / "partial.snapshot"
+    backup(source, partial)
+    with pytest.raises(ValueError, match="ledger"):
+        migrate(partial, tmp_path / "rejected.db", approved=True)
+    assert not (tmp_path / "rejected.db").exists()
 
 
 def legacy_approvals(path):
@@ -207,7 +287,7 @@ def test_backup_with_uncheckpointed_wal_and_restore_cannot_replay(tmp_path):
     assert not (tmp_path / "invalid.db").exists()
 
 
-def test_schema10_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
+def test_schema11_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v7.db", tmp_path / "synthetic-v7.snapshot"
     with monkeypatch.context() as v7:
         v7.setattr(schema, "REVISIONS", schema.REVISIONS[:7])
@@ -226,11 +306,11 @@ def test_schema10_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert conn.execute("SELECT id FROM customers").fetchone()[0] == "synthetic-owner"
 
-    upgraded = tmp_path / "synthetic-v10.db"
+    upgraded = tmp_path / "synthetic-v11.db"
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 10
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 11
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -275,14 +355,14 @@ def test_schema10_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         """)
         schema.verify_integrity(conn)
 
-    snapshot10, restored10 = tmp_path / "synthetic-v10.snapshot", tmp_path / "restored-v10.db"
-    backup(upgraded, snapshot10)
-    verify(snapshot10)
+    snapshot11, restored11 = tmp_path / "synthetic-v11.snapshot", tmp_path / "restored-v11.db"
+    backup(upgraded, snapshot11)
+    verify(snapshot11)
     with pytest.raises(ValueError, match="restore"):
-        rollback(snapshot10, tmp_path / "unsafe-v10-rollback.db")
-    restore(snapshot10, restored10)
-    with Database(restored10).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        rollback(snapshot11, tmp_path / "unsafe-v11-rollback.db")
+    restore(snapshot11, restored11)
+    with Database(restored11).read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -311,10 +391,10 @@ def test_schema10_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
             WHERE owner_id='synthetic-owner'
         """).fetchone()) == ("stripe", "not_submitted", 0)
         schema.verify_integrity(conn)
-    verify(snapshot10)
+    verify(snapshot11)
 
 
-def test_schema8_snapshot_rolls_back_and_upgrades_to_schema10_in_isolation(tmp_path, monkeypatch):
+def test_schema8_snapshot_rolls_back_and_upgrades_to_schema11_in_isolation(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v8.db", tmp_path / "synthetic-v8.snapshot"
     with monkeypatch.context() as v8:
         v8.setattr(schema, "REVISIONS", schema.REVISIONS[:8])
@@ -339,10 +419,10 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema10_in_isolation(tmp_p
             WHERE type='table' AND name='billing_plans'
         """).fetchone()[0] == 0
 
-    upgraded = tmp_path / "synthetic-v10-from-v8.db"
+    upgraded = tmp_path / "synthetic-v11-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"

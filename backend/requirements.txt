@@ -9,3 +9,6 @@ dbus-next>=0.2.3,<0.3
 websockets>=17,<18
 pypdf>=6,<7
 cryptography>=50,<51
+Pillow>=13,<14
+playwright>=1.65,<2
+openai>=3.72,<4

@@ -602,4 +602,3 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.failed", {"task_id": task_id, "blocked_tasks": summary["pending"]})
-

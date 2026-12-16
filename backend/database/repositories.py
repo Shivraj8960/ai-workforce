@@ -123,6 +123,29 @@ class Projects(Owned):
 
 
 class Agents(Owned):
+    def ensure_planning_role(self, name):
+        """Provision Phase 4 text-only roles on demand, never repurpose an existing agent."""
+        goals = {
+            "Planner": "Plan the work and identify approval boundaries",
+            "Computer Agent": "Suggest a grounded action without authorizing or executing it",
+        }
+        if name not in goals:
+            return
+        specialty = name.lower().replace(" ", "_")
+        existing = self.conn.execute(
+            "SELECT specialty FROM agents WHERE owner_id=? AND name=?", (self.owner_id, name)
+        ).fetchone()
+        if existing:
+            if existing[0] != specialty:
+                raise Conflict("A workspace agent already uses this planning role name")
+            return
+        if len(self.list()) >= 100:
+            raise Conflict("Workspace agent limit reached")
+        self.conn.execute("""
+            INSERT INTO agents(owner_id,name,role,goal,specialty) VALUES (?,?,?,?,?)
+        """, (self.owner_id, name, name, goals[name], specialty))
+        self.record("agent.created", name)
+
     def create(self, name, role, goal):
         self.conn.execute(
             "INSERT INTO agents(owner_id, name, role, goal) VALUES (?, ?, ?, ?)",

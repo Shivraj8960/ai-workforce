@@ -181,8 +181,7 @@ class ComputerAgentWebSocketTests(unittest.TestCase):
 
                 next_ping = websocket.receive_json()
                 self.assertEqual(next_ping["type"], "ping")
-              
-    
+
     def test_valid_command_result_is_accepted_during_heartbeat(self):
         with patch.object(
             main,
@@ -275,7 +274,6 @@ class ComputerAgentWebSocketTests(unittest.TestCase):
                 })
 
                 self.assert_close_code(websocket, 4403)
-            
 
     def test_forged_device_id_is_rejected(self):
         with self.client.websocket_connect(
@@ -367,10 +365,7 @@ class ComputerAgentWebSocketTests(unittest.TestCase):
             })
 
             self.assert_close_code(websocket, 4403)
-    
-    
-    
-    
+
     def test_owner_revocation_closes_active_websocket(self):
         with self.client.websocket_connect(
             "/computer/agent/ws",
@@ -409,7 +404,6 @@ class ComputerAgentWebSocketTests(unittest.TestCase):
                 self.device["device_token"]
             )
         )
-         
 
 
 if __name__ == "__main__":

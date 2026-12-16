@@ -8,7 +8,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import Database, atomic
-from .schema import APP_ID, VERSION, install, verify_integrity
+from .repositories import Agents
+from .schema import APP_ID, OWNED_TABLES, VERSION, install, verify_integrity
 
 
 def _digest(path):
@@ -97,6 +98,7 @@ def restore(snapshot, destination):
             conn.execute("UPDATE approval_requests SET status='expired' WHERE status IN ('pending','approved')")
             conn.execute("UPDATE pairing_codes SET used_at=unixepoch() WHERE used_at IS NULL")
             conn.execute("UPDATE devices SET status='revoked', revoked_at=unixepoch() WHERE status='active'")
+            conn.execute("UPDATE agent_devices SET status='revoked' WHERE status<>'revoked'")
             conn.execute("""
                 UPDATE tasks SET approval_status='awaiting_approval'
                 WHERE approval_status='approved' AND status <> 'completed'
@@ -128,21 +130,49 @@ def _import_legacy(conn, path, layout):
         objects = {r[0] for r in source.execute("""
             SELECT name FROM sqlite_schema WHERE type <> 'index' AND name NOT GLOB 'sqlite_*'
         """)}
+        targets = {}
+        if layout is WORKFORCE and "schema_migrations" in objects:
+            # Only a complete Phase 4 store is a supported unversioned source.
+            # Derive identifiers from our installed schema, never the snapshot.
+            layout = dict(WORKFORCE)
+            for target in ("agent_schema_migrations", *OWNED_TABLES[11]):
+                table = {"agent_browser_sessions": "browser_sessions",
+                         "agent_schema_migrations": "schema_migrations"}.get(target, target)
+                targets[table] = target
+                layout[table] = ",".join(row[1] for row in conn.execute(
+                    "SELECT * FROM pragma_table_xinfo(?) ORDER BY cid", (target,)
+                ))
         if Database._identity(source) != (0, 0) or objects != set(layout):
             raise ValueError("Unexpected legacy database layout")
+        if targets and [r[0] for r in source.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )] != list(range(1, 9)):
+            raise ValueError("Unsupported Phase 4 migration ledger")
         for table, fields in layout.items():
             actual = {r[1] for r in source.execute("SELECT * FROM pragma_table_xinfo(?)", (table,))}
             if actual != set(fields.split(",")):
                 raise ValueError("Unexpected legacy table layout")
             # Only the fixed layouts above supply identifiers. A missing task
             # yields a NULL owner and aborts the entire migration.
+            if targets and table == "tasks":
+                for owner, name in source.execute("""
+                    SELECT DISTINCT owner_id,assigned_to FROM tasks
+                    WHERE assigned_to IN ('Planner','Computer Agent')
+                """):
+                    Agents(conn, owner).ensure_planning_role(name)
             select = fields
             if table in ("execution_history", "agent_memory"):
                 fields += ",owner_id"
                 select += f",(SELECT owner_id FROM tasks WHERE id = {table}.task_id)"
             rows = source.execute(f"SELECT {select} FROM {table} ORDER BY rowid")
             params = ",".join("?" for _ in fields.split(","))
-            conn.executemany(f"INSERT INTO {table} ({fields}) VALUES ({params})", rows)
+            target = targets.get(table, table)
+            conn.executemany(f"INSERT INTO {target} ({fields}) VALUES ({params})", rows)
+        if targets:
+            conn.execute("""
+                UPDATE agent_devices SET status='revoked'
+                WHERE owner_id IN (SELECT id FROM customers WHERE is_active=0)
+            """)
 
 
 def migrate(snapshot, destination, *, approved=False, devices=None, approvals=None):

@@ -80,7 +80,7 @@ populated side store.
 
 ```sh
 cd /home/shiva/nex-ai/backend
-CANDIDATE="/var/lib/nex-ai/recovery/revision10-${STAMP}.db"
+CANDIDATE="/var/lib/nex-ai/recovery/revision11-${STAMP}.db"
 CHECK_SNAPSHOT="/var/lib/nex-ai-backups/candidate-${STAMP}.db"
 sudo install -d -o shiva -g shiva -m 0700 /var/lib/nex-ai/recovery
 sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python \

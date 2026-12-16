@@ -1,6 +1,7 @@
 from agent_executor import execute_agent, generate_plan
 from research_report import build_research_task_plan
 import accounts
+import phase4_agent
 from billing import PUBLIC_ROUTES as BILLING_PUBLIC_ROUTES
 from billing import router as billing_router
 import workspace
@@ -12,7 +13,7 @@ from workforce.store import Workforce
 from workforce.worker import WorkflowWorker
 from auth import decode_access_token
 from database import identity
-from security import BodyLimit, allowed_browser_request, api_path, cors_origins, security_log
+from security import BodyLimit, allowed_browser_request, api_path, cors_origins, observation_upload, security_log
 from contextlib import asynccontextmanager, contextmanager
 from database import Database
 from database.repositories import Agents, Customers, History, Memory, Projects, Conflict, NotFound
@@ -120,16 +121,32 @@ async def api_key_auth(request: Request, call_next):
 
     mode = os.getenv("NEX_ENV", "production").strip().lower()
 
-    if mode == "development":
-        return await call_next(request)
-
-    if mode not in {"production", "staging", "testing"}:
+    if mode not in {"development", "production", "staging", "testing"}:
         return JSONResponse(
             status_code=503,
             content={"detail": "Invalid server environment configuration"},
         )
 
-    if path in accounts.PUBLIC_AUTH:
+    if observation_upload(request.scope):
+        # Device-only endpoint. It checks the credential and executing capture
+        # before processing any image, and rechecks the grant before storage.
+        if (len(request.headers.getlist("x-device-credential")) != 1
+                or "authorization" in request.headers or "x-api-key" in request.headers
+                or "origin" in request.headers):
+            return JSONResponse({"detail": "Device authentication required"}, 401)
+        return await call_next(request)
+    if path.startswith("/computer/agent/") and (
+        mode == "development" or "x-api-key" in request.headers
+    ):
+        try:
+            phase4_agent.require_service_key(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, exc.status_code)
+        limited = phase4_agent._agent_http_rate_limit_response(request)
+        if limited is not None:
+            return limited
+
+    if mode == "development" or path in accounts.PUBLIC_AUTH:
         return await call_next(request)
     if path not in {"/", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
         # Protected routes independently authenticate the current DB session.
@@ -231,6 +248,7 @@ def create_access_token(customer_id):
 def initialize_storage(db):
     db.initialize()
     with db.transaction() as connection:
+        phase4_agent.recover_interrupted(connection)
         return recover_interrupted(connection)
 
 
@@ -414,6 +432,9 @@ def get_project(
 def persist_plan(customer, items, project_id, label):
     try:
         with repository(Tasks, customer, write=True) as tasks:
+            agents = Agents(tasks.conn, tasks.owner_id)
+            for item in items:
+                agents.ensure_planning_role(item["assigned_to"])
             plan = tasks.create_plan(items, project_id)
             workforce = Workforce(tasks.conn, tasks.owner_id)
             for task in plan:
@@ -448,6 +469,9 @@ def create_research_report_plan(
 
 
 VALID_PLAN_AGENTS = {
+    "planner": "Planner",
+    "computer agent": "Computer Agent",
+    "computer_agent": "Computer Agent",
     "researcher": "Researcher",
     "analyst": "Analyst",
     "writer": "Writer",
@@ -975,8 +999,11 @@ def pair_agent_device(
 
 @app.get("/computer/agent/devices")
 def list_agent_devices(
+    request: Request,
     customer: dict = Depends(get_current_customer),
 ):
+    if phase4_agent.use_phase4_listing(request):
+        return phase4_agent.list_agent_devices(customer)
     try:
         devices = get_device_registry().list_devices(customer["id"])
         return {"devices": devices}
@@ -1401,6 +1428,7 @@ app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
 app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(knowledge_router(database, get_current_customer))
+app.include_router(phase4_agent.router)
 app.include_router(computer_agent_router(
     database,
     get_current_customer,
