@@ -247,7 +247,9 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
         main._workflow_worker.invoke = previous_workflow_invoke
 
 
-def test_task7_shell_projects_approvals_attachments_and_deliverables(browser_origin, monkeypatch):
+def test_task7_shell_projects_approvals_attachments_and_deliverables(
+    browser_origin, monkeypatch, tmp_path,
+):
     monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
     monkeypatch.setenv("NEX_AI_FALLBACKS", "")
     password = secrets.token_urlsafe(18)
@@ -291,7 +293,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(browser_ori
     main._workflow_worker.invoke = invoke
     main.generate_plan = project_plan
     screenshots = Path(os.environ.get(
-        "NEX_TEST_ARTIFACT_DIR", "/tmp/opencode/nex-task7-screenshots",
+        "NEX_TEST_ARTIFACT_DIR", str(tmp_path),
     )) / "screenshots"
     screenshots.mkdir(parents=True, exist_ok=True)
     try:

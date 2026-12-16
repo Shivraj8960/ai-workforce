@@ -24,13 +24,13 @@ jobs:
       NEX_BILLING_PROVIDER: "disabled"
       NEX_BILLING_LIVE_ENABLED: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure isolated test paths
         run: |
           echo "NEX_DATABASE_PATH=${RUNNER_TEMP}/nex-ai-workforce.db" >> "$GITHUB_ENV"
           echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/nex-ai-browsers" >> "$GITHUB_ENV"
           echo "NEX_TEST_ARTIFACT_DIR=${RUNNER_TEMP}/nex-task7-screenshots" >> "$GITHUB_ENV"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -39,7 +39,7 @@ jobs:
             backend/constraints.txt
             local_agent/requirements.txt
             local_agent/constraints.txt
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -69,7 +69,7 @@ jobs:
           python -m pip_audit -r backend/requirements-test.txt -r local_agent/requirements.txt
       - name: Upload synthetic regression artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nex-ai-synthetic-regression
           if-no-files-found: warn

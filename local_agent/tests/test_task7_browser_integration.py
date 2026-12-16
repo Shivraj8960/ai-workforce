@@ -63,7 +63,7 @@ class SyntheticBrowserIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return "127.0.0.1"
             return original_url_host(value)
 
-        temp_root = tempfile.TemporaryDirectory(prefix="nex-task7-browser-", dir="/tmp/opencode")
+        temp_root = tempfile.TemporaryDirectory(prefix="nex-task7-browser-")
         workspace = WorkspaceFiles(Path(temp_root.name) / "workspace")
         browser = BrowserRuntime(workspace)
         try:

@@ -55,7 +55,7 @@ class CommandProtocolTests(unittest.TestCase):
     def test_invalid_capture_payload_rejected(self):
         with self.assertRaises(ValueError):
             validate_execution_command(
-                self.command("capture_screen", {"path": "/tmp/a"})
+                self.command("capture_screen", {"path": "capture.png"})
             )
 
     def test_parser_accepts_valid_execution_command(self):

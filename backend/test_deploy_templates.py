@@ -53,7 +53,7 @@ class DeploymentTemplateTests(TestCase):
         self.assertIn("ProtectHome=read-only", service)
         self.assertIn("StateDirectory=nex-ai", service)
         self.assertIn("ReadWritePaths=/var/lib/nex-ai", service)
-        self.assertNotIn("ReadWritePaths=/home/shiva/nex-ai/backend", service)
+        self.assertNotIn("ReadWritePaths=/home/", service)
 
 
 if __name__ == "__main__":
