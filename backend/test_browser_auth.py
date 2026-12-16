@@ -4,7 +4,6 @@ import base64
 import json
 import os
 import secrets
-import shutil
 import socket
 import threading
 from pathlib import Path
@@ -17,6 +16,15 @@ from starlette.staticfiles import StaticFiles
 
 import main
 from database.repositories import Customers
+
+
+def _launch_chromium(playwright):
+    # Use the same Playwright-managed headless shell as the Local Agent.
+    return playwright.chromium.launch(
+        headless=True,
+        chromium_sandbox=True,
+        args=["--disable-background-networking"],
+    )
 
 
 @pytest.fixture
@@ -58,10 +66,7 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
     email = "browser@test.invalid"
     password = secrets.token_urlsafe(18)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-            args=["--disable-background-networking"],
-        )
+        browser = _launch_chromium(playwright)
         page = browser.new_page()
         page.set_default_timeout(6000)
         errors = []
@@ -165,10 +170,7 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
     main._workflow_worker.invoke = invoke
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-                args=["--disable-background-networking"],
-            )
+            browser = _launch_chromium(playwright)
             page = browser.new_page()
             page.set_default_timeout(8000)
             page.goto(browser_origin)
@@ -298,10 +300,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
     screenshots.mkdir(parents=True, exist_ok=True)
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-                args=["--disable-background-networking"],
-            )
+            browser = _launch_chromium(playwright)
             page = browser.new_page(viewport={"width": 1440, "height": 1000})
             page.set_default_timeout(10000)
             page.on("pageerror", lambda error: pytest.fail(f"Browser page error: {error}"))
@@ -421,10 +420,7 @@ def test_knowledge_dashboard_indexes_searches_and_manages_memory(browser_origin,
         )
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-            args=["--disable-background-networking"],
-        )
+        browser = _launch_chromium(playwright)
         page = browser.new_page()
         page.set_default_timeout(8000)
         errors = []
@@ -509,10 +505,7 @@ def test_admin_console_requires_reauthentication_and_respects_role_changes(brows
             Customers(conn).create(owner, f"{owner}@test.invalid", digest)
             conn.execute("UPDATE customers SET role=?,email_verified_at=unixepoch() WHERE id=?", (role, owner))
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-            args=["--disable-background-networking"],
-        )
+        browser = _launch_chromium(playwright)
         page = browser.new_page()
         page.set_default_timeout(6000)
 
@@ -568,10 +561,7 @@ def test_authenticated_model_dashboard_saves_policy_and_encrypted_credentials(
         conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id='models-browser'")
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-            args=["--disable-background-networking"],
-        )
+        browser = _launch_chromium(playwright)
         page = browser.new_page()
         page.set_default_timeout(8000)
         errors = []
@@ -631,10 +621,7 @@ def test_public_pricing_and_authenticated_billing_onboarding(browser_origin, mon
         """)
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
-            args=["--disable-background-networking"],
-        )
+        browser = _launch_chromium(playwright)
         page = browser.new_page()
         page.set_default_timeout(6000)
         errors = []

@@ -1,4 +1,3 @@
-import asyncio
 import threading
 import tempfile
 import unittest
@@ -7,24 +6,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from unittest.mock import AsyncMock, patch
 
-try:
-    from playwright.async_api import async_playwright
-except ImportError:
-    async_playwright = None
-
 from local_agent.browser_runtime import BrowserRuntime
 from local_agent.file_store import WorkspaceFiles
-
-
-def _chromium_available():
-    if async_playwright is None:
-        return False
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as runtime:
-            return Path(runtime.chromium.executable_path).is_file()
-    except Exception:
-        return False
 
 
 class SyntheticSiteHandler(BaseHTTPRequestHandler):
@@ -46,7 +29,6 @@ class SyntheticSiteHandler(BaseHTTPRequestHandler):
         return
 
 
-@unittest.skipUnless(_chromium_available(), "Isolated Playwright Chromium is not installed")
 class SyntheticBrowserIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_chromium_automates_only_the_synthetic_local_website(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), SyntheticSiteHandler)

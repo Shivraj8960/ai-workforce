@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import tempfile
 import types
@@ -120,6 +121,73 @@ class FakeRoute:
 
 
 class IsolatedBrowserRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_driver_start_releases_manager_and_redacts_error(self):
+        browser = BrowserRuntime(None)
+        with patch("playwright.async_api.async_playwright") as factory:
+            manager = factory.return_value
+            manager.start = AsyncMock(side_effect=PermissionError("private-driver-path"))
+            with self.assertLogs("local_agent.browser_runtime", "WARNING") as logs:
+                with self.assertRaises(BrowserOperationError) as caught:
+                    await browser._ensure_browser()
+            manager.__aexit__.assert_awaited_once()
+
+        self.assertIn("Playwright driver startup failed: permission denied", logs.output[0])
+        self.assertNotIn("private-driver-path", str(caught.exception) + str(logs.output))
+
+    async def test_failed_launch_stops_driver_and_allows_sandboxed_retry(self):
+        browser = BrowserRuntime(None)
+        failed, retry = FakePlaywright(), FakePlaywright()
+        failed.stop = AsyncMock()
+        failed.chromium.launch = AsyncMock(side_effect=RuntimeError(
+            "Chromium sandboxing failed!\n--user-data-dir=/private-profile-path"
+        ))
+        with patch("playwright.async_api.async_playwright") as factory:
+            factory.return_value.start = AsyncMock(side_effect=[failed, retry])
+            with self.assertLogs("local_agent.browser_runtime", "WARNING") as logs:
+                with self.assertRaises(BrowserOperationError) as caught:
+                    await browser._ensure_browser()
+            self.assertIn("Chromium launch failed: no usable Chromium sandbox", logs.output[0])
+            self.assertNotIn("private-profile-path", str(caught.exception) + str(logs.output))
+            failed.stop.assert_awaited_once()
+            self.assertTrue(failed.chromium.launch.await_args.kwargs["chromium_sandbox"])
+            await browser._ensure_browser()
+            self.assertTrue(retry.chromium.launch_options["chromium_sandbox"])
+            await browser.close()
+            self.assertTrue(retry.stopped)
+            failed.stop.assert_awaited_once()
+
+    async def test_cancelled_launch_stops_driver_and_propagates_cancellation(self):
+        browser = BrowserRuntime(None)
+        driver = FakePlaywright()
+        driver.chromium.launch = AsyncMock(side_effect=asyncio.CancelledError)
+        with patch("playwright.async_api.async_playwright") as factory:
+            factory.return_value.start = AsyncMock(return_value=driver)
+            with self.assertRaises(asyncio.CancelledError):
+                await browser._ensure_browser()
+        self.assertTrue(driver.stopped)
+
+    async def test_cancelled_driver_handshake_stops_the_new_child(self):
+        browser = BrowserRuntime(None)
+        driver = FakePlaywright()
+        spawned = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def start():
+            spawned.set()
+            await ready.wait()
+            return driver
+
+        with patch("playwright.async_api.async_playwright") as factory:
+            factory.return_value.start = start
+            task = asyncio.create_task(browser._ensure_browser())
+            await asyncio.wait_for(spawned.wait(), timeout=5)
+            task.cancel()
+            ready.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(driver.stopped)
+        self.assertIsNone(driver.chromium.launch_options)
+
     async def test_challenge_detection_fails_closed_when_inspection_fails(self):
         self.assertTrue(await BrowserRuntime._challenge_detected(BrokenInspectionPage()))
 

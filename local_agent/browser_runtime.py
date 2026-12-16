@@ -3,7 +3,9 @@
 import asyncio
 import base64
 import ipaddress
+import logging
 import socket
+from contextlib import suppress
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -11,10 +13,34 @@ from urllib.parse import urlsplit
 MAX_TEXT_RESULT = 32 * 1024
 MAX_SCREENSHOT_RESULT = 28 * 1024
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class BrowserOperationError(RuntimeError):
     pass
+
+
+def _startup_reason(error):
+    # Playwright errors can contain the command line, profile paths and URLs.
+    # Only emit fixed diagnostic strings, never the exception or its traceback.
+    if isinstance(error, ImportError):
+        return "Playwright import failed"
+    message = str(error).lower()
+    if "failed to move to new namespace" in message or "user namespace" in message:
+        return "Linux namespace creation denied"
+    if "no usable sandbox" in message or "chromium sandboxing failed" in message:
+        return "no usable Chromium sandbox"
+    if "suid sandbox helper" in message:
+        return "invalid setuid sandbox helper"
+    if "error while loading shared libraries" in message or "missing dependencies" in message:
+        return "missing system libraries"
+    if isinstance(error, FileNotFoundError) or "executable doesn't exist" in message:
+        return "executable not installed"
+    if isinstance(error, PermissionError) or "permission denied" in message:
+        return "permission denied"
+    if isinstance(error, TimeoutError) or "timeout" in message:
+        return "startup timed out"
+    return "unexpected startup failure"
 
 
 @dataclass
@@ -78,21 +104,44 @@ class BrowserRuntime:
     async def _ensure_browser(self):
         if self._browser:
             return
+        manager = driver = None
         try:
             from playwright.async_api import async_playwright
-            self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
+            manager = async_playwright()
+            # Playwright only exposes the stop handle after the driver handshake.
+            # Cancellation between process creation and that handoff must not
+            # orphan the process.
+            startup = asyncio.create_task(manager.start())
+            try:
+                driver = await asyncio.shield(startup)
+            except asyncio.CancelledError:
+                with suppress(Exception, asyncio.CancelledError):
+                    driver = await startup
+                raise
+            browser = await driver.chromium.launch(
                 headless=True,
                 chromium_sandbox=True,
                 timeout=10_000,
                 args=["--disable-background-networking", "--disable-sync"],
             )
-        except Exception:
-            self._playwright = None
-            self._browser = None
+        except (Exception, asyncio.CancelledError) as error:
+            try:
+                if driver is not None:
+                    await driver.stop()
+                elif manager is not None:
+                    # start() may fail before it returns a driver with stop().
+                    await manager.__aexit__(None, None, None)
+            except Exception:
+                logger.warning("Playwright driver cleanup failed")
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            stage = "Chromium launch" if driver is not None else "Playwright driver startup"
+            logger.warning("%s failed: %s", stage, _startup_reason(error))
             raise BrowserOperationError(
                 "Isolated Playwright Chromium is unavailable; no system browser was opened"
             ) from None
+        self._playwright = driver
+        self._browser = browser
 
     async def _new_context(self, allowed_hosts):
         await self._ensure_browser()
