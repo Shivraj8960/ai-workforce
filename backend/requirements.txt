@@ -1,10 +1,14 @@
-fastapi
-uvicorn
-openai
-pwdlib[argon2]
-PyJWT
-python-dotenv
-pydantic
-websockets>=14,<16
-Pillow>=10,<12
-playwright>=1.55,<2
+-c constraints.txt
+fastapi>=0.141,<0.142
+uvicorn>=0.53,<0.54
+pwdlib[argon2]>=0.4.2,<0.5
+bcrypt>=5,<6
+PyJWT>=2.15,<3
+pydantic>=2.13,<2.14
+dbus-next>=0.2.3,<0.3
+websockets>=17,<18
+pypdf>=6,<7
+cryptography>=50,<51
+Pillow>=13,<14
+playwright>=1.65,<2
+openai>=3.72,<4

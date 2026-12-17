@@ -1,0 +1,215 @@
+"""Single-process dispatcher for the durable SQLite workflow queue."""
+
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from database.tasks import Tasks
+from .engine import Execution
+from .store import Workforce
+from .workflows import Workflows
+from knowledge import (
+    claim_knowledge_job,
+    claim_memory_job,
+    expire_knowledge,
+    process_knowledge_job,
+    process_memory_job,
+)
+
+
+def _bounded_setting(name, default, minimum, maximum):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def claim_next(db, max_concurrent_workflows=None):
+    """Claim one ready row and its task in a single BEGIN IMMEDIATE transaction."""
+    workflow_limit = (
+        _bounded_setting("NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
+        if max_concurrent_workflows is None else max_concurrent_workflows
+    )
+    now = int(time.time())
+    with db.transaction() as conn:
+        expired = conn.execute("""
+            SELECT q.owner_id,q.workflow_id,q.task_id,q.lease_token
+            FROM workflow_queue q JOIN tasks t ON t.owner_id=q.owner_id AND t.id=q.task_id
+            WHERE q.state='running' AND q.lease_until<=? AND t.status='running'
+            ORDER BY q.lease_until LIMIT 20
+        """, (now,)).fetchall()
+        for lease in expired:
+            try:
+                tasks = Tasks(conn, lease["owner_id"])
+                tasks.finish(lease["task_id"], lease["lease_token"], {
+                    "status": "failed", "result": "Execution lease expired; stale output was fenced.",
+                    "failure_analysis": {"failure_type": "lease_expired"},
+                    "recovery": "lease_expired", "retryable": True,
+                })
+                Workflows(conn, lease["owner_id"]).reconcile(lease["workflow_id"], lease["task_id"])
+            except Exception:
+                # A changed run ID or task state means another transaction owns it.
+                continue
+
+        conn.execute("""
+            UPDATE workflows SET status='failed',completed_at=unixepoch(),updated_at=unixepoch()
+            WHERE status IN ('queued','running') AND deadline_at<=?
+        """, (now,))
+        overdue = conn.execute("""
+            SELECT owner_id,id FROM workflows WHERE status='failed' AND deadline_at<=?
+              AND completed_at=?
+        """, (now, now)).fetchall()
+        for workflow in overdue:
+            conn.execute("""
+                UPDATE tasks SET status='failed',run_id=NULL,lease_until=NULL,heartbeat_at=NULL,
+                    phase='deadline exceeded',progress=100,control='cancelled',
+                    reserved_tokens=0,reserved_cost_micros=0
+                WHERE owner_id=? AND workflow_id=? AND status IN ('pending','running')
+            """, (workflow["owner_id"], workflow["id"]))
+            conn.execute("""
+                UPDATE workflow_queue SET state='failed',lease_token=NULL,lease_until=NULL,
+                    heartbeat_at=NULL,last_error='deadline exceeded',updated_at=unixepoch()
+                WHERE owner_id=? AND workflow_id=? AND state IN ('pending','running')
+            """, (workflow["owner_id"], workflow["id"]))
+            Workflows(conn, workflow["owner_id"]).event(
+                workflow["id"], "workflow.deadline", {"status": "failed"}
+            )
+
+        row = conn.execute("""
+            SELECT q.owner_id,q.workflow_id,q.task_id
+            FROM workflow_queue q
+            JOIN workflows w ON w.owner_id=q.owner_id AND w.id=q.workflow_id
+            JOIN tasks t ON t.owner_id=q.owner_id AND t.id=q.task_id
+            JOIN account_controls c ON c.owner_id=q.owner_id
+            LEFT JOIN projects p ON p.owner_id=w.owner_id AND p.id=w.project_id
+            WHERE q.state='pending' AND q.available_at<=?
+              AND t.available_at<=? AND t.deadline_at>?
+              AND t.status IN ('pending','failed') AND t.control='active'
+              AND t.approval_status IN ('not_required','approved')
+              AND w.status IN ('queued','running') AND w.deadline_at>?
+              AND c.emergency_stop=0 AND coalesce(p.emergency_stop,0)=0
+              AND NOT EXISTS (
+                SELECT 1 FROM task_dependencies d LEFT JOIN tasks parent
+                  ON parent.owner_id=d.owner_id AND parent.id=d.depends_on
+                WHERE d.owner_id=t.owner_id AND d.task_id=t.id
+                  AND parent.status IS NOT 'completed'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM agent_status a
+                WHERE a.owner_id=t.owner_id AND
+                    (a.name=t.assigned_to OR (a.name='Reviewer' AND t.review=1))
+                    AND (a.paused=1 OR a.running_task IS NOT NULL)
+              )
+              AND (SELECT count(*) FROM workflow_queue running
+                   WHERE running.owner_id=q.owner_id AND running.workflow_id=q.workflow_id
+                     AND running.state='running') < w.parallelism
+              AND (SELECT count(DISTINCT running.workflow_id) FROM workflow_queue running
+                   WHERE running.owner_id=q.owner_id AND running.state='running') < ?
+            ORDER BY t.priority_rank DESC,q.available_at,t.rowid LIMIT 1
+        """, (now, now, now, now, workflow_limit)).fetchone()
+        if not row:
+            return None
+        workforce = Workforce(conn, row["owner_id"])
+        work = workforce.start(row["task_id"])
+        Workflows(conn, row["owner_id"]).event(row["workflow_id"], "task.claimed", {
+            "task_id": row["task_id"], "agent": work.profile["name"],
+        }, row["task_id"])
+        return row["owner_id"], work
+
+
+class WorkflowWorker:
+    def __init__(
+        self, db_factory, invoke, connected, *, concurrency=None,
+        max_concurrent_workflows=None,
+    ):
+        self.db_factory = db_factory
+        self.invoke = invoke
+        self.connected = connected
+        self.concurrency = concurrency or _bounded_setting("NEX_WORKFLOW_CONCURRENCY", 4, 1, 12)
+        self.max_concurrent_workflows = (
+            max_concurrent_workflows
+            if max_concurrent_workflows is not None
+            else _bounded_setting("NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
+        )
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._run, name="nex-workflow-dispatch", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=5)
+
+    def _execute(self, owner, work):
+        Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected).execute()
+
+    def _index_knowledge(self, job):
+        process_knowledge_job(self.db_factory, job)
+
+    def _index_memory(self, job):
+        process_memory_job(self.db_factory, job)
+
+    def _run(self):
+        futures = set()
+        executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
+        prefer_knowledge = False
+        last_expiry_sweep = 0
+        try:
+            while not self.stop_event.is_set():
+                futures = {future for future in futures if not future.done()}
+                if time.monotonic() - last_expiry_sweep >= 60:
+                    try:
+                        expire_knowledge(self.db_factory)
+                    except Exception:
+                        pass
+                    last_expiry_sweep = time.monotonic()
+                dispatched = False
+                while len(futures) < self.concurrency and not self.stop_event.is_set():
+                    knowledge_job = None
+                    memory_job = None
+                    workflow = None
+                    try:
+                        if prefer_knowledge:
+                            knowledge_job = claim_knowledge_job(self.db_factory)
+                            if not knowledge_job:
+                                memory_job = claim_memory_job(self.db_factory)
+                        if not knowledge_job:
+                            workflow = claim_next(
+                                self.db_factory(), self.max_concurrent_workflows,
+                            ) if not memory_job else None
+                        if not workflow and not knowledge_job:
+                            if not memory_job:
+                                knowledge_job = claim_knowledge_job(self.db_factory)
+                            if not knowledge_job and not memory_job:
+                                memory_job = claim_memory_job(self.db_factory)
+                    except Exception:
+                        break
+                    if knowledge_job:
+                        futures.add(executor.submit(self._index_knowledge, knowledge_job))
+                        prefer_knowledge = False
+                        dispatched = True
+                        continue
+                    if memory_job:
+                        futures.add(executor.submit(self._index_memory, memory_job))
+                        prefer_knowledge = False
+                        dispatched = True
+                        continue
+                    if workflow:
+                        owner, work = workflow
+                        futures.add(executor.submit(self._execute, owner, work))
+                        prefer_knowledge = True
+                        dispatched = True
+                        continue
+                    break
+                if not dispatched:
+                    self.stop_event.wait(0.2)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=False)

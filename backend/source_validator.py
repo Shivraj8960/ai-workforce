@@ -80,7 +80,8 @@ def _resolve_public_address(hostname, port):
     return addresses[0] if addresses else None
 
 
-def _request_once(parsed, address, port):
+def _request_once(parsed, address, port, *, read_body=False, return_metadata=False,
+                  max_body=131072):
     """Send one HTTP request to a previously validated, pinned IP."""
     family, socktype, proto, _, sockaddr = address
     connection = socket.socket(family, socktype, proto)
@@ -123,6 +124,21 @@ def _request_once(parsed, address, port):
 
         response = http.client.HTTPResponse(connection)
         response.begin()
+        if read_body:
+            content_type = response.getheader("Content-Type", "")
+            location = response.getheader("Location")
+            if return_metadata and response.status != 200:
+                return response.status, location, content_type, None
+            if (response.status != 200
+                    or response.getheader("Content-Encoding", "identity") != "identity"):
+                raise ValueError("Source unavailable")
+            if type(max_body) is not int or not 1 <= max_body <= 1048576:
+                raise ValueError("Invalid body limit")
+            raw = response.read(max_body + 1)
+            if len(raw) > max_body:
+                raise ValueError("Source too large")
+            text = raw.decode("utf-8", errors="replace")
+            return (response.status, location, content_type, text) if return_metadata else text
         return response.status, response.getheader("Location")
     finally:
         connection.close()
@@ -215,6 +231,44 @@ def validate_url(url):
         result["message"] = f"Request failed: {type(exc).__name__}."
 
     return result
+
+
+def fetch_public_page(url, *, max_bytes=131072):
+    """Fetch bounded public text/HTML while pinning and rechecking every redirect."""
+    if not isinstance(url, str) or len(url) > 2048:
+        raise ValueError("Source unavailable")
+    current_url = url
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        parsed = urlsplit(current_url)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username or parsed.password or parsed.fragment):
+            raise ValueError("Source unavailable")
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            raise ValueError("Source unavailable") from None
+        if port != (443 if parsed.scheme == "https" else 80):
+            raise ValueError("Source unavailable")
+        address = _resolve_public_address(parsed.hostname, port)
+        if not address:
+            raise ValueError("Source unavailable")
+        status, location, content_type, text = _request_once(
+            parsed, address, port, read_body=True, return_metadata=True, max_body=max_bytes,
+        )
+        if status in (301, 302, 303, 307, 308):
+            if not location or redirect_count >= MAX_REDIRECTS:
+                raise ValueError("Source unavailable")
+            current_url = urljoin(current_url, location)
+            continue
+        if status != 200 or text is None:
+            raise ValueError("Source unavailable")
+        media_type = (content_type or "").split(";", 1)[0].strip().lower()
+        if media_type not in {
+            "text/html", "application/xhtml+xml", "text/plain", "text/markdown",
+        }:
+            raise ValueError("Source unavailable")
+        return text
+    raise ValueError("Source unavailable")
 
 
 def validate_sources(text):

@@ -1,19 +1,40 @@
 [Unit]
 Description=NEX AI Platform Backend
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
 User=shiva
 WorkingDirectory=/home/shiva/nex-ai/backend
-EnvironmentFile=/home/shiva/nex-ai/backend/.env
-ExecStart=/home/shiva/nex-ai/backend/venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 30 --ws websockets --ws-max-size 8192 --ws-ping-interval 20 --ws-ping-timeout 20 --proxy-headers --forwarded-allow-ips 127.0.0.1
+EnvironmentFile=/etc/nex-ai/nex-ai.env
+Environment=NEX_DATABASE_PATH=/var/lib/nex-ai/workforce.db
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/shiva/nex-ai/backend/venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --ws websockets-sansio --ws-max-size 65536 --ws-max-queue 8 --ws-ping-interval 20 --ws-ping-timeout 45 --ws-per-message-deflate false --timeout-keep-alive 5 --timeout-graceful-shutdown 30 --no-server-header
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=35
+UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/home/shiva/nex-ai/backend
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StateDirectory=nex-ai
+StateDirectoryMode=0700
+ReadOnlyPaths=/home/shiva/nex-ai
+ReadWritePaths=/var/lib/nex-ai
 
 [Install]
 WantedBy=multi-user.target

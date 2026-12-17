@@ -835,6 +835,8 @@ def _bind_desktop_click_observations(connection):
 
 
 def apply_migrations(connection):
+    if connection.execute("PRAGMA application_id").fetchone()[0] != 0:
+        raise RuntimeError("Versioned application stores require offline database maintenance")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (

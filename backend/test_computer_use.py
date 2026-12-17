@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_executor import AGENT_CONFIG, build_prompt
-import main
+import main as server
+import phase4_agent as main
 
 
 CUSTOMER_A = {"id": "PHASE4-A"}
@@ -50,9 +51,9 @@ class FakeAgent:
 class ComputerUseTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.original_database = main.DATABASE
-        main.DATABASE = str(Path(self.temp_dir.name) / "computer-use.db")
-        main.init_db()
+        self.original_database = server.DATABASE
+        server.DATABASE = str(Path(self.temp_dir.name) / "computer-use.db")
+        server.init_db()
         main.AGENT_CONNECTIONS.clear()
         main.PENDING_AGENT_COMMANDS.clear()
         connection = main.get_db()
@@ -125,7 +126,7 @@ class ComputerUseTests(unittest.TestCase):
     def tearDown(self):
         main.AGENT_CONNECTIONS.clear()
         main.PENDING_AGENT_COMMANDS.clear()
-        main.DATABASE = self.original_database
+        server.DATABASE = self.original_database
         self.temp_dir.cleanup()
 
     def test_workforce_roles_are_registered_without_execution_authority(self):
@@ -420,9 +421,9 @@ class ComputerUseTests(unittest.TestCase):
             url="https://docs.example.test/",
         )
         with patch.object(main, "BROWSER_AUTOMATION_ENABLED", True), patch(
-            "main.configured_browser_domains", return_value=("docs.example.test",)
+            "phase4_agent.configured_browser_domains", return_value=("docs.example.test",)
         ), patch(
-            "main.validate_browser_url",
+            "phase4_agent.validate_browser_url",
             return_value=("https://docs.example.test/", ("93.184.216.34",)),
         ):
             proposal = main.create_computer_action_proposal(
@@ -449,7 +450,7 @@ class ComputerUseTests(unittest.TestCase):
         try:
             connection.execute(
                 """
-                INSERT INTO browser_sessions
+                INSERT INTO agent_browser_sessions
                 (id, owner_id, device_id, status, page_identity,
                  navigation_generation, created_at, expires_at)
                 VALUES (?, ?, ?, 'active', ?, 1, ?, ?)
@@ -528,7 +529,7 @@ class ComputerUseTests(unittest.TestCase):
         try:
             connection.execute(
                 """
-                INSERT INTO browser_sessions
+                INSERT INTO agent_browser_sessions
                 (id, owner_id, device_id, status, page_identity,
                  navigation_generation, created_at, expires_at)
                 VALUES (?, ?, ?, 'active', ?, 1, ?, ?)

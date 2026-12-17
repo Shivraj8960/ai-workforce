@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import main
+import phase4_agent
 import uvicorn
 from local_agent_protocol import handle_command, parse_message
 from websockets.asyncio.client import connect
@@ -20,8 +21,8 @@ class AgentEndToEndTests(unittest.TestCase):
         self.original_database = main.DATABASE
         main.DATABASE = str(Path(self.temp_dir.name) / "agent-e2e.db")
         main.init_db()
-        main.AGENT_CONNECTIONS.clear()
-        main.PENDING_AGENT_COMMANDS.clear()
+        phase4_agent.AGENT_CONNECTIONS.clear()
+        phase4_agent.PENDING_AGENT_COMMANDS.clear()
         connection = main.get_db()
         try:
             connection.execute(
@@ -35,8 +36,8 @@ class AgentEndToEndTests(unittest.TestCase):
             connection.close()
 
     def tearDown(self):
-        main.AGENT_CONNECTIONS.clear()
-        main.PENDING_AGENT_COMMANDS.clear()
+        phase4_agent.AGENT_CONNECTIONS.clear()
+        phase4_agent.PENDING_AGENT_COMMANDS.clear()
         main.DATABASE = self.original_database
         self.temp_dir.cleanup()
 
@@ -57,6 +58,7 @@ class AgentEndToEndTests(unittest.TestCase):
             server = uvicorn.Server(
                 uvicorn.Config(
                     main.app,
+                    ws="websockets-sansio",
                     log_level="critical",
                     access_log=False,
                     lifespan="off",

@@ -222,6 +222,7 @@ class BrowserAutomationRuntime:
         try:
             browser = playwright.chromium.launch(
                 headless=True,
+                chromium_sandbox=True,
                 args=[f"--host-resolver-rules={rules}"],
             )
             context = browser.new_context(

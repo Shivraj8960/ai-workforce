@@ -1,47 +1,99 @@
-name: NEX AI Regression Tests
+name: NEX AI Synthetic Regression
 'on':
   push:
-    branches: [master]
+    branches: [master, 'release/**']
   pull_request:
     branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   regression-tests:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+    # The 24.04 image restricts user namespaces for Playwright's downloaded
+    # headless shell. Keep Chromium sandboxed on a compatible hosted VM.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+      NEX_ENV: "development"
+      NEX_JWT_SECRET: "ci-only-synthetic-jwt-secret-not-for-deployment-000000"
+      NEX_API_KEY: "ci-only-synthetic-service-key-not-for-deployment-000000"
+      NEX_RATE_LIMIT_SECRET: "ci-only-synthetic-rate-key-not-for-deployment-000000"
+      NEX_AI_CREDENTIAL_ENCRYPTION_KEY: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+      NEX_AI_CREDENTIAL_ACTIVE_KEY_VERSION: "1"
+      NEX_BILLING_PROVIDER: "disabled"
+      NEX_BILLING_LIVE_ENABLED: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - name: Configure isolated test paths
+        run: |
+          echo "NEX_DATABASE_PATH=${RUNNER_TEMP}/nex-ai-workforce.db" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/nex-ai-browsers" >> "$GITHUB_ENV"
+          echo "NEX_TEST_ARTIFACT_DIR=${RUNNER_TEMP}/nex-task7-screenshots" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Check Python syntax
-        run: python -m compileall -q .
-      - name: Test self-healing retries
-        run: python test_self_healing.py
-      - name: Test research report planning
-        run: python test_research_report.py
-      - name: Test Local Agent command workflow
-        run: python test_agent_commands.py
-      - name: Test end-to-end Local Agent lifecycle
-        run: python test_agent_e2e.py
-      - name: Test Local Agent client protocol
-        run: python test_local_agent_client.py
-      - name: Test Local Agent schema migrations
-        run: python test_agent_migrations.py
-      - name: Test controlled desktop runtime
-        run: python test_desktop_runtime.py
-      - name: Test computer vision
-        run: python test_vision_engine.py
-      - name: Test browser URL security
-        run: python test_browser_security.py
-      - name: Test isolated browser runtime
-        run: python test_browser_runtime.py
-      - name: Test computer action planner
-        run: python test_computer_planner.py
-      - name: Test computer approval and verification
-        run: python test_computer_use.py
-      - name: Test customer ownership isolation
-        run: python test_task_ownership.py
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-test.txt
+            backend/constraints.txt
+            local_agent/requirements.txt
+            local_agent/constraints.txt
+      - name: Create isolated Python 3.13 with bundled SQLite
+        # Jammy's system SQLite 3.37 predates unixepoch(). Use a standalone
+        # interpreter so even tests that clear the environment get the same SQLite.
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'EOF'
+          uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32
+          EOF
+          uv venv --managed-python --python 3.13 --seed "$RUNNER_TEMP/nex-python"
+          echo "$RUNNER_TEMP/nex-python/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements-test.txt -r local_agent/requirements.txt
+          python -m pip install pip-audit
+      - name: Verify dependency consistency
+        run: |
+          python -m pip check
+          python - <<'PY'
+          import sqlite3
+          print(f"SQLite {sqlite3.sqlite_version}")
+          sqlite3.connect(":memory:").execute("SELECT unixepoch()").fetchone()
+          PY
+      - name: Install isolated Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Smoke-test sandboxed Chromium
+        run: python -m local_agent.tests.chromium_smoke
+      - name: Compile Python
+        run: python -m compileall -q backend local_agent
+      - name: Backend regression and browser integration
+        working-directory: backend
+        run: python -m pytest -q -rs --junitxml="${RUNNER_TEMP}/backend-results.xml"
+      - name: Local Agent regression and real Chromium integration
+        run: python -m pytest -q -rs --junitxml="${RUNNER_TEMP}/local-agent-results.xml" local_agent/tests
+      - name: Frontend API/session tests
+        run: node --test frontend/test_app_api.test.mjs
+      - name: Frontend JavaScript syntax
+        run: |
+          for file in frontend/*.js; do node --check "$file"; done
+      - name: Dependency vulnerability audit
+        run: |
+          python -m pip_audit -r backend/requirements-test.txt -r local_agent/requirements.txt
+      - name: Upload synthetic regression artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nex-ai-synthetic-regression
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/backend-results.xml
+            ${{ runner.temp }}/local-agent-results.xml
+            ${{ runner.temp }}/nex-task7-screenshots/

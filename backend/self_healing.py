@@ -62,16 +62,13 @@ def execute_with_retries(execute_fn, agent, task_title, task_description, previo
                 task_description,
                 previous_context,
             )
-        except Exception as error:
+        except Exception:
             execution = {
                 "agent": str(agent).strip().lower(),
                 "task": task_title,
                 "status": "failed",
                 "provider": None,
-                "result": (
-                    "Execution raised an exception: "
-                    f"{type(error).__name__}: {error}"
-                ),
+                "result": "Execution failed due to an internal error.",
             }
 
         if execution.get("status") == "completed":

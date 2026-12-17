@@ -298,6 +298,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertTrue(result["success"])
             self.assertEqual(result["verification_status"], "verified")
             self.assertEqual(self.manager.launch_options["headless"], True)
+            self.assertIs(self.manager.launch_options["chromium_sandbox"], True)
             rules = self.manager.launch_options["args"][0]
             self.assertIn("MAP example.com 93.184.216.34", rules)
             self.assertTrue(rules.endswith("MAP * ~NOTFOUND"))

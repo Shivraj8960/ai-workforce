@@ -1,0 +1,493 @@
+"""Synthetic-only billing, webhook, ledger and organization regressions."""
+
+import hashlib
+import hmac
+import json
+import sqlite3
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+import main
+from billing import consume_credits, consume_entitlement, record_usage
+from database.repositories import Customers
+from workforce.store import Workforce
+
+
+@pytest.fixture
+def billing_workspace(identity_env, monkeypatch):
+    # Remove any inherited provider settings. Tests only enable the synthetic
+    # mock below, and never load payment credentials or contact a processor.
+    for name in (
+        "NEX_BILLING_PROVIDER", "NEX_BILLING_ALLOW_MOCK",
+        "NEX_BILLING_WEBHOOK_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    with TestClient(main.app) as client:
+        with main.database().transaction() as conn:
+            for owner, email in (
+                ("billing-owner", "owner@test.invalid"),
+                ("billing-member", "member@test.invalid"),
+                ("billing-other", "other@test.invalid"),
+                ("billing-operator", "operator@test.invalid"),
+            ):
+                Customers(conn).create(owner, email, "synthetic-password-hash")
+            conn.execute("""
+                UPDATE customers SET role='platform_admin',email_verified_at=unixepoch()
+                WHERE id='billing-operator'
+            """)
+            # Give this synthetic test organization room for its invitee.
+            conn.execute("UPDATE billing_plans SET seat_limit=3 WHERE id='plan_free'")
+        headers = {
+            owner: {
+                "Authorization": "Bearer " + main.create_access_token(owner),
+            }
+            for owner in (
+                "billing-owner", "billing-member", "billing-other", "billing-operator",
+            )
+        }
+
+        def raw(path, *, owner="billing-owner", method="GET", body=None, headers_extra=None):
+            request_headers = dict(headers[owner])
+            if headers_extra:
+                request_headers.update(headers_extra)
+            options = {"headers": request_headers}
+            if body is not None:
+                options["json"] = body
+            return client.request(method=method, url=path, **options)
+
+        def call(path, body=None, *, owner="billing-owner", method="POST", status=200):
+            response = raw(path, owner=owner, method=method, body=body)
+            assert response.status_code == status, (
+                path, response.status_code, response.text,
+            )
+            return response.json() if response.content else None
+
+        call.raw = raw
+        call.client = client
+        call.headers = headers
+        yield call
+
+
+def _signed_event(workspace, event_id, event_type, data, *, secret):
+    payload = {"id": event_id, "type": event_type, "data": data}
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    signature = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return workspace.client.post(
+        "/billing/webhooks/mock",
+        content=raw,
+        headers={"Content-Type": "application/json", "X-NEX-Signature": signature},
+    )
+
+
+def test_public_plan_catalog_is_safe_and_payment_is_disabled_by_default(billing_workspace):
+    workspace = billing_workspace
+    response = workspace.raw("/billing/plans")
+    assert response.status_code == 200
+    assert [plan["slug"] for plan in response.json()["plans"]] == ["free"]
+    assert workspace.raw(
+        "/billing/overview", owner="billing-owner",
+    ).status_code == 200
+    with main.database().transaction() as conn:
+        conn.execute("""
+            INSERT INTO billing_plans(
+                id,slug,name,amount_minor,currency,billing_interval,credits_per_period
+            ) VALUES('synthetic-paid','synthetic-paid','Synthetic paid plan',2500,'USD','month',500)
+        """)
+    result = workspace(
+        "/billing/checkout", {"plan_id": "synthetic-paid"}, status=503,
+    )
+    assert result["detail"] == "Payment processing is disabled"
+    assert workspace.raw(
+        "/billing/webhooks/mock", method="POST", body={},
+    ).status_code == 503
+
+
+def test_billing_text_validation_and_paid_plan_seat_guard(billing_workspace):
+    workspace = billing_workspace
+    assert workspace(
+        "/billing/onboarding", {"name": "   "}, status=422,
+    )["detail"][0]["type"] == "value_error"
+    assert workspace(
+        "/billing/admin/plans", {
+            "slug": "blank-name", "name": "   ", "amount_minor": 1,
+            "description": "",
+        }, owner="billing-operator", status=422,
+    )["detail"][0]["type"] == "value_error"
+    workspace("/billing/onboarding", {"name": "Seat Guard Team"}, status=201)
+    paid_plan = workspace(
+        "/billing/admin/plans", {
+            "slug": "one-seat-paid", "name": "One Seat Paid",
+            "amount_minor": 100, "seat_limit": 1,
+        }, owner="billing-operator", status=201,
+    )["plan"]
+    with main.database().transaction() as conn:
+        Customers(conn).create("seat-member", "seat-member@test.invalid", "synthetic")
+        organization = conn.execute("""
+            SELECT id FROM organizations WHERE owner_id='billing-owner'
+        """).fetchone()[0]
+        conn.execute("""
+            INSERT INTO organization_members(owner_id,organization_id,member_id,role)
+            VALUES('billing-owner',?,'seat-member','member')
+        """, (organization,))
+    assert workspace(
+        "/billing/checkout", {"plan_id": paid_plan["id"]}, status=409,
+    )["detail"] == "The selected plan does not cover current organization seats"
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT count(*) FROM billing_checkout_sessions WHERE owner_id='billing-owner'
+        """).fetchone()[0] == 0
+
+
+def test_organization_invites_are_email_bound_and_owner_scoped(billing_workspace):
+    workspace = billing_workspace
+    created = workspace(
+        "/billing/onboarding", {"name": "Synthetic Research Team"}, status=201,
+    )
+    assert created["created"] is True
+    assert created["organization"]["role"] == "owner"
+    assert workspace(
+        "/billing/onboarding", {"name": "Ignored duplicate"}, status=201,
+    )["created"] is False
+
+    invite = workspace("/billing/organization/invites", {
+        "email": "member@test.invalid", "role": "member",
+    }, status=201)
+    with main.database().read() as conn:
+        stored = conn.execute("""
+            SELECT token_hash FROM organization_invites WHERE id=?
+        """, (invite["id"],)).fetchone()
+        assert stored["token_hash"] == hashlib.sha256(
+            invite["invite_token"].encode(),
+        ).hexdigest()
+        assert invite["invite_token"] not in stored["token_hash"]
+
+    assert workspace(
+        "/billing/invites/accept", {"token": invite["invite_token"]},
+        owner="billing-other", status=404,
+    )["detail"] == "Invitation not found or expired"
+    accepted = workspace(
+        "/billing/invites/accept", {"token": invite["invite_token"]},
+        owner="billing-member",
+    )
+    assert accepted["organization"]["owner_id"] == "billing-owner"
+    assert workspace.raw(
+        "/billing/overview", owner="billing-member",
+    ).json()["credits"]["available"] == 0
+    assert workspace(
+        "/billing/organization/invites",
+        {"email": "other@test.invalid", "role": "member"},
+        owner="billing-member", status=403,
+    )["detail"] == "Organization billing permission required"
+
+    members = workspace.raw(
+        "/billing/organization/members", owner="billing-member",
+    ).json()["members"]
+    assert {member["member_id"] for member in members} == {
+        "billing-owner", "billing-member",
+    }
+    assert workspace(
+        f"/billing/organization/members/billing-member",
+        owner="billing-owner", method="DELETE",
+    ) == {"status": "removed"}
+    assert workspace.raw(
+        "/billing/overview", owner="billing-member",
+    ).json()["organization"] is None
+
+
+def test_signed_mock_checkout_ledger_replay_refund_and_reconciliation(
+    billing_workspace, monkeypatch,
+):
+    workspace = billing_workspace
+    secret = "synthetic-billing-webhook-secret-32-bytes"
+    monkeypatch.setenv("NEX_ENV", "development")
+    monkeypatch.setenv("NEX_BILLING_PROVIDER", "mock")
+    monkeypatch.setenv("NEX_BILLING_ALLOW_MOCK", "true")
+    monkeypatch.setenv("NEX_BILLING_WEBHOOK_SECRET", secret)
+
+    plan_response = workspace("/billing/admin/plans", {
+        "slug": "synthetic-pro",
+        "name": "Synthetic Pro",
+        "description": "Synthetic test plan",
+        "amount_minor": 2500,
+        "currency": "USD",
+        "billing_interval": "month",
+        "credits_per_period": 1000,
+        "seat_limit": 4,
+        "is_public": True,
+        "entitlements": {"workflows.month": 50},
+    }, owner="billing-operator", status=201)
+    plan_id = plan_response["plan"]["id"]
+    assert plan_response["plan"]["amount_minor"] == 2500
+    assert plan_response["plan"]["entitlements"] == {"workflows.month": 50}
+
+    checkout = workspace("/billing/checkout", {"plan_id": plan_id})
+    assert checkout["status"] == "requires_payment"
+    assert checkout["checkout_url"] is None
+    assert checkout["provider"] == "mock"
+    event_data = {
+        "checkout_id": checkout["checkout_id"],
+        "payment_id": "synthetic-payment-1",
+        "amount_minor": 2500,
+        "currency": "USD",
+    }
+
+    invalid_signature = workspace.client.post(
+        "/billing/webhooks/mock",
+        json={"id": "bad-signature", "type": "checkout.completed", "data": event_data},
+        headers={"X-NEX-Signature": "sha256=" + "0" * 64},
+    )
+    assert invalid_signature.status_code == 401
+    assert workspace.raw("/billing/invoices").json()["invoices"] == []
+
+    completed = _signed_event(
+        workspace, "synthetic-checkout-event", "checkout.completed",
+        event_data, secret=secret,
+    )
+    assert completed.status_code == 200, completed.text
+    invoice_id = completed.json()["invoice_id"]
+    assert completed.json()["status"] == "processed"
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1000
+    other_checkout = workspace(
+        "/billing/checkout", {"plan_id": plan_id}, owner="billing-other",
+    )
+    reused_payment = _signed_event(
+        workspace, "synthetic-reused-payment-event", "checkout.completed", {
+            "checkout_id": other_checkout["checkout_id"],
+            "payment_id": "synthetic-payment-1",
+            "amount_minor": 2500,
+            "currency": "USD",
+        }, secret=secret,
+    )
+    assert reused_payment.status_code == 409
+    assert workspace.raw(
+        "/billing/invoices", owner="billing-other",
+    ).json()["invoices"] == []
+    with main.database().transaction() as conn:
+        first_charge = consume_credits(
+            conn, "billing-owner", 50, idempotency_key="synthetic-workflow-charge",
+            reference_id="synthetic-workflow",
+        )
+        repeated_charge = consume_credits(
+            conn, "billing-owner", 50, idempotency_key="synthetic-workflow-charge",
+            reference_id="synthetic-workflow",
+        )
+        assert first_charge[0] == repeated_charge[0]
+        assert first_charge[1] is True and repeated_charge[1] is False
+        with pytest.raises(HTTPException) as insufficient:
+            consume_credits(
+                conn, "billing-owner", 10_000, idempotency_key="synthetic-overdraw",
+            )
+        assert insufficient.value.status_code == 409
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 950
+
+    duplicate = _signed_event(
+        workspace, "synthetic-checkout-event", "checkout.completed",
+        event_data, secret=secret,
+    )
+    assert duplicate.status_code == 200
+    assert duplicate.json()["duplicate"] is True
+    conflicting = _signed_event(
+        workspace, "synthetic-checkout-event", "checkout.completed",
+        {**event_data, "amount_minor": 2499}, secret=secret,
+    )
+    assert conflicting.status_code == 409
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 950
+
+    # A provider renewal event grants a separate period allowance once.
+    with main.database().read() as conn:
+        provider_subscription = conn.execute("""
+            SELECT external_subscription_id FROM billing_subscriptions
+            WHERE owner_id='billing-owner' AND payment_provider='mock'
+        """).fetchone()[0]
+    renewal = _signed_event(
+        workspace, "synthetic-renewal-event", "invoice.paid", {
+            "subscription_id": provider_subscription,
+            "payment_id": "synthetic-payment-2",
+            "amount_minor": 2500,
+            "currency": "USD",
+        }, secret=secret,
+    )
+    assert renewal.status_code == 200, renewal.text
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1950
+
+    requested = workspace(
+        f"/billing/invoices/{invoice_id}/refund-requests",
+        {"reason": "Synthetic refund request"}, status=201,
+    )
+    assert requested["status"] == "requested"
+    mismatched_refund = _signed_event(
+        workspace, "synthetic-refund-mismatch", "refund.processed", {
+            "payment_id": "synthetic-payment-1",
+            "refund_id": "synthetic-refund-mismatch-id",
+            "amount_minor": 1000,
+        }, secret=secret,
+    )
+    assert mismatched_refund.status_code == 409
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1950
+    refunded = _signed_event(
+        workspace, "synthetic-refund-event", "refund.processed", {
+            "payment_id": "synthetic-payment-1",
+            "refund_id": "synthetic-refund-1",
+            "amount_minor": 2500,
+        }, secret=secret,
+    )
+    assert refunded.status_code == 200, refunded.text
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 950
+    invoice = next(
+        item for item in workspace.raw("/billing/invoices").json()["invoices"]
+        if item["id"] == invoice_id
+    )
+    assert invoice["status"] == "refunded"
+    assert invoice["credits_reversed"] == 1000
+    reused_refund = _signed_event(
+        workspace, "synthetic-reused-refund-event", "refund.processed", {
+            "payment_id": "synthetic-payment-2",
+            "refund_id": "synthetic-refund-1",
+            "amount_minor": 2500,
+        }, secret=secret,
+    )
+    assert reused_refund.status_code == 409
+    assert workspace(
+        "/billing/admin/reconcile", owner="billing-operator",
+    )["report"]["status"] == "healthy"
+    assert workspace.raw(
+        "/billing/admin/reconcile", owner="billing-operator",
+    ).json()["runs"][0]["report"]["automated_repairs"] is False
+
+    hidden = workspace.raw("/billing/invoices", owner="billing-other")
+    assert hidden.status_code == 200 and hidden.json()["invoices"] == []
+    assert workspace(
+        f"/billing/invoices/{invoice_id}/refund-requests",
+        {"reason": "Cross-tenant attempt"}, owner="billing-other", status=404,
+    )["detail"] == "Paid invoice not found"
+
+    replay = _signed_event(
+        workspace, "synthetic-refund-event", "refund.processed", {
+            "payment_id": "synthetic-payment-1",
+            "refund_id": "synthetic-refund-1",
+            "amount_minor": 2500,
+        }, secret=secret,
+    )
+    assert replay.status_code == 200 and replay.json()["duplicate"] is True
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 950
+
+
+def test_usage_metering_is_idempotent_and_reflected_in_owner_dashboard(billing_workspace):
+    workspace = billing_workspace
+    with main.database().transaction() as conn:
+        call = Workforce(conn, "billing-owner").call("Writer", {
+            "outcome": "completed", "duration_ms": 5,
+            "input_tokens": 12, "output_tokens": 8,
+            "estimated": False, "cost_micros": 7,
+        })
+        assert call is None
+        assert record_usage(
+            conn, "billing-owner", idempotency_key="synthetic-usage",
+            category="workflow", quantity=3, unit="tasks", cost_micros=9,
+        )
+        assert not record_usage(
+            conn, "billing-owner", idempotency_key="synthetic-usage",
+            category="workflow", quantity=3, unit="tasks", cost_micros=9,
+        )
+        with pytest.raises(HTTPException) as conflict:
+            record_usage(
+                conn, "billing-owner", idempotency_key="synthetic-usage",
+                category="workflow", quantity=4, unit="tasks", cost_micros=9,
+            )
+        assert conflict.value.detail == "Usage idempotency key conflict"
+
+    overview = workspace.raw("/billing/overview").json()
+    assert overview["usage_30d"]["calls"] == 1
+    assert overview["usage_30d"]["quantity"] == 20
+    assert overview["usage_30d"]["cost_micros"] == 7
+    usage = workspace.raw("/billing/usage").json()["events"]
+    assert {event["category"] for event in usage} == {"ai_model_call", "workflow"}
+    assert workspace.raw("/billing/usage", owner="billing-other").json()["events"] == []
+
+
+def test_credit_debit_idempotency_rejects_changed_amount_and_ledger_is_append_only(
+    billing_workspace,
+):
+    with main.database().transaction() as conn:
+        conn.execute("""
+            INSERT INTO billing_credit_journals(
+                id,owner_id,idempotency_key,event_type,description
+            ) VALUES('append-only-seed','billing-owner','append-only-seed','plan_grant',
+                     'synthetic grant')
+        """)
+        conn.execute("""
+            INSERT INTO billing_credit_entries(
+                owner_id,journal_id,debit_account,credit_account,amount
+            ) VALUES('billing-owner','append-only-seed','platform_issuance','customer_wallet',100)
+        """)
+        consume_credits(
+            conn, "billing-owner", 50, idempotency_key="synthetic-idempotent-debit",
+            reference_id="synthetic-reference",
+        )
+        with pytest.raises(HTTPException) as conflict:
+            consume_credits(
+                conn, "billing-owner", 51, idempotency_key="synthetic-idempotent-debit",
+                reference_id="synthetic-reference",
+            )
+        assert conflict.value.status_code == 409
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM billing_credit_entries WHERE journal_id='append-only-seed'")
+
+
+def test_configured_entitlement_limit_is_atomic_and_idempotent(billing_workspace):
+    with main.database().transaction() as conn:
+        Customers(conn).create("entitlement-owner", "entitlement@test.invalid", "synthetic")
+        conn.execute("""
+            INSERT INTO billing_plans(
+                id,slug,name,amount_minor,currency,billing_interval,credits_per_period
+            ) VALUES('limited-plan','limited-plan','Limited',0,'USD','month',0)
+        """)
+        conn.execute("""
+            INSERT INTO billing_plan_entitlements(plan_id,entitlement,limit_value)
+            VALUES('limited-plan','workflows.month',1)
+        """)
+        conn.execute("""
+            INSERT INTO billing_plan_entitlements(plan_id,entitlement,limit_value)
+            VALUES('limited-plan','credits_per_workflow',3)
+        """)
+        conn.execute("""
+            INSERT INTO billing_subscriptions(
+                id,owner_id,plan_id,status,payment_provider,current_period_start
+            ) VALUES('limited-subscription','entitlement-owner','limited-plan','active',
+                     'disabled',unixepoch())
+        """)
+        conn.execute("""
+            INSERT INTO billing_credit_journals(
+                id,owner_id,idempotency_key,event_type,description
+            ) VALUES('entitlement-seed','entitlement-owner','entitlement-seed',
+                     'plan_grant','synthetic entitlement credit seed')
+        """)
+        conn.execute("""
+            INSERT INTO billing_credit_entries(
+                owner_id,journal_id,debit_account,credit_account,amount
+            ) VALUES('entitlement-owner','entitlement-seed','platform_issuance',
+                     'customer_wallet',6)
+        """)
+        assert consume_entitlement(
+            conn, "entitlement-owner", "workflows.month",
+            idempotency_key="workflow:first",
+        )
+        assert not consume_entitlement(
+            conn, "entitlement-owner", "workflows.month",
+            idempotency_key="workflow:first",
+        )
+        assert conn.execute("""
+            SELECT coalesce(sum(
+                CASE WHEN credit_account='customer_wallet' THEN amount
+                     WHEN debit_account='customer_wallet' THEN -amount ELSE 0 END
+            ),0) FROM billing_credit_entries WHERE owner_id='entitlement-owner'
+        """).fetchone()[0] == 3
+        with pytest.raises(HTTPException) as limit:
+            consume_entitlement(
+                conn, "entitlement-owner", "workflows.month",
+                idempotency_key="workflow:second",
+            )
+        assert limit.value.status_code == 409
+        assert limit.value.detail == "Plan limit reached for workflows.month"

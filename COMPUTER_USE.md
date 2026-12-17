@@ -95,16 +95,17 @@ DNS-pinned HTTPS stream with a byte counter and a private temporary file;
 browser cookies and credentials are never forwarded to that downloader.
 Do not expose browser automation to untrusted callers.
 
-Migrations 7 and 8 are additive and transactional. Back up `workforce.db` using the
-normal deployment procedure before starting the upgraded backend; migration
-7 preserves existing records and adds owner/device-scoped observations,
-browser sessions, proposal bindings, and audit metadata. Migration 8 adds the
-privacy-minimized active-window identity binding used by desktop click preflight.
+Application revision 11 incorporates Phase 4 migrations 1–8, including
+owner/device-scoped observations and the active-window identity binding.
+Use the [offline storage procedure](docs/backend-storage.md) for an existing
+database. No migration runs at server startup.
 
 ## API workflow
 
-All customer endpoints require the existing `X-API-Key` and customer
-`Authorization: Bearer ...` credentials. Device observation upload is a
+Phase 4 customer endpoints require the existing `X-API-Key` and a session-bound
+customer bearer token outside development. Only a trusted service can send
+both. On shared listing paths the key selects this protocol; development can
+also select it with `?protocol=phase4`. Device observation upload is a
 separate `application/octet-stream` request authenticated by the paired device
 credential and bound to the exact executing, approved `capture_screen` command.
 Never put credentials in URLs or logs.
@@ -232,9 +233,9 @@ history retains only privacy-minimized results.
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
 approval, migration, Local Agent, and existing ownership regression tests.
-Browser and computer-use tests use mocks; they do not launch a real browser or
-desktop session and do not send real messages, publish content, purchase
-items, or change accounts.
+The Phase 4 adapter tests use synthetic responses. Separate mandatory
+integration tests launch real, sandboxed Chromium. No desktop session or
+live vision provider is required.
 
 The initial vision provider is a structured detector interface with a mock
 default and one OpenAI-compatible provider. It does not guarantee accessibility

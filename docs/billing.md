@@ -1,0 +1,83 @@
+# Billing and team workspace
+
+Billing is stored in the application's SQLite database at schema revision 10.
+An existing revision-9 database is not migrated automatically at startup; use
+the existing approved offline backup/migration procedure before deploying this
+code. No live database migration is part of the implementation or test flow.
+
+## Plans, entitlements, and credits
+
+- The migration creates one zero-price `Free` plan for onboarding. It has one
+  seat and no automatically issued credits. Paid plans, prices, credit grants,
+  and entitlements are operator-defined; no commercial prices are assumed.
+- Platform administrators can add plans at `/billing/admin/plans`. A plan's
+  `entitlements` object can define limits such as `workflows.month`; the
+  workflow creation route meters that limit atomically. Missing limits remain
+  unmetered for backwards compatibility. A plan can additionally set
+  `credits_per_workflow` to debit that many credits for each created workflow.
+- Credit balances are calculated from immutable, balanced journal transfers.
+  Paid invoices grant the plan's configured periodic credit allowance once.
+  Usage/refund transfers are idempotent, and wallet debits cannot exceed the
+  available balance.
+- Reconciliation checks wallet balances, credit grants, refunds, and team seat
+  counts. It records a report and does not automatically modify billing data.
+
+## Payment safety
+
+`NEX_BILLING_PROVIDER` defaults to `disabled`. No provider transport is wired
+to the billing routes. Paid checkout is unavailable unless the explicit
+development-only mock settings are present:
+
+- `NEX_ENV=development`
+- `NEX_BILLING_PROVIDER=mock`
+- `NEX_BILLING_ALLOW_MOCK=true`
+- `NEX_BILLING_WEBHOOK_SECRET` set to at least 32 characters
+
+When the API reports payment processing disabled, the customer billing page
+keeps zero-price plan selection available but disables paid-plan actions and
+labels them unavailable. This does not constitute a checkout or payment flow.
+
+Mock checkout returns no external checkout URL and never charges money. The
+mock webhook accepts signed `checkout.completed`, `invoice.paid`, and
+`refund.processed` events. HMAC verification occurs before event parsing;
+provider event IDs and payload hashes prevent replay or event-ID conflicts.
+Stripe/Razorpay webhook helpers verify only locally generated synthetic
+fixtures. Test-mode transport clients also implement Stripe Checkout Session,
+refund and subscription-cancel calls, and Razorpay Order, refund and
+subscription-cancel calls. Their regression tests inject mocked responses;
+they never contact a provider. The transports accept test-mode key prefixes
+only and are not registered with billing routes. Explicitly invoking a transport
+with its default HTTPS transport can contact the provider's test-mode API, so
+do so only with separate authorization. Razorpay uses a deterministic receipt
+for reconciliation and never retries an ambiguous request automatically.
+
+The revision-10 `billing_synthetic_provider_intents` table remains strictly
+synthetic: it stores only a request digest and immutable `not_submitted` state,
+and its constraints require `network_attempts=0`. `NEX_BILLING_LIVE_ENABLED=true`
+fails startup, and `NEX_BILLING_PROVIDER=stripe|razorpay` is rejected. No live
+payment credentials were configured or read; all transport tests use mocked
+responses and synthetic test keys.
+
+## Teams, onboarding, and notifications
+
+Billing onboarding creates a personal organization and its owner membership.
+Invitations are email-bound, expire after seven days, and persist only a
+SHA-256 token hash. The raw invite token is returned once to the authorized
+inviter to share securely; no invitation email is sent. Organizations have one
+billing owner and a seat limit from their active plan. Team members can see
+organization billing data; only the owner and billing admins can manage it.
+
+Billing, subscription, refund, and team activity appears in the authenticated
+in-app notification list. No billing email or external notification provider
+is configured.
+
+The public `/pricing.html` page displays only active public plans from
+`GET /billing/plans`. Customer billing data, invoices, team membership, and
+credits remain protected by customer-session authentication and owner-scoped
+queries.
+
+## Synthetic verification
+
+Billing tests use the autouse temporary database fixture, synthetic accounts,
+and signed local payloads. Migration/restore/rollback coverage uses only
+temporary synthetic databases and includes migration to revision 10.

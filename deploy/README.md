@@ -1,71 +1,59 @@
 # NEX AI Deployment
 
-## Nginx Frontend
+## HTTPS edge, frontend, and API proxy
 
-NEX AI uses Nginx to serve the production frontend.
+`deploy/nginx/nex-ai.conf` is a same-origin HTTPS template. Before an approved
+installation, replace `nex-ai.example.com` consistently with the public host
+and provision its certificate at the configured certificate paths. It:
 
-### Configuration
+- redirects HTTP to HTTPS and serves the frontend from `/var/www/nex-ai`;
+- proxies API requests to loopback Uvicorn on port 8000;
+- proxies `/computer/agent/ws` and the Phase 4 `/computer/agent/ws/{device_id}`
+  as WebSockets and disables buffering for the
+  authenticated workflow event stream;
+- strips service keys, limits the device header to the non-browser observation
+  upload route, and overwrites forwarding headers with the Nginx peer address.
 
-Tracked Nginx configuration:
+The TLS server uses the non-deprecated `http2 on;` directive and therefore
+requires Nginx 1.25.1 or newer. Older Nginx releases are not supported by this
+template; do not restore the deprecated `listen ... http2` parameter to silence
+the version check.
 
-deploy/nginx/nex-ai.conf
+The frontend directory is public static content. Never copy backend files,
+environment files, credentials, private keys, or databases into it.
 
-Live configuration:
+The template is not the installed Nginx configuration. The installed paths are
+`/etc/nginx/sites-available/nex-ai` and `/etc/nginx/sites-enabled/nex-ai`.
+Installed configuration and service state must be reviewed separately before
+any change; this repository does not establish that they match the template.
 
-/etc/nginx/sites-available/nex-ai
+### Approved installation or update procedure
 
-Enabled configuration:
+These commands are operational examples, not authorization to run them. Take
+an operator-controlled backup of the installed configuration first. Confirm
+the hostname, certificate paths, static root, backend port, and rollback plan.
+Do not reload or restart a live service without separate approval.
 
-/etc/nginx/sites-enabled/nex-ai
-
-### Frontend Deployment
-
-Production frontend directory:
-
-/var/www/nex-ai
-
-Copy the frontend files:
-
-    sudo mkdir -p /var/www/nex-ai
-    sudo cp -a frontend/. /var/www/nex-ai/
-
-### Validate and Apply Nginx Configuration
-
-Always validate before reloading:
-
+    sudo install -d -o root -g root -m 0755 /var/www/nex-ai
+    sudo rsync -a frontend/ /var/www/nex-ai/
+    sudo install -o root -g root -m 0644 deploy/nginx/nex-ai.conf /etc/nginx/sites-available/nex-ai
+    sudo ln -sfn /etc/nginx/sites-available/nex-ai /etc/nginx/sites-enabled/nex-ai
     sudo nginx -t
-
-If the test succeeds:
-
+    # Only after explicit approval and successful validation:
     sudo systemctl reload nginx
 
-### Verify Nginx
+Review the target directory before copying so unrelated files are preserved.
+To roll back, restore the saved
+Nginx file and frontend artifact, run `sudo nginx -t`, and reload only after
+explicit approval.
 
-    systemctl is-enabled nginx
-    systemctl is-active nginx
-
-Verify the frontend:
-
-    curl -I http://127.0.0.1:8080/
-
-The response should be served by Nginx and include the configured security headers.
-
-### Rollback
-
-If a configuration change fails nginx -t, do not reload Nginx.
-
-Restore the previous configuration, validate it:
-
-    sudo nginx -t
-
-Then reload:
-
-    sudo systemctl reload nginx
-## Backend Service
+The deployment template listens on ports 80 and 443. Do not use the old
+plaintext port-8080 check as evidence of HTTPS, API, WebSocket, or SSE readiness.
+## Backend service
 
 NEX AI uses systemd to manage the FastAPI backend.
 
-### Service Configuration
+### Service configuration
 
 Tracked service definition:
 
@@ -75,40 +63,93 @@ Installed service definition:
 
 `/etc/systemd/system/nex-ai.service`
 
-The service runs Uvicorn through the project virtual environment and binds to `127.0.0.1:8000`.
+The template reads non-secret and secret runtime settings from
+`/etc/nex-ai/nex-ai.env`, fixes the database default under
+`/var/lib/nex-ai/`, runs as `shiva`, and binds one Uvicorn worker to
+`127.0.0.1:8000`. It limits WebSocket messages to 64 KiB, trusts forwarded
+headers only from loopback, and gives the backend read-only access to the
+checkout plus a private state directory. The environment file must not
+override `NEX_DATABASE_PATH` except during an explicitly approved recovery.
 
-### Install or Update the Service
+### Approved install or update procedure
 
-From the repository root:
+The following steps require a separately approved maintenance window. Do not
+read or print the environment file when validating it; use the configuration
+checker, which reports only success or fixed validation errors.
 
-    sudo cp deploy/systemd/nex-ai.service /etc/systemd/system/nex-ai.service
+    sudo install -d -o root -g root -m 0750 /etc/nex-ai
+    # Populate /etc/nex-ai/nex-ai.env through the approved secret manager.
+    # The resulting file must be owned by root:root and mode 0600.
+    sudo install -o root -g root -m 0644 deploy/systemd/nex-ai.service /etc/systemd/system/nex-ai.service
     sudo systemctl daemon-reload
+    sudo systemd-analyze verify /etc/systemd/system/nex-ai.service
+    sudo systemd-run --wait --pipe --collect \
+      --property=User=shiva \
+      --property=WorkingDirectory=/home/shiva/nex-ai/backend \
+      --property=EnvironmentFile=/etc/nex-ai/nex-ai.env \
+      --property=Environment=NEX_DATABASE_PATH=/var/lib/nex-ai/workforce.db \
+      /home/shiva/nex-ai/backend/venv/bin/python nex_config.py --check
 
-Validate the installed service definition:
+Start only after the environment, isolated database path, and rollback have
+been reviewed and approved:
 
+    sudo systemctl enable --now nex-ai.service
+    systemctl is-active nex-ai.service
+    curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/health
+
+For an existing service, do not use `enable --now` as an update command. Install
+the reviewed template, validate it, then restart only with explicit approval.
+The command above checks loopback liveness only; it does not validate the
+public TLS proxy, customer authentication, WebSocket, SSE, or database recovery.
+
+### Isolated local staging
+
+Use a new synthetic database, separate loopback ports, and a temporary TLS
+certificate. Keep the live system Nginx and systemd units untouched. The
+staging environment must use `NEX_ENV=staging`, an isolated absolute
+`NEX_DATABASE_PATH`, synthetic credentials, and
+`NEX_BILLING_PROVIDER=disabled`. Do not run provider/SMTP probes unless the
+endpoint owner separately approves the outbound connection; the utility
+`python verify_integrations.py` requires `--confirm-network` and never sends an
+email or payment.
+
+## Database backup and rollback
+
+Run these operations only against a separately approved source. The source,
+snapshot, manifest, and destination must be explicit paths; never overwrite a
+database. The offline helpers verify SQLite integrity and SHA-256 manifests.
+
+    sudo install -d -o shiva -g shiva -m 0700 /var/lib/nex-ai-backups
+    sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python -c \
+      'from database.maintenance import backup; backup("/var/lib/nex-ai/workforce.db", "/var/lib/nex-ai-backups/prechange.db")'
+    sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python -c \
+      'from database.maintenance import verify; verify("/var/lib/nex-ai-backups/prechange.db")'
+
+For a supported historical-schema rollback, create a new file rather than
+replacing the source:
+
+    sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python -c \
+      'from database.maintenance import rollback; rollback("/var/lib/nex-ai-backups/prechange.db", "/var/lib/nex-ai/recovery/rollback.db")'
+
+For a current-schema restore, use a new recovery destination; restore revokes
+sessions and devices and expires pending approvals:
+
+    sudo install -d -o shiva -g shiva -m 0700 /var/lib/nex-ai/recovery
+    sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python -c \
+      'from database.maintenance import restore; restore("/var/lib/nex-ai-backups/prechange.db", "/var/lib/nex-ai/recovery/restored.db")'
+
+The commands above are examples, not a production backup or restore approval.
+Before an approved cutover, stop writes through an approved service procedure,
+verify the source identity and manifest, rehearse on a synthetic copy, and
+select the recovered path through a separately reviewed service configuration.
+Never restore over the active database.
     sudo systemd-analyze verify /etc/systemd/system/nex-ai.service
 
-### Enable and Start
+### Controlled release operations
 
-Enable automatic startup at boot:
-
-    sudo systemctl enable nex-ai.service
-
-Start the backend:
-
-    sudo systemctl start nex-ai.service
-
-Restart it only when necessary:
-
-    sudo systemctl restart nex-ai.service
-
-### Verify Service and Health
-
-    systemctl is-enabled nex-ai.service
-    systemctl is-active nex-ai.service
-    curl -sS --max-time 5 http://127.0.0.1:8000/health
-
-A healthy response should report the service status and database connection.
+Use the command sequence in [the release runbook](../docs/release-runbook.md).
+Its startup, deployment, restart, rollback, and database commands are operator
+instructions only; they were not run against an installed service or database.
 
 ### View Logs
 
@@ -127,14 +168,25 @@ If the service fails to start:
     sudo systemctl status nex-ai.service --no-pager
     sudo journalctl -u nex-ai.service -n 50 --no-pager
 
-Check the service configuration and executable paths before restarting. Do not expose secrets from `backend/.env` in logs or support requests.
+Check the service configuration and executable paths before restarting. Do not expose secrets from the environment file in logs or support requests.
 
-## Local Agent command workflow
+## Local Agent protocols
+
+The release client in `local_agent/` exchanges a single-use pairing code at
+`/computer/agent/pair`, then authenticates `/computer/agent/ws` with the
+device bearer token. Its customer routes use a session JWT. The other client,
+`backend/local_agent_client.py`, uses the Phase 4 workflow below. Credentials,
+devices, command formats and approvals are specific to their protocol.
 
 Phase 4 computer-vision and browser setup, API examples, configuration, and
 security limits are documented in [`COMPUTER_USE.md`](../COMPUTER_USE.md).
 
-The customer API is rooted at `/computer/agent`. Every HTTP request requires both the server `X-API-Key` and the customer's `Authorization: Bearer <access-token>`. The global API key is not a Local Agent credential. Customer ownership is checked server-side for every device, approval, command, and history lookup. Invalid or expired credentials return `401`; missing/foreign resources return `404`; invalid actions return `422`; unavailable devices return `409`; active emergency stop returns `423`; and rate limits return `429`.
+Phase 4 customer calls require a session JWT and, outside development, the
+service key. Send these calls from a trusted backend; the public listener
+strips `X-API-Key`. Never distribute it to browsers or agents. On shared GET
+paths, the service key selects Phase 4 (or use `?protocol=phase4` in development).
+The two command request schemas reject mixed fields. The backend checks
+customer ownership for each device, approval, command and history lookup.
 
 ### Pairing, requests, and decisions
 
@@ -144,7 +196,7 @@ Pair a device with `POST /computer/agent/devices`:
 {"name":"Office computer","permissions":["open_app","capture_screen"]}
 ```
 
-The response contains a random `device_credential` shown once. Store it as a secret; only its hash is persisted. This repository does not currently implement a separate pairing-code creation/exchange API; the device-pairing endpoint is customer-authenticated and rate-limited directly. `GET /computer/agent/devices` lists the current customer's devices. `POST /computer/agent/devices/{device_id}/revoke` revokes the owned device, closes its WebSocket, and cancels pending work.
+The response contains a random `device_credential` shown once. Store it as a secret; only its hash is persisted. `GET /computer/agent/devices` lists the current customer's devices. `POST /computer/agent/devices/{device_id}/revoke` revokes the owned device, closes its WebSocket, and cancels pending work.
 
 Request an allowlisted action with `POST /computer/agent/devices/{device_id}/commands`:
 
@@ -156,7 +208,11 @@ Request an allowlisted action with `POST /computer/agent/devices/{device_id}/com
 
 Retrieve status and result from `GET /computer/agent/commands/{command_id}`; `GET /computer/agent/commands` returns the latest 100 commands. Responses are scoped to the current customer. The command states are `pending_approval → approved → queued → executing → completed|failed`; rejection moves to `denied`, and expiry, revocation, stop, or safe cancellation moves to `expired` or `cancelled`. On restart, commands previously queued or executing are failed closed, never redispatched. In this validation-only release, every accepted Local Agent response is persisted as `failed` because desktop execution is disabled.
 
-`POST /computer/agent/emergency-stop` records an audited stop, prevents new requests and dispatch, cancels pending work, and closes the customer's device connections. `POST /computer/agent/emergency-stop/reset` clears the stop; devices must reconnect. This does not claim that a future in-flight operating-system action can always be interrupted.
+`POST /computer/agent/emergency-stop` stops both protocols for this owner,
+cancels pending work and disconnects Phase 4 devices. Release-only resume
+does not clear Phase 4's independent stop. The service-authenticated
+`POST /computer/agent/emergency-stop/reset` resumes both; Phase 4 devices must
+reconnect. A stop cannot guarantee interruption of an in-flight OS action.
 
 ### Local Agent WebSocket protocol
 
@@ -199,4 +255,5 @@ SQLite migrations are versioned and transactional. Back up `workforce.db` before
 
 The authenticated WebSocket registry and pending-command futures are process-local. Run exactly one backend worker/replica for this feature; multiple workers cannot safely route a command to a device connected to another worker. A future multi-worker deployment should use Redis (or equivalent) for expiring device connection leases/heartbeats, per-device command streams, result routing, and atomic dispatch/cancellation claims, while keeping SQL as the durable source of truth for ownership, permissions, approvals, command state, and audit history. Redis must not become an authorization source, and commands must not be replayed automatically after a worker restart.
 
-The tracked Nginx configuration serves only the frontend, not the backend API or WebSocket. Production must provision a TLS-terminating reverse-proxy route to the loopback Uvicorn service before remote Local Agents can connect. The systemd unit trusts forwarded headers only from `127.0.0.1`; change this only when the actual proxy topology is explicitly configured and trusted. Keep the environment file and SQLite database readable/writable only by the service account, set a strong `NEX_API_KEY` and `NEX_JWT_SECRET` (at least 32 bytes), and do not expose either in logs. The backend currently uses SQLite and this repository does not yet provide a deployed Local Agent service unit or production WSS proxy configuration.
+The two WebSocket endpoints share the 64 KiB transport ceiling. The Phase 4
+parser independently enforces its original 8 KiB limit before decoding JSON.

@@ -1,0 +1,4 @@
+-c constraints.txt
+websockets>=17,<18
+keyring>=25,<26
+playwright>=1.65,<2

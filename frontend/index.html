@@ -1,476 +1,198 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Nex AI — Control Center</title>
-    <style>
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        body {
-            font-family: Inter, Arial, sans-serif;
-            background: #080b12;
-            color: #f4f7fb;
-            min-height: 100vh;
-        }
-
-        .app {
-            display: flex;
-            min-height: 100vh;
-        }
-
-        .sidebar {
-            width: 250px;
-            background: #0d111a;
-            border-right: 1px solid #1d2430;
-            padding: 24px 16px;
-            position: fixed;
-            inset: 0 auto 0 0;
-        }
-
-        .logo {
-            font-size: 24px;
-            font-weight: 800;
-            letter-spacing: -1px;
-            padding: 0 12px 30px;
-        }
-
-        .logo span {
-            color: #6c8cff;
-        }
-
-        .nav-title {
-            font-size: 11px;
-            color: #687386;
-            text-transform: uppercase;
-            letter-spacing: 1.2px;
-            padding: 0 12px 10px;
-        }
-
-        .nav {
-            display: flex;
-            flex-direction: column;
-            gap: 5px;
-        }
-
-        .nav-item {
-            padding: 12px;
-            border-radius: 9px;
-            color: #9aa5b5;
-            cursor: pointer;
-        }
-
-        .nav-item:hover,
-        .nav-item.active {
-            background: #171e2b;
-            color: #ffffff;
-        }
-
-        .main {
-            margin-left: 250px;
-            width: calc(100% - 250px);
-            padding: 30px;
-        }
-
-        .topbar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 30px;
-        }
-
-        .topbar h1 {
-            font-size: 28px;
-            margin-bottom: 6px;
-        }
-
-        .subtitle {
-            color: #7d8899;
-            font-size: 14px;
-        }
-
-        .status {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            background: #111822;
-            border: 1px solid #202a38;
-            padding: 9px 14px;
-            border-radius: 20px;
-            font-size: 13px;
-            color: #aab5c5;
-        }
-
-        .dot {
-            width: 8px;
-            height: 8px;
-            background: #35d07f;
-            border-radius: 50%;
-        }
-
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 16px;
-            margin-bottom: 25px;
-        }
-
-        .card {
-            background: #0e141e;
-            border: 1px solid #1d2633;
-            border-radius: 14px;
-            padding: 20px;
-        }
-
-        .stat-label {
-            color: #7d8899;
-            font-size: 13px;
-            margin-bottom: 12px;
-        }
-
-        .stat-value {
-            font-size: 28px;
-            font-weight: 750;
-        }
-
-        .content-grid {
-            display: grid;
-            grid-template-columns: 1.6fr 1fr;
-            gap: 18px;
-        }
-
-        .card-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 18px;
-        }
-
-        .card-header h2 {
-            font-size: 17px;
-        }
-
-        .view {
-            color: #708cff;
-            font-size: 12px;
-        }
-
-        .task {
-            padding: 14px 0;
-            border-bottom: 1px solid #1b2330;
-        }
-
-        .task:last-child {
-            border-bottom: 0;
-        }
-
-        .task-top {
-            display: flex;
-            justify-content: space-between;
-            gap: 15px;
-            margin-bottom: 7px;
-        }
-
-        .task-name {
-            font-size: 14px;
-            font-weight: 600;
-        }
-
-        .task-meta {
-            color: #707c8e;
-            font-size: 12px;
-        }
-
-        .badge {
-            font-size: 11px;
-            padding: 4px 8px;
-            border-radius: 12px;
-            background: #15251e;
-            color: #58d995;
-            white-space: nowrap;
-        }
-
-        .agents {
-            display: grid;
-            gap: 10px;
-        }
-
-        .agent {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 12px;
-            background: #111822;
-            border-radius: 10px;
-        }
-
-        .agent-icon {
-            width: 36px;
-            height: 36px;
-            display: grid;
-            place-items: center;
-            border-radius: 9px;
-            background: #192236;
-            color: #91a5ff;
-            font-weight: 700;
-        }
-
-        .agent-name {
-            font-size: 13px;
-            font-weight: 600;
-        }
-
-        .agent-status {
-            color: #6f7b8c;
-            font-size: 11px;
-            margin-top: 3px;
-        }
-
-        .quick-action {
-            margin-top: 18px;
-            padding: 20px;
-        }
-
-        .quick-action h2 {
-            font-size: 17px;
-            margin-bottom: 8px;
-        }
-
-        .quick-action p {
-            color: #7d8899;
-            font-size: 13px;
-            margin-bottom: 16px;
-        }
-
-        button {
-            border: 0;
-            border-radius: 9px;
-            padding: 11px 17px;
-            background: #617cff;
-            color: white;
-            font-weight: 650;
-            cursor: pointer;
-        }
-
-        button:hover {
-            background: #718bff;
-        }
-
-        @media (max-width: 900px) {
-            .sidebar {
-                width: 210px;
-            }
-
-            .main {
-                margin-left: 210px;
-                width: calc(100% - 210px);
-            }
-
-            .stats {
-                grid-template-columns: repeat(2, 1fr);
-            }
-
-            .content-grid {
-                grid-template-columns: 1fr;
-            }
-        }
-
-        @media (max-width: 650px) {
-            .sidebar {
-                display: none;
-            }
-
-            .main {
-                margin-left: 0;
-                width: 100%;
-                padding: 18px;
-            }
-
-            .stats {
-                grid-template-columns: 1fr;
-            }
-        }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="nex-api-base-url" content="">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://localhost:8000 http://127.0.0.1:8000; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>NEX AI — Command Center</title>
+    <link rel="stylesheet" href="workforce.css">
+    <link rel="stylesheet" href="knowledge.css">
+    <link rel="stylesheet" href="computer.css">
+    <link rel="stylesheet" href="app.css">
 </head>
-
 <body>
-    <div class="app">
+    <div class="app auth-logged-out">
+        <aside class="sidebar" id="workspaceSidebar" aria-label="Workspace navigation">
+            <a class="brand" href="#" aria-label="NEX AI workspace home">
+                <span class="brand-mark" aria-hidden="true">N</span>
+                <span>NEX AI<small>INTELLIGENCE WORKSPACE</small></span>
+            </a>
+            <div class="workspace-switcher" aria-label="Current workspace">
+                <span class="workspace-indicator" aria-hidden="true"></span>
+                <span><strong>Customer workspace</strong><span>Private · secure</span></span>
+            </div>
+            <button id="sidebarToggle" class="sidebar-toggle" type="button"
+                aria-label="Collapse navigation" aria-expanded="true" aria-controls="workspaceSidebar">
+                <span aria-hidden="true">‹</span><span>Collapse navigation</span>
+            </button>
 
-        <aside class="sidebar">
-            <div class="logo">Nex<span>AI</span></div>
-
-            <div class="nav-title">Workspace</div>
-
-            <nav class="nav">
-                <div class="nav-item active">Dashboard</div>
-                <div class="nav-item">Workforce</div>
-                <div class="nav-item">Tasks</div>
-                <div class="nav-item">Agents</div>
-                <div class="nav-item">Memory</div>
-                <div class="nav-item">Execution</div>
-              <div class="nav-item">Customer Workspace</div>
+            <p class="nav-label">Overview</p>
+            <nav class="nav" id="primaryNavigation" aria-label="Primary">
+                <button class="nav-item active" type="button" data-icon="⌂" data-view="Dashboard">Dashboard</button>
             </nav>
+            <p class="nav-label">Operate</p>
+            <nav class="nav" aria-label="Workforce">
+                <button class="nav-item" type="button" data-icon="✳" data-view="Workforce">Workforce</button>
+                <button class="nav-item" type="button" data-icon="☷" data-view="Tasks">Tasks</button>
+                <button class="nav-item" type="button" data-icon="◉" data-view="Agents">Agents</button>
+                <button class="nav-item" type="button" data-icon="◇" data-view="AI Models">AI Models</button>
+                <button class="nav-item" type="button" data-icon="▤" data-view="Memory">Memory</button>
+                <button class="nav-item" type="button" data-icon="▧" data-view="Knowledge">Knowledge</button>
+                <button class="nav-item" type="button" data-icon="✓" data-view="Approvals">Approvals</button>
+                <button class="nav-item" type="button" data-icon="◫" data-view="Deliverables">Deliverables</button>
+            </nav>
+            <p class="nav-label">Computer use</p>
+            <nav class="nav" aria-label="Computer use">
+                <button class="nav-item" type="button" data-icon="⌁" data-view="Execution">Execution</button>
+                <button class="nav-item" type="button" data-icon="▣" data-view="Devices">Devices</button>
+            </nav>
+            <p class="nav-label">Workspace</p>
+            <nav class="nav" aria-label="Customer">
+                <button class="nav-item" type="button" data-icon="▦" data-view="Customer Workspace">Customer Workspace</button>
+                <button class="nav-item" type="button" data-icon="▦" data-view="Projects">Projects &amp; Kanban</button>
+                <button class="nav-item" type="button" data-icon="$" data-view="Billing &amp; Team">Billing &amp; Team</button>
+                <button class="nav-item" type="button" data-icon="⚙" data-view="Account">Account</button>
+            </nav>
+
+            <footer class="sidebar-footer">
+                <div class="sidebar-session"><span class="dot" id="statusDot"></span><span id="backendStatus">Connecting to NEX AI</span></div>
+                <button id="logoutButton" type="button">Sign out</button>
+            </footer>
         </aside>
 
-        <main class="main">
+        <div class="app-tools" aria-label="Workspace tools">
+            <button class="tool-button" id="globalSearchOpen" type="button" aria-haspopup="dialog"
+                aria-controls="globalSearchDialog" aria-keyshortcuts="Control+K Meta+K">
+                <span aria-hidden="true">⌕</span><span class="tool-label">Search</span><kbd>⌘K</kbd>
+            </button>
+            <button class="tool-button notification-trigger" id="notificationsOpen" type="button"
+                aria-haspopup="dialog" aria-controls="notificationsDialog" aria-label="Notifications">
+                <span aria-hidden="true">♧</span><span class="tool-label">Notifications</span>
+                <span id="notificationCount" class="notification-count" hidden></span>
+            </button>
+            <button class="tool-button theme-trigger" id="themeToggle" type="button"
+                aria-label="Switch to light theme" title="Switch theme"><span aria-hidden="true">◐</span></button>
+            <details class="profile-menu">
+                <summary id="profileMenuButton"><span class="profile-avatar" aria-hidden="true">N</span>
+                    <span id="profileMenuLabel">Account</span><span aria-hidden="true">⌄</span></summary>
+                <div class="profile-menu-panel">
+                    <button type="button" data-profile-view="Account">Account &amp; security</button>
+                    <button type="button" id="profileSignOut">Sign out</button>
+                </div>
+            </details>
+        </div>
 
+        <main class="main" hidden>
             <header class="topbar">
                 <div>
-                    <h1>Control Center</h1>
-                    <div class="subtitle">
-                        Monitor and orchestrate your AI workforce.
-                    </div>
+                    <div class="eyebrow">Workspace overview</div>
+                    <h1>Command Center</h1>
+                    <p class="subtitle">A clear view of your AI team, active work, and decisions that need you.</p>
                 </div>
-
-                <div class="status">
-                    <span class="dot"></span>
-                    Nex AI Online
-                </div>
+                <div class="status"><span class="dot" id="headerStatusDot"></span><span id="headerBackendStatus">Checking workspace…</span></div>
             </header>
 
-            <section class="stats">
-                <div class="card">
-                    <div class="stat-label">AI Employees</div>
-                    <div class="stat-value" id="employeeCount">0</div>
+            <section class="command-hero" aria-labelledby="commandTitle">
+                <div class="hero-copy">
+                    <div class="eyebrow">Start with an outcome</div>
+                    <h2 id="commandTitle">What would you like your team to accomplish?</h2>
+                    <p>Describe the goal. NEX AI will prepare a reviewable plan, route work to your specialists, and wait for your approval before execution.</p>
                 </div>
+                <form class="command-form" id="commandGoalForm">
+                    <label for="ccObjective">Your objective
+                        <textarea id="ccObjective" name="objective" minlength="3" maxlength="8000" required
+                            placeholder="For example: Research the market and draft a concise launch brief for our leadership team."></textarea>
+                    </label>
+                    <section class="attachment-picker" aria-labelledby="attachmentTitle">
+                        <div class="attachment-heading">
+                            <div><strong id="attachmentTitle">Workspace attachments</strong>
+                                <span class="task-meta">UTF-8 text files · up to 1 MiB each</span></div>
+                            <label class="attachment-add" for="ccAttachments">Add files</label>
+                            <input id="ccAttachments" type="file" multiple
+                                accept=".txt,.md,.markdown,.csv,.json,.py,.js,.ts,.html,.css,.java,.go,.rs,.sql,.xml,.yaml,.yml,.toml">
+                        </div>
+                        <div id="ccAttachmentList" class="attachment-list" aria-live="polite">
+                            <span class="task-meta">Loading workspace files…</span>
+                        </div>
+                        <p class="task-meta">Attached files are read as approved workflow inputs. External models receive private context only when permitted in Knowledge &amp; Memory privacy settings.</p>
+                    </section>
+                    <div>
+                        <label>Choose specialists <span class="task-meta">(optional — default is the full team)</span></label>
+                        <div id="commandAgents" class="command-team" aria-live="polite"><small>Loading your team…</small></div>
+                    </div>
+                    <div class="command-form-row">
+                        <label for="ccPlanner">Planning mode
+                            <select id="ccPlanner" name="planner_provider" disabled>
+                                <option value="">Bounded plan</option>
+                            </select>
+                        </label>
+                        <label for="ccBudget">Token budget
+                            <input id="ccBudget" name="token_budget" type="number" min="1" max="1000000" value="50000">
+                        </label>
+                    </div>
+                    <div class="command-submit">
+                        <button id="ccSubmit" type="submit">Create reviewable plan <span aria-hidden="true">→</span></button>
+                        <span id="commandMessage" class="command-message" role="status" aria-live="polite"></span>
+                    </div>
+                </form>
+            </section>
 
-                <div class="card">
-                    <div class="stat-label">Total Tasks</div>
-                    <div class="stat-value" id="taskCount">0</div>
-                </div>
-
-                <div class="card">
-                    <div class="stat-label">Completed</div>
-                    <div class="stat-value" id="completedCount">0</div>
-                </div>
-
-                <div class="card">
-                    <div class="stat-label">Failed</div>
-                    <div class="stat-value" id="failedCount">0</div>
-                </div>
+            <section class="stats" aria-label="Workspace metrics">
+                <article class="stat-card"><div class="stat-label">Available specialists</div><div class="stat-value" id="employeeCount">—</div><div class="stat-note">Ready for assigned work</div></article>
+                <article class="stat-card"><div class="stat-label">Workflow tasks</div><div class="stat-value" id="taskCount">—</div><div class="stat-note">Across your workspace</div></article>
+                <article class="stat-card"><div class="stat-label">Completed</div><div class="stat-value" id="completedCount">—</div><div class="stat-note">Finished with a recorded outcome</div></article>
+                <article class="stat-card"><div class="stat-label">Needs attention</div><div class="stat-value" id="attentionCount">—</div><div class="stat-note">Failed work or pending approvals</div></article>
             </section>
 
             <section class="content-grid">
-
-                <div class="card">
-                    <div class="card-header">
-                        <h2>Recent Tasks</h2>
-                        <span class="view">View all</span>
-                    </div>
-
-                    <div class="task">
-                        <div class="task-top">
-                            <span class="task-name">Finalize report</span>
-                            <span class="badge">Completed</span>
-                        </div>
-                        <div class="task-meta">
-                            TASK-018 · Executor · 1 attempt
-                        </div>
-                    </div>
-
-                    <div class="task">
-                        <div class="task-top">
-                            <span class="task-name">Review analysis</span>
-                            <span class="badge">Completed</span>
-                        </div>
-                        <div class="task-meta">
-                            TASK-017 · Reviewer · 1 attempt
-                        </div>
-                    </div>
-
-                    <div class="task">
-                        <div class="task-top">
-                            <span class="task-name">Draft analysis</span>
-                            <span class="badge">Completed</span>
-                        </div>
-                        <div class="task-meta">
-                            TASK-016 · Writer · 1 attempt
-                        </div>
-                    </div>
-
-                    <div class="task">
-                        <div class="task-top">
-                            <span class="task-name">Summarize findings</span>
-                            <span class="badge">Completed</span>
-                        </div>
-                        <div class="task-meta">
-                            TASK-015 · Analyst · 1 attempt
-                        </div>
-                    </div>
-                </div>
-
-                <div class="card">
-                    <div class="card-header">
-                        <h2>AI Employees</h2>
-                    </div>
-
-                    <div class="agents">
-                        <div class="agent">
-                            <div class="agent-icon">R</div>
-                            <div>
-                                <div class="agent-name">Researcher</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">A</div>
-                            <div>
-                                <div class="agent-name">Analyst</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">W</div>
-                            <div>
-                                <div class="agent-name">Writer</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">D</div>
-                            <div>
-                                <div class="agent-name">Designer</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                        <div class="agent">
-                            <div class="agent-icon">E</div>
-                            <div>
-                                <div class="agent-name">Executor</div>
-                                <div class="agent-status">Ready</div>
-                            </div>
-                        </div>
-
-                      <div class="agent">
-                          <div class="agent-icon">R</div>
-                          <div>
-                              <div class="agent-name">Reviewer</div>
-                              <div class="agent-status">Ready</div>
-                          </div>
-                      </div>
-                    </div>
-                </div>
-
+                <article class="card">
+                    <div class="card-header"><div><h2>Recent work</h2><span class="task-meta">Live task status from your workforce</span></div>
+                        <button class="wf-secondary" id="openWorkforce" type="button">Open workforce</button></div>
+                    <div id="taskList"><div class="task-meta">Sign in to see recent tasks.</div></div>
+                </article>
+                <article class="card">
+                    <div class="card-header"><div><h2>Your specialists</h2><span class="task-meta">Six focused roles, one coordinated team</span></div>
+                        <button class="wf-secondary" id="openAgents" type="button">Meet the team</button></div>
+                    <div class="agents" id="dashboardAgents"></div>
+                </article>
             </section>
 
-            <section class="card quick-action">
-                <h2>Start a new workforce</h2>
-                <p>
-                    Give Nex AI a goal and let the planner create a task workflow.
-                </p>
-                <button id="createGoalBtn">Create Workforce Goal</button>
+            <section class="card wf-gap">
+                <div class="card-header"><div><h2>Plans to review</h2><span class="task-meta">Every autonomous workflow requires your explicit approval</span></div>
+                    <span class="view" id="approvalCount">Loading…</span></div>
+                <div id="commandApprovals"><div class="task-meta">Loading approvals…</div></div>
             </section>
-
         </main>
     </div>
-<script src="app.js?v=2"></script>
+
+    <dialog id="globalSearchDialog" class="workspace-dialog" aria-labelledby="globalSearchTitle">
+        <form method="dialog" class="dialog-close-row"><button class="icon-button" aria-label="Close search">×</button></form>
+        <h2 id="globalSearchTitle">Search your workspace</h2>
+        <form id="globalSearchForm" class="global-search-form">
+            <label for="globalSearchInput">Search projects, tasks, workflows, agents, and authorized knowledge</label>
+            <div><input id="globalSearchInput" name="query" type="search" maxlength="500" required
+                autocomplete="off" placeholder="Search your workspace…">
+                <button type="submit">Search</button></div>
+        </form>
+        <div id="globalSearchResults" class="dialog-results" aria-live="polite">Enter a search term to begin.</div>
+    </dialog>
+    <dialog id="notificationsDialog" class="workspace-dialog" aria-labelledby="notificationsTitle">
+        <form method="dialog" class="dialog-close-row"><button class="icon-button" aria-label="Close notifications">×</button></form>
+        <h2 id="notificationsTitle">Notifications</h2>
+        <p class="task-meta">Updates from your workflows, approvals, team, and billing.</p>
+        <div id="notificationList" class="dialog-results" aria-live="polite">Loading workspace updates…</div>
+        <button id="notificationsMarkRead" class="wf-secondary" type="button">Mark all as read</button>
+    </dialog>
+
+    <script src="session.js"></script>
+    <script src="account.js"></script>
+    <script src="workforce.js"></script>
+    <script src="knowledge.js"></script>
+    <script src="computer.js"></script>
+    <script src="models.js"></script>
+    <script src="billing.js"></script>
+    <script src="app.js?v=7"></script>
 </body>
 </html>

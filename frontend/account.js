@@ -1,0 +1,325 @@
+const accountPages = {
+    login: ["Sign in", "Access your customer workspace.", "login"],
+    register: ["Create account", "Start a new NEX AI workspace.", "register"],
+    forgot: ["Request password reset", "Enter your email to request a single-use link.", "forgot-password"],
+    resend: ["Resend verification", "Request a new email verification link.", "resend-verification"],
+    reset: ["Reset password", "Choose a new password for your account.", "reset-password"],
+    verify: ["Verify email", "Confirm this email for your NEX AI account.", "verify-email"]
+};
+
+function startAccountFlow() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+    for (const page of ["verify", "reset"]) {
+        if (params.has(page)) {
+            customerSession.clear();
+            renderAuth(page, "", params.get(page));
+            return;
+        }
+    }
+    if (!customerSession.active()) showLoginScreen();
+}
+
+function showLoginScreen(message = "") {
+    renderAuth("login", message);
+}
+
+function renderAuth(page, notice = "", token = "") {
+    const [title, description, route] = accountPages[page];
+    const main = document.querySelector(".main");
+    document.querySelector(".app").classList.add("auth-logged-out");
+    const email = ["login", "register", "forgot", "resend"].includes(page);
+    const newPassword = page === "register" || page === "reset";
+    main.innerHTML = `
+        <section class="card auth-card">
+            <div class="logo">Nex<span>AI</span></div>
+            <h1>${title}</h1>
+            <p class="subtitle">${description}</p>
+            <form id="${page}Form" method="post" class="account-form">
+                ${email ? `<label>Email<input type="email" name="email" id="${page}Email"
+                    maxlength="254" autocomplete="email" required></label>` : ""}
+                ${newPassword || page === "login" ? `<label>${newPassword ? "New password" : "Password"}
+                    <input type="password" name="password" id="${page}Password" required
+                        minlength="${newPassword ? 12 : 1}" maxlength="${newPassword ? 72 : 1024}"
+                        autocomplete="${newPassword ? "new-password" : "current-password"}">
+                    </label>` : ""}
+                ${newPassword ? `<small>At least 12 characters, up to 72 UTF-8 bytes.</small>` : ""}
+                <button type="submit" id="${page}Button">${title}</button>
+            </form>
+            <p class="feedback" id="${page}Message" role="status"></p>
+            <nav class="account-links">
+                ${page !== "login" ? '<button data-page="login">Back to sign in</button>' : ""}
+                ${page === "login" ? `<button data-page="register">Create account</button>
+                    <button data-page="forgot">Forgot password?</button>
+                    <button data-page="resend">Resend verification</button>` : ""}
+                <a href="/pricing.html">View plans</a>
+            </nav>
+        </section>`;
+    main.hidden = false;
+    const form = main.querySelector("form");
+    const message = main.querySelector(".feedback");
+    message.textContent = notice;
+    main.querySelectorAll("[data-page]").forEach(button => {
+        button.onclick = () => renderAuth(button.dataset.page);
+    });
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const body = Object.fromEntries(new FormData(form));
+        if (page === "verify" || page === "reset") body.token = token;
+        if (page === "reset") {
+            body.new_password = body.password;
+            delete body.password;
+        }
+        const buttons = main.querySelectorAll("button");
+        buttons.forEach(button => button.disabled = true);
+        message.textContent = "Please wait…";
+        try {
+            const result = await customerSession.submit("/auth/" + route, body);
+            if (customerSession.active()) {
+                document.querySelector(".app").classList.remove("auth-logged-out");
+                document.querySelector(".nav-item").click();
+            } else if (result === "verified") {
+                showLoginScreen("Email verified. Sign in to continue.");
+            } else if (result === "password_reset") {
+                showLoginScreen("Password reset. Sign in with your new password.");
+            } else if (result === "verification_required") {
+                showLoginScreen("Please verify your email before signing in. If configured email delivery succeeds, check your inbox for the link.");
+            } else {
+                showLoginScreen("If your account is eligible and email delivery succeeds, a link will arrive by email.");
+            }
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            buttons.forEach(button => button.disabled = false);
+        }
+    };
+}
+
+async function renderAccount() {
+    if (!customerSession.active()) return;
+    const main = document.querySelector(".main");
+    main.innerHTML = `
+        <header class="topbar"><h1>Account settings</h1></header>
+        <div class="account-grid">
+            <section class="card"><h2>Profile</h2>
+                <p id="profile"></p>
+                <p id="accountId" class="task-meta"></p>
+                <button id="verifyAgain" hidden>Send verification email</button>
+            </section>
+            <section class="card"><h2>Sessions</h2>
+                <div id="sessions"></div>
+                <button id="logoutAll">Sign out everywhere</button>
+            </section>
+            <section class="card"><h2>Change password</h2>
+                <form class="account-form" id="changePassword" method="post">
+                    <label>Current password<input name="current_password" type="password" required
+                        autocomplete="current-password"></label>
+                    <label>New password<input name="new_password" type="password" required
+                        minlength="12" maxlength="72" autocomplete="new-password"></label>
+                    <small>Use 12 or more characters, up to 72 UTF-8 bytes. All sessions will end.</small>
+                    <button>Update password</button>
+                </form>
+            </section>
+            <section class="card" id="closeAccount" hidden><h2>Deactivate account</h2>
+                <p>Ends all sessions and revokes devices. A platform administrator must reactivate your account.</p>
+                <form class="account-form" id="deactivate" method="post">
+                    <label>Current password<input name="current_password" type="password" required
+                        autocomplete="current-password"></label>
+                    <button class="danger">Deactivate account</button>
+                </form>
+            </section>
+        </div>
+        <p class="feedback" role="status"></p>`;
+    const container = main.querySelector(".account-grid");
+    const feedback = main.querySelector(".feedback");
+    const report = error => feedback.textContent = error.message;
+    document.getElementById("logoutAll").onclick = () => customerSession.logout(true);
+    for (const [id, route] of [["changePassword", "change-password"], ["deactivate", "deactivate"]]) {
+        const form = document.getElementById(id);
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (id === "deactivate" && !confirm("Deactivate your account and revoke all devices?")) return;
+            const button = form.querySelector("button");
+            button.disabled = true;
+            try {
+                await api("/auth/" + route, { method: "POST", body: Object.fromEntries(new FormData(form)) });
+                customerSession.clear();
+                showLoginScreen(id === "deactivate" ? "Account deactivated." : "Password updated. Sign in again.");
+            } catch (error) {
+                report(error);
+            } finally {
+                form.reset();
+                button.disabled = false;
+            }
+        };
+    }
+    try {
+        const [me, data] = await Promise.all([api("/auth/me"), api("/auth/sessions")]);
+        if (!container.isConnected) return;
+        document.getElementById("profile").textContent =
+            `${me.email} · ${me.role.replaceAll("_", " ")} · ${me.email_verified ? "Verified" : "Unverified"}`;
+        document.getElementById("accountId").textContent = `Account ID: ${me.id}`;
+        document.getElementById("closeAccount").hidden = me.role === "platform_admin";
+        if (me.email_verified && ["platform_admin", "workspace_admin"].includes(me.role)) {
+            addWorkspaceAudit(container);
+            if (me.role === "platform_admin") addCustomerAdmin(container);
+        }
+        const verify = document.getElementById("verifyAgain");
+        verify.hidden = me.email_verified;
+        verify.onclick = async () => {
+            try {
+                await customerSession.submit("/auth/resend-verification", { email: me.email });
+                feedback.textContent = "Request accepted. If email delivery is configured and succeeds, check your inbox for a verification link.";
+            } catch (error) {
+                report(error);
+            }
+        };
+        for (const session of data.sessions) {
+            const row = document.createElement("p");
+            row.textContent = `${session.current ? "This session" : "Session"} · Started ${
+                new Date(session.created_at * 1000).toLocaleString()} `;
+            if (!session.current) {
+                const revoke = document.createElement("button");
+                revoke.textContent = "Revoke";
+                revoke.onclick = async () => {
+                    try {
+                        await api("/auth/sessions/" + encodeURIComponent(session.id), { method: "DELETE" });
+                        row.remove();
+                    } catch (error) {
+                        report(error);
+                    }
+                };
+                row.append(revoke);
+            }
+            document.getElementById("sessions").append(row);
+        }
+    } catch (error) {
+        report(error);
+    }
+}
+
+function addWorkspaceAudit(container) {
+    const card = document.createElement("section");
+    card.className = "card";
+    card.innerHTML = `<h2>Workspace audit</h2>
+        <p>Recent changes and security events in your workspace.</p>
+        <button>Load activity</button><div class="activity" role="status"></div>`;
+    container.append(card);
+    const output = card.querySelector(".activity");
+    const button = card.querySelector("button");
+    button.onclick = async () => {
+        button.disabled = true;
+        try {
+            const { changes, security } = await api("/workspace/audit");
+            output.replaceChildren();
+            for (const [label, rows] of [["Security", security], ["Changes", changes]]) {
+                const heading = document.createElement("h3");
+                heading.textContent = label;
+                output.append(heading);
+                for (const row of rows) {
+                    const time = typeof row.created_at === "number"
+                        ? new Date(row.created_at * 1000) : new Date(row.created_at.replace(" ", "T") + "Z");
+                    const item = document.createElement("p");
+                    item.textContent = `${time.toLocaleString()} · ${row.event} ${row.resource_id || ""}`;
+                    output.append(item);
+                }
+            }
+            button.textContent = "Refresh activity";
+        } catch (error) {
+            output.textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    };
+}
+
+function addCustomerAdmin(container) {
+    const card = document.createElement("section");
+    card.className = "card";
+    card.innerHTML = `<h2>Account administration</h2>
+        <p>Changing an account’s role or status ends its sessions.</p>
+        <button id="loadAccounts">Load accounts</button>
+        <div class="account-links" hidden><button id="previousAccounts">Previous</button>
+            <button id="nextAccounts">Next</button></div>
+        <form class="account-form" id="adminChange" method="post" hidden>
+            <label>Account<select name="target" required></select></label>
+            <label>Action<select name="action" required></select></label>
+            <label>Your current password<input type="password" name="current_password"
+                required autocomplete="current-password"></label>
+            <button>Apply change</button>
+        </form>
+        <p class="feedback" role="status"></p>`;
+    container.append(card);
+    const form = card.querySelector("form");
+    const { target, action, current_password: password } = form.elements;
+    const notice = card.querySelector(".feedback");
+    const first = card.querySelector("#loadAccounts");
+    const previous = card.querySelector("#previousAccounts");
+    const next = card.querySelector("#nextAccounts");
+    let offset = 0;
+
+    async function load(page) {
+        form.hidden = previous.parentElement.hidden = first.hidden = true;
+        form.reset();
+        notice.textContent = "Loading accounts…";
+        try {
+            const data = await api("/admin/customers", { offset: page });
+            offset = page;
+            previous.disabled = offset === 0;
+            next.disabled = !data.has_more;
+            previous.parentElement.hidden = previous.disabled && next.disabled;
+            const accounts = data.customers.filter(account => account.role !== "platform_admin");
+            target.replaceChildren(new Option("Select an account", ""));
+            for (const account of accounts) {
+                const status = account.is_active ? (account.email_verified ? "verified" : "unverified") : "inactive";
+                target.add(new Option(`${account.email} · ${account.role.replaceAll("_", " ")} · ${status}`, account.id));
+            }
+            action.replaceChildren();
+            target.onchange = () => {
+                password.value = "";
+                action.replaceChildren(new Option("Select an action", ""));
+                const account = accounts.find(row => row.id === target.value);
+                if (!account) return;
+                action.add(account.is_active ? new Option("Deactivate", "disable") : new Option("Activate", "enable"));
+                if (account.role === "workspace_admin") {
+                    action.add(new Option("Remove workspace administrator role", "customer"));
+                } else if (account.is_active && account.email_verified) {
+                    action.add(new Option("Make workspace administrator", "workspace_admin"));
+                }
+            };
+            form.hidden = accounts.length === 0;
+            notice.textContent = accounts.length ? "" : "No editable accounts on this page.";
+            first.hidden = accounts.length > 0;
+        } catch (error) {
+            notice.textContent = error.message;
+            first.hidden = false;
+        }
+    }
+
+    first.onclick = () => load(0);
+    previous.onclick = () => load(offset - 50);
+    next.onclick = () => load(offset + 50);
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const status = ["enable", "disable"].includes(action.value);
+        const operation = status ? "status" : "role";
+        const change = status ? { active: action.value === "enable" } : { role: action.value };
+        const path = `/admin/customers/${encodeURIComponent(target.value)}/${operation}`;
+        const button = form.querySelector("button");
+        const hasMore = !next.disabled;
+        target.disabled = action.disabled = true;
+        button.disabled = previous.disabled = next.disabled = true;
+        try {
+            await api(path, { method: "POST", body: { ...change, current_password: password.value } });
+            await load(offset);
+            if (!notice.textContent) notice.textContent = "Account updated.";
+        } catch (error) {
+            notice.textContent = error.message;
+            previous.disabled = offset === 0;
+            next.disabled = !hasMore;
+        } finally {
+            password.value = "";
+            button.disabled = target.disabled = action.disabled = false;
+        }
+    };
+}

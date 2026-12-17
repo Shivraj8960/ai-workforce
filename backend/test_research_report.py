@@ -18,12 +18,10 @@ def setup_database():
     main.init_db()
 
     connection = main.get_db()
-    connection.execute(
-        "ALTER TABLE projects ADD COLUMN owner_id TEXT"
-    ) if "owner_id" not in {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(projects)").fetchall()
-    } else None
+    connection.executemany(
+        "INSERT INTO customers(id, email, password_hash) VALUES (?, ?, 'unused')",
+        [(CUSTOMER_A["id"], "a@test.invalid"), (CUSTOMER_B["id"], "b@test.invalid")],
+    )
 
     connection.execute(
         """

@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import main
+import main as server
+import phase4_agent as main
 from local_agent_protocol import handle_command, validate_command
 from starlette.websockets import WebSocketDisconnect
 
@@ -66,9 +67,9 @@ class FakeWebSocket:
 class AgentCommandTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.original_database = main.DATABASE
-        main.DATABASE = str(Path(self.temp_dir.name) / "agent-test.db")
-        main.init_db()
+        self.original_database = server.DATABASE
+        server.DATABASE = str(Path(self.temp_dir.name) / "agent-test.db")
+        server.init_db()
         main.AGENT_CONNECTIONS.clear()
         main.PENDING_AGENT_COMMANDS.clear()
         connection = main.get_db()
@@ -95,7 +96,7 @@ class AgentCommandTests(unittest.TestCase):
     def tearDown(self):
         main.AGENT_CONNECTIONS.clear()
         main.PENDING_AGENT_COMMANDS.clear()
-        main.DATABASE = self.original_database
+        server.DATABASE = self.original_database
         self.temp_dir.cleanup()
 
     def connect_fake_agent(self, reply=True, claimed_success=False):
@@ -129,12 +130,12 @@ class AgentCommandTests(unittest.TestCase):
 
     def test_customer_auth_rejects_missing_invalid_expired_and_inactive_accounts(self):
         with self.assertRaises(Exception) as context:
-            main.get_current_customer(None)
+            server.get_current_customer(None, None)
         self.assertEqual(getattr(context.exception, "status_code", None), 401)
 
         with patch.dict(os.environ, {"NEX_JWT_SECRET": "a" * 32}):
             with self.assertRaises(Exception) as context:
-                main.get_current_customer(
+                server.get_current_customer(None,
                     SimpleNamespace(scheme="Bearer", credentials="invalid")
                 )
             self.assertEqual(getattr(context.exception, "status_code", None), 401)
@@ -150,12 +151,12 @@ class AgentCommandTests(unittest.TestCase):
                 algorithm="HS256",
             )
             with self.assertRaises(Exception) as context:
-                main.get_current_customer(
+                server.get_current_customer(None,
                     SimpleNamespace(scheme="Bearer", credentials=expired)
                 )
             self.assertEqual(getattr(context.exception, "status_code", None), 401)
 
-            inactive = main.create_access_token(CUSTOMER_A["id"])
+            inactive = server.create_access_token(CUSTOMER_A["id"])
             connection = main.get_db()
             try:
                 connection.execute(
@@ -166,7 +167,7 @@ class AgentCommandTests(unittest.TestCase):
             finally:
                 connection.close()
             with self.assertRaises(Exception) as context:
-                main.get_current_customer(
+                server.get_current_customer(None,
                     SimpleNamespace(scheme="Bearer", credentials=inactive)
                 )
         self.assertEqual(getattr(context.exception, "status_code", None), 401)
@@ -442,7 +443,7 @@ class AgentCommandTests(unittest.TestCase):
         finally:
             connection.close()
 
-        main.init_db()
+        server.init_db()
         command = main.get_agent_command(requested["command_id"], CUSTOMER_A)
         self.assertEqual(command["status"], "failed")
         self.assertFalse(command["result"]["success"])
@@ -569,12 +570,10 @@ class AgentCommandTests(unittest.TestCase):
         main.AGENT_REQUESTS_PER_MINUTE = 1
         try:
             with patch.dict(os.environ, {"NEX_JWT_SECRET": "x" * 32}):
-                token = main.create_access_token(CUSTOMER_A["id"])
+                token = server.create_access_token(CUSTOMER_A["id"])
                 request = SimpleNamespace(
                     method="POST",
-                    url=SimpleNamespace(
-                        path=f"/computer/agent/devices/{self.device['id']}/commands"
-                    ),
+                    scope={"path": f"/computer/agent/devices/{self.device['id']}/commands"},
                     headers={"Authorization": f"Bearer {token}"},
                 )
                 self.assertIsNone(main._agent_http_rate_limit_response(request))
@@ -592,12 +591,12 @@ class AgentCommandTests(unittest.TestCase):
         main.AGENT_APPROVAL_ATTEMPTS_PER_MINUTE = 1
         try:
             with patch.dict(os.environ, {"NEX_JWT_SECRET": "x" * 32}):
-                token = main.create_access_token(CUSTOMER_A["id"])
+                token = server.create_access_token(CUSTOMER_A["id"])
 
                 def request(path):
                     return SimpleNamespace(
                         method="POST",
-                        url=SimpleNamespace(path=path),
+                        scope={"path": path},
                         headers={"Authorization": f"Bearer {token}"},
                     )
 
