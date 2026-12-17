@@ -6,6 +6,7 @@ import os
 import secrets
 import socket
 import threading
+import uuid
 from pathlib import Path
 
 import bcrypt
@@ -140,6 +141,122 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         expect(page.locator("#loginMessage")).to_contain_text("Signed out.")
         assert not errors
         browser.close()
+
+
+@pytest.fixture
+def devices_page(browser_origin):
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        Customers(conn).create("devices-user", "devices@test.invalid", digest)
+    with sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+        page.goto(browser_origin)
+        page.locator("#loginEmail").fill("devices@test.invalid")
+        page.locator("#loginPassword").fill(password)
+        page.locator("#loginButton").click()
+        expect(page.locator("#employeeCount")).to_have_text("6")
+        yield page
+        browser.close()
+        assert not errors
+
+
+def test_devices_navigation_ignores_late_dashboard_and_permission_responses(devices_page):
+    page = devices_page
+    registry = main.get_device_registry()
+    code = registry.create_pairing_code("devices-user")
+    registry.exchange_pairing_code(code["pairing_code"], str(uuid.uuid4()), "Test laptop")
+
+    # Hold each load at a known boundary and await the original render after
+    # navigating. The second visit reuses the same DOM IDs and device ID.
+    for endpoint in ("status", "devices/*/permissions"):
+        held = []
+        url = "**/computer/agent/" + endpoint
+        page.route(url, lambda route: held.append(route), times=1)
+        with page.expect_request(url):
+            page.evaluate("() => { window.oldLoad = renderComputerDashboard(); }")
+        page.locator('[data-view="Billing & Team"]').click()
+        expect(page.locator("#billingOnboarding")).to_be_visible()
+        if endpoint == "status":
+            held[0].continue_()
+            page.evaluate("() => window.oldLoad")
+            expect(page.locator("#billingOnboarding")).to_be_visible()
+        else:
+            page.locator('[data-view="Devices"]').click()
+            permissions = page.locator("[data-device-permissions]")
+            expect(permissions).to_have_text("No capabilities granted.")
+            held[0].fulfill(status=503, json={"detail": "Stale permissions"})
+            page.evaluate("() => window.oldLoad")
+            expect(permissions).to_have_text("No capabilities granted.")
+            expect(page.locator("[data-computer-device]")).to_contain_text("Test laptop")
+            expect(page.locator("[data-permission-form]")).to_have_count(1)
+
+
+def test_devices_pairing_is_single_flight_retryable_and_expires(devices_page):
+    page = devices_page
+    page.clock.install()
+    page.locator('[data-view="Devices"]').click()
+    expect(page.locator("#computer-devices")).to_contain_text("No paired devices")
+    button = page.locator("#computer-pair")
+    display = page.locator("#computer-pairing")
+    url = "**/computer/agent/pairing-codes"
+    held = []
+    page.route(url, lambda route: held.append(route), times=1)
+    with page.expect_request(url):
+        button.click()
+    expect(button).to_be_disabled()
+    # Dispatch directly as well as relying on the browser's disabled control.
+    button.dispatch_event("click")
+    held[0].continue_()
+    expect(button).to_be_enabled()
+    expect(display.locator("code")).to_have_count(1)
+    expect(display).to_contain_text("Expires")
+    with main.database().read() as conn:
+        assert conn.execute("SELECT count(*) FROM pairing_codes").fetchone()[0] == 1
+
+    page.route(url, lambda route: route.fulfill(status=429, json={"detail": "Try again"}), times=1)
+    button.click()
+    expect(display).to_have_text("Try again")
+    expect(button).to_be_enabled()
+    button.click()
+    expect(display.locator("code")).to_have_count(1)
+    expect(button).to_be_enabled()
+    with main.database().read() as conn:
+        assert conn.execute("SELECT count(DISTINCT code_hash) FROM pairing_codes").fetchone()[0] == 2
+    assert not page.evaluate("Boolean(localStorage.length || sessionStorage.length || document.cookie)")
+    page.clock.fast_forward(301_000)
+    expect(display.locator("code")).to_have_count(0)
+    expect(display).to_contain_text("expired")
+
+
+def test_devices_pairing_code_does_not_follow_navigation(devices_page):
+    page = devices_page
+    devices = page.locator('[data-view="Devices"]')
+    devices.click()
+    expect(page.locator("#computer-devices")).to_contain_text("No paired devices")
+    button = page.locator("#computer-pair")
+    held = []
+    url = "**/computer/agent/pairing-codes"
+    page.route(url, lambda route: held.append(route), times=1)
+    with page.expect_request(url):
+        button.click()
+    page.locator('[data-view="Billing & Team"]').click()
+    expect(page.locator("#billingOnboarding")).to_be_visible()
+    devices.click()
+    expect(page.locator("#computer-devices")).to_contain_text("No paired devices")
+    expect(button).to_be_disabled()
+    held[0].continue_()
+    expect(button).to_be_enabled()
+    expect(page.locator("#computer-pairing")).to_be_empty()
+    button.click()
+    expect(page.locator("#computer-pairing code")).to_have_count(1)
+    page.locator("#logoutButton").click()
+    expect(page.locator("#loginForm")).to_be_visible()
+    expect(page.locator("#computer-pairing")).to_have_count(0)
 
 
 def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, monkeypatch):

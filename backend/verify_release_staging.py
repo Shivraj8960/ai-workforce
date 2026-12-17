@@ -7,6 +7,7 @@ provider integrations. It is a release check, not a production deploy tool.
 
 import asyncio
 import base64
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -21,6 +22,7 @@ import ssl
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 import uuid
 
 
@@ -95,6 +97,90 @@ def _write_nginx_config(run_dir, ports, cert, key, static_root):
         "}\n"
     )
     return config
+
+
+def _check_storage(run_dir, db_path, check):
+    """Rehearse each supported staging upgrade on a separate synthetic snapshot."""
+    from database import Database, atomic, schema
+    from database.maintenance import backup, migrate, restore, verify
+
+    baseline = 9  # Last revision before the synthetic payment ledger.
+    current = schema.VERSION
+    # A version stamp alone is not proof of migration. Require a concrete
+    # postcondition for each new revision before the release check can pass.
+    introduced = {10: "billing_synthetic_provider_intents", 11: "agent_devices"}
+    check(
+        current == len(schema.REVISIONS)
+        and set(introduced) == set(range(baseline + 1, current + 1)),
+        f"migration assertions cover every revision through {current}",
+    )
+
+    def check_revision(path, version, step):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            schema.verify_integrity(conn)
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'"
+            )}
+            check(
+                conn.execute("PRAGMA application_id").fetchone()[0] == schema.APP_ID
+                and conn.execute("PRAGMA user_version").fetchone()[0] == version
+                and all((table in tables) == (revision <= version)
+                        for revision, table in introduced.items()),
+                step,
+            )
+
+    check_revision(db_path, current, f"fresh revision-{current} initialization and integrity")
+    with Database(db_path).read() as conn:
+        check(
+            conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
+            "payment intent ledger remains empty after disabled checkout",
+        )
+
+    for previous in range(baseline, current):
+        source = run_dir / f"synthetic-revision-{previous}.db"
+        snapshot = source.with_suffix(".snapshot")
+        upgrade = f"revision-{previous} to revision-{current}"
+        migrated = run_dir / f"synthetic-{previous}-to-{current}.db"
+        owner = f"synthetic-migration-owner-{previous}"
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            with atomic(conn), patch.object(schema, "REVISIONS", schema.REVISIONS[:previous]):
+                schema.install(conn)
+                conn.execute("""
+                    INSERT INTO customers(id,email,password_hash)
+                    VALUES(?, 'migrate@test.invalid', 'synthetic-hash')
+                """, (owner,))
+        backup(source, snapshot)
+        verify(snapshot)
+        check_revision(snapshot, previous, f"verified revision-{previous} source backup")
+        migrate(snapshot, migrated, approved=True)
+        check_revision(migrated, current, f"synthetic {upgrade} migration")
+        with Database(migrated).transaction() as conn:
+            check(
+                conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
+                f"{upgrade}: empty payment intent ledger",
+            )
+            conn.execute("""
+                INSERT INTO agent_devices(id,owner_id,name,credential_hash,status)
+                VALUES('probe', ?, 'Synthetic recovery probe', 'unused', 'paired')
+            """, (owner,))
+
+        candidate = migrated.with_suffix(".snapshot")
+        backup(migrated, candidate)
+        verify(candidate)
+        check_revision(candidate, current, f"{upgrade}: verified revision-{current} backup")
+        restored = run_dir / f"synthetic-restored-from-{previous}.db"
+        restore(candidate, restored)
+        check_revision(restored, current, f"{upgrade}: revision-{current} restore integrity")
+        with Database(restored).read() as conn:
+            check(
+                conn.execute("""
+                    SELECT 1 FROM customers c JOIN agent_devices d ON d.owner_id=c.id
+                    WHERE c.id=? AND c.email='migrate@test.invalid'
+                      AND d.id='probe' AND d.status='revoked'
+                """, (owner,)).fetchone() is not None,
+                f"{upgrade}: recovery preserves the owner and revokes the device",
+            )
 
 
 def main():
@@ -412,8 +498,7 @@ request.end();
         workflow_id = json.loads(raw)["workflow"]["id"]
 
         sys.path.insert(0, str(BACKEND))
-        from database import Database, atomic, schema
-        from database.maintenance import backup, migrate, restore, verify
+        from database import Database
         from database.tasks import Tasks
         from models import Task
 
@@ -594,49 +679,7 @@ request.end();
             "Uvicorn transport rejects frames above 64 KiB",
         ])
 
-        revisions = schema.REVISIONS
-        revision9 = run_dir / "synthetic-revision-9.db"
-        snapshot9 = run_dir / "synthetic-revision-9.snapshot"
-        schema.REVISIONS = revisions[:9]
-        try:
-            with sqlite3.connect(revision9) as connection, atomic(connection):
-                schema.install(connection)
-                connection.execute("""
-                    INSERT INTO customers(id,email,password_hash)
-                    VALUES(
-                        'synthetic-migration-owner',
-                        'migrate@test.invalid',
-                        'synthetic-hash'
-                    )
-                """)
-        finally:
-            schema.REVISIONS = revisions
-        backup(revision9, snapshot9)
-        verify(snapshot9)
-        migrated = run_dir / "synthetic-revision-10.db"
-        migrate(snapshot9, migrated, approved=True)
-        with Database(migrated).read() as connection:
-            check(
-                connection.execute("PRAGMA user_version").fetchone()[0] == 10,
-                "synthetic revision-9 to revision-10 migration",
-            )
-            check(
-                connection.execute(
-                    "SELECT count(*) FROM billing_synthetic_provider_intents",
-                ).fetchone()[0] == 0,
-                "payment intent ledger remains empty",
-            )
-        snapshot10 = run_dir / "synthetic-revision-10.snapshot"
-        backup(migrated, snapshot10)
-        verify(snapshot10)
-        restored = run_dir / "synthetic-restored.db"
-        restore(snapshot10, restored)
-        with Database(restored).read() as connection:
-            schema.verify_integrity(connection)
-            check(
-                connection.execute("PRAGMA user_version").fetchone()[0] == 10,
-                "revision-10 backup/restore integrity",
-            )
+        _check_storage(run_dir, db_path, check)
 
         nginx_proc.send_signal(signal.SIGTERM)
         nginx_proc.wait(timeout=8)
