@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily verified NEX AI database backup
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=nex-ai-backup.service
+
+[Install]
+WantedBy=timers.target

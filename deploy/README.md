@@ -8,6 +8,8 @@ and provision its certificate at the configured certificate paths. It:
 
 - redirects HTTP to HTTPS and serves the frontend from `/var/www/nex-ai`;
 - proxies API requests to loopback Uvicorn on port 8000;
+- applies a shared per-client edge rate limit to account authentication routes;
+- writes query-string-free access logs with upstream latency for operations;
 - proxies `/computer/agent/ws` and the Phase 4 `/computer/agent/ws/{device_id}`
   as WebSockets and disables buffering for the
   authenticated workflow event stream;
@@ -21,6 +23,78 @@ the version check.
 
 The frontend directory is public static content. Never copy backend files,
 environment files, credentials, private keys, or databases into it.
+
+## Runtime configuration and integrations
+
+`nex-ai.env.example` is a documentation template, not a deployable environment
+file. Fill the production values through the approved secret manager and
+install them at `/etc/nex-ai/nex-ai.env` as `root:root` mode `0600`. Production
+startup requires an explicit hosted `NEX_AI_PROVIDER` and its API key;
+`NEX_AI_FALLBACKS` may name at most three additional hosted providers. The
+configuration checker validates presence and format but does not contact the
+provider. `python verify_integrations.py --provider openai --confirm-network`
+performs a separate, bounded read-only model-list request; SMTP verification
+uses `--smtp --confirm-network` and never sends a message. Obtain approval for
+the specific outbound probe before running it.
+
+Keep `NEX_BILLING_PROVIDER=disabled` and
+`NEX_BILLING_LIVE_ENABLED=false`. The separate
+`nex-ai-payment-sandbox.env.example` is only for an isolated staging shell.
+The explicit `python payment_sandbox.py ... --confirm-network` utility requires
+test-mode credentials, a second sandbox enable flag, and a non-production
+environment. It creates a test Checkout Session or Order only; it is not
+connected to application billing and never completes a payment. Do not place
+the sandbox file in the production service environment.
+
+## Health checks, backup timers, and logs
+
+The read-only `deploy/healthcheck.py` checks the loopback `/health` response,
+database application/schema identity, WAL mode, and available disk space. Its
+systemd timer runs once per minute. `deploy/backup_database.py` creates a
+non-overwriting SQLite online snapshot with a SHA-256 sidecar and integrity
+verification; its timer runs daily at 02:15 UTC with up to a 15-minute
+randomized delay. Both service units run as `shiva`; the backup directory is
+private under `/var/lib/nex-ai-backups`. Failure units write a critical message
+to the system journal; external alert delivery still requires a separately
+configured monitoring integration.
+
+`deploy/logrotate-nex-ai` retains 30 daily compressed Nginx log files. Review
+the local logrotate user/group and Nginx PID path before installation. These
+timers, units, log rotation rules, and Nginx logging are templates only; they
+are not installed or enabled on a host by this repository.
+
+Install only after a reviewed backup, host-specific path check, systemd/Nginx
+validation, and explicit operations approval:
+
+```sh
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-alert@.service \
+  /etc/systemd/system/nex-ai-alert@.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-healthcheck.service \
+  /etc/systemd/system/nex-ai-healthcheck.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-healthcheck.timer \
+  /etc/systemd/system/nex-ai-healthcheck.timer
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-backup.service \
+  /etc/systemd/system/nex-ai-backup.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-backup.timer \
+  /etc/systemd/system/nex-ai-backup.timer
+sudo install -o root -g root -m 0644 deploy/logrotate-nex-ai \
+  /etc/logrotate.d/nex-ai
+sudo systemctl daemon-reload
+sudo systemd-analyze verify \
+  /etc/systemd/system/nex-ai.service \
+  /etc/systemd/system/nex-ai-alert@.service \
+  /etc/systemd/system/nex-ai-healthcheck.service \
+  /etc/systemd/system/nex-ai-healthcheck.timer \
+  /etc/systemd/system/nex-ai-backup.service \
+  /etc/systemd/system/nex-ai-backup.timer
+sudo logrotate --debug /etc/logrotate.d/nex-ai
+sudo systemctl enable --now nex-ai-healthcheck.timer nex-ai-backup.timer
+```
+
+Timer activation is a production change and must be separately approved. Check
+the first backup artifact and its checksum, and wire journal failures to the
+organization's monitored alerting system before relying on this as an
+operational control.
 
 The template is not the installed Nginx configuration. The installed paths are
 `/etc/nginx/sites-available/nex-ai` and `/etc/nginx/sites-enabled/nex-ai`.
@@ -81,8 +155,9 @@ checker, which reports only success or fixed validation errors.
     # Populate /etc/nex-ai/nex-ai.env through the approved secret manager.
     # The resulting file must be owned by root:root and mode 0600.
     sudo install -o root -g root -m 0644 deploy/systemd/nex-ai.service /etc/systemd/system/nex-ai.service
+    sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-alert@.service /etc/systemd/system/nex-ai-alert@.service
     sudo systemctl daemon-reload
-    sudo systemd-analyze verify /etc/systemd/system/nex-ai.service
+    sudo systemd-analyze verify /etc/systemd/system/nex-ai.service /etc/systemd/system/nex-ai-alert@.service
     sudo systemd-run --wait --pipe --collect \
       --property=User=shiva \
       --property=WorkingDirectory=/home/shiva/nex-ai/backend \

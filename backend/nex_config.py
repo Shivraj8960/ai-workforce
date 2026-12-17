@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from providers import ENDPOINTS
+
 
 ENVIRONMENTS = {"development", "testing", "staging", "production"}
 _PLACEHOLDERS = {
@@ -129,6 +131,46 @@ def _encryption_key_valid(env):
     )
 
 
+def _validate_ai_provider(env, mode):
+    if mode != "production":
+        return
+    primary = env.get("NEX_AI_PROVIDER", "").strip().lower()
+    if primary not in ENDPOINTS or primary == "ollama":
+        raise ConfigurationError("Production requires an explicitly configured hosted AI provider")
+    fallbacks = [item.strip().lower() for item in env.get("NEX_AI_FALLBACKS", "").split(",")
+                 if item.strip()]
+    if (len(fallbacks) > 3 or len(set(fallbacks)) != len(fallbacks)
+            or primary in fallbacks or any(item not in ENDPOINTS or item == "ollama" for item in fallbacks)):
+        raise ConfigurationError("NEX_AI_FALLBACKS must contain at most three distinct hosted providers")
+    for name in (primary, *fallbacks):
+        endpoint = ENDPOINTS[name]
+        if name == "compatible":
+            base = env.get("NEX_AI_OPENAI_COMPAT_BASE_URL", "").strip().rstrip("/")
+            try:
+                parsed = urlsplit(base)
+                port = parsed.port
+            except ValueError:
+                raise ConfigurationError("Compatible AI endpoint must be HTTPS") from None
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                    or parsed.query or parsed.fragment or port not in (None, 443)
+                    or not parsed.path.startswith("/") or ".." in parsed.path.split("/")):
+                raise ConfigurationError("Compatible AI endpoint must be HTTPS")
+            key_name = endpoint.key
+        else:
+            key_name = endpoint.key
+        if key_name:
+            key = _required(env, key_name, minimum=16)
+            if any(not character.isprintable() or character.isspace() for character in key):
+                raise ConfigurationError(f"{key_name} contains invalid characters")
+        model_name = (
+            "NEX_AI_OPENAI_COMPAT_MODEL" if name == "compatible"
+            else f"{name.upper()}_MODEL"
+        )
+        model = env.get(model_name, endpoint.model).strip()
+        if not re.fullmatch(r"[\w./:-]{1,160}", model, re.ASCII):
+            raise ConfigurationError(f"{model_name} must be configured")
+
+
 def validate_startup_config(env=None, *, database_path=None):
     """Validate settings before startup touches a database or starts a worker."""
     env = os.environ if env is None else env
@@ -146,6 +188,7 @@ def validate_startup_config(env=None, *, database_path=None):
             raise ConfigurationError(
                 "NEX_JWT_SECRET, NEX_API_KEY and NEX_RATE_LIMIT_SECRET must be independent"
             )
+        _validate_ai_provider(env, mode)
         _required(env, "NEX_PUBLIC_ORIGIN", minimum=9)
         if not _encryption_key_valid(env):
             raise ConfigurationError("AI credential encryption key configuration is invalid")
