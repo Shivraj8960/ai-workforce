@@ -110,8 +110,12 @@ sudo ln -sfn /etc/nginx/sites-available/nex-ai \
   /etc/nginx/sites-enabled/nex-ai
 sudo install -o root -g root -m 0644 deploy/systemd/nex-ai.service \
   /etc/systemd/system/nex-ai.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-alert@.service \
+  /etc/systemd/system/nex-ai-alert@.service
 sudo nginx -t
-sudo systemd-analyze verify /etc/systemd/system/nex-ai.service
+sudo systemd-analyze verify \
+  /etc/systemd/system/nex-ai.service \
+  /etc/systemd/system/nex-ai-alert@.service
 sudo systemctl daemon-reload
 sudo systemctl restart nex-ai.service
 sudo systemctl reload nginx
@@ -126,6 +130,10 @@ deployment sequence is not a code rollback mechanism.
 ## Health verification
 
 ```sh
+sudo -u shiva /home/shiva/nex-ai/backend/venv/bin/python \
+  /home/shiva/nex-ai/deploy/healthcheck.py \
+  --url http://127.0.0.1:8000/health \
+  --database /var/lib/nex-ai/workforce.db --minimum-free-mib 512
 curl --fail --silent --show-error --max-time 10 \
   https://nex-ai.example.com/health
 curl --fail --silent --show-error --http2 --max-time 10 \
@@ -137,6 +145,52 @@ The health endpoint confirms liveness only. Use the approved synthetic staging
 smoke to verify authentication, tenant isolation, API proxying, SSE, WebSocket,
 limits, and recovery; do not send live payment or model requests as a health
 check.
+
+## Install the operational support units
+
+The health and backup helpers operate on the deployed paths only when invoked.
+Install the reviewed timers and log rotation policy during an approved
+maintenance window; do not activate them before validating ownership,
+permissions, free-space thresholds, journal monitoring, and the existing
+Nginx log path. The commands below are prepared instructions and have not been
+run:
+
+```sh
+cd /home/shiva/nex-ai
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-alert@.service \
+  /etc/systemd/system/nex-ai-alert@.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-healthcheck.service \
+  /etc/systemd/system/nex-ai-healthcheck.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-healthcheck.timer \
+  /etc/systemd/system/nex-ai-healthcheck.timer
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-backup.service \
+  /etc/systemd/system/nex-ai-backup.service
+sudo install -o root -g root -m 0644 deploy/systemd/nex-ai-backup.timer \
+  /etc/systemd/system/nex-ai-backup.timer
+sudo install -o root -g root -m 0644 deploy/logrotate-nex-ai \
+  /etc/logrotate.d/nex-ai
+sudo systemctl daemon-reload
+sudo systemd-analyze verify \
+  /etc/systemd/system/nex-ai.service \
+  /etc/systemd/system/nex-ai-alert@.service \
+  /etc/systemd/system/nex-ai-healthcheck.service \
+  /etc/systemd/system/nex-ai-healthcheck.timer \
+  /etc/systemd/system/nex-ai-backup.service \
+  /etc/systemd/system/nex-ai-backup.timer
+sudo logrotate --debug /etc/logrotate.d/nex-ai
+sudo systemctl enable --now nex-ai-healthcheck.timer nex-ai-backup.timer
+systemctl list-timers nex-ai-healthcheck.timer nex-ai-backup.timer --no-pager
+```
+
+The failure unit writes to the system journal but does not itself page an
+operator. Configure and test the host's external alert integration separately.
+Check the backup timer's first run, snapshot permissions, checksum, SQLite
+integrity, and retention plan before treating it as a recovery control.
+
+The systemd service resource limits in the template are initial guardrails, not
+capacity sizing. Confirm CPU, memory, file-descriptor, and task ceilings with
+representative workflow/browser load before installing them; adjust the
+template to approved host capacity rather than copying blindly.
 
 ## Emergency recovery and rollback
 

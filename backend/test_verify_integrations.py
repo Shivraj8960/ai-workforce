@@ -112,11 +112,12 @@ class IntegrationProbeTests(TestCase):
         with patch.object(
             verify_integrations, "verify_smtp",
             side_effect=RuntimeError("synthetic-password-never-display"),
-        ):
-            result, output = self.capture_main(["--smtp", "--confirm-network"])
+        ) as probe:
+            result, output = self.capture_main(["--smtp", "--timeout", "3", "--confirm-network"])
         self.assertEqual(result, 1)
         self.assertIn("probe failed", output)
         self.assertNotIn("synthetic-password-never-display", output)
+        probe.assert_called_once_with(timeout=3)
 
 
 if __name__ == "__main__":

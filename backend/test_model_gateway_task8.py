@@ -35,6 +35,7 @@ def _install_model(conn, owner, provider, model, *, capabilities, metadata=None,
 
 @pytest.fixture
 def model_workspace(identity_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("NEX_ENV", "staging")
     monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
     monkeypatch.setenv("NEX_AI_FALLBACKS", "")
     monkeypatch.setenv("NEX_AI_STREAM", "false")
