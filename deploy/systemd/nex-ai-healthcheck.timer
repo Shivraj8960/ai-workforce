@@ -1,0 +1,11 @@
+[Unit]
+Description=Run NEX AI health and storage check every minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=nex-ai-healthcheck.service
+
+[Install]
+WantedBy=timers.target

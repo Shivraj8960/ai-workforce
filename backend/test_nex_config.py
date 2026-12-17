@@ -119,6 +119,36 @@ def test_mock_billing_is_development_only_and_live_is_unavailable(tmp_path):
         validate_startup_config(env)
 
 
+def test_production_requires_an_explicit_hosted_ai_provider_and_credentials(tmp_path):
+    env = staging_environment(tmp_path)
+    env.update({
+        "NEX_ENV": "production",
+        "NEX_AI_PROVIDER": "openai",
+        "OPENAI_API_KEY": "synthetic-openai-key-never-contacted-000000",
+    })
+    settings = validate_startup_config(env)
+    assert settings.environment == "production"
+    assert settings.billing_provider == "disabled"
+
+    for update, message in [
+        ({}, "hosted AI provider"),
+        ({"NEX_AI_PROVIDER": "openai", "OPENAI_API_KEY": ""}, "OPENAI_API_KEY"),
+        ({"NEX_AI_PROVIDER": "ollama"}, "hosted AI provider"),
+        ({"NEX_AI_PROVIDER": "compatible", "NEX_AI_OPENAI_COMPAT_BASE_URL": "http://model.test.invalid",
+          "NEX_AI_OPENAI_COMPAT_API_KEY": "synthetic-compatible-key", "NEX_AI_OPENAI_COMPAT_MODEL": "model-v1"},
+         "HTTPS"),
+    ]:
+        candidate = {**env, **update}
+        if "NEX_AI_PROVIDER" not in update:
+            candidate.pop("NEX_AI_PROVIDER", None)
+        with pytest.raises(ConfigurationError, match=message):
+            validate_startup_config(candidate)
+
+    fallback = {**env, "NEX_AI_FALLBACKS": "gemini"}
+    with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
+        validate_startup_config(fallback)
+
+
 def test_development_allows_loopback_without_production_only_integrations(tmp_path):
     env = {
         "NEX_ENV": "development",

@@ -21,6 +21,7 @@ from database.repositories import Customers
 
 @pytest.fixture
 def team(identity_env, monkeypatch):
+    monkeypatch.setenv("NEX_ENV", "staging")
     monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
     monkeypatch.delenv("NEX_AI_FALLBACKS", raising=False)
     monkeypatch.delenv("NEX_EMBEDDING_PROVIDER", raising=False)

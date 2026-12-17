@@ -2,6 +2,9 @@
 Description=NEX AI Platform Backend
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+OnFailure=nex-ai-alert@%n.service
 
 [Service]
 Type=simple
@@ -17,6 +20,12 @@ RestartSec=5
 TimeoutStopSec=35
 UMask=0077
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=true
+SystemCallArchitectures=native
+ProtectProc=invisible
+ProcSubset=pid
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
@@ -31,6 +40,11 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CPUQuota=200%
+MemoryHigh=2G
+MemoryMax=3G
+TasksMax=256
+LimitNOFILE=8192
 StateDirectory=nex-ai
 StateDirectoryMode=0700
 ReadOnlyPaths=/home/shiva/nex-ai

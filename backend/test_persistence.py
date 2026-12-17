@@ -41,6 +41,14 @@ def app_env(monkeypatch):
     monkeypatch.delenv("NEX_SMTP_USER", raising=False)
     monkeypatch.delenv("NEX_SMTP_PASSWORD", raising=False)
     monkeypatch.setenv("NEX_SMTP_FROM", "nex-test@test.invalid")
+    monkeypatch.setenv("NEX_AI_PROVIDER", "compatible")
+    monkeypatch.setenv(
+        "NEX_AI_OPENAI_COMPAT_BASE_URL", "https://model.synthetic.invalid/v1",
+    )
+    monkeypatch.setenv(
+        "NEX_AI_OPENAI_COMPAT_API_KEY", "synthetic-compatible-key-never-contacted",
+    )
+    monkeypatch.setenv("NEX_AI_OPENAI_COMPAT_MODEL", "synthetic-model")
 
 
 @pytest.fixture
