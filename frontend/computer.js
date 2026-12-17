@@ -184,6 +184,63 @@
         </div>`;
     }
 
+    // Share only completion across visits, never the code or the issuing view's response.
+    let pairingInFlight = null;
+    window.addEventListener("nex-session", event => {
+        if (!event.detail?.active) pairingInFlight = null;
+    });
+
+    function bindPairing(view, current) {
+        const button = view.querySelector("#computer-pair");
+        const output = view.querySelector("#computer-pairing");
+        let expiryTimer;
+        // Don't retain the detached view (including its code) until expiry.
+        const observer = new MutationObserver(() => {
+            if (view.isConnected) return;
+            clearTimeout(expiryTimer);
+            observer.disconnect();
+        });
+        observer.observe(view.parentNode, {childList: true});
+
+        async function createCode() {
+            clearTimeout(expiryTimer);
+            output.textContent = "";
+            try {
+                const data = await api("/computer/agent/pairing-codes", {method:"POST", body:{}});
+                if (!current()) return;
+                const remaining = data.expires_at * 1000 - Date.now();
+                const expire = () => {
+                    if (current()) output.textContent = "Pairing code expired. Create a new code.";
+                };
+                if (!Number.isFinite(remaining) || remaining <= 0) return expire();
+                output.innerHTML =
+                    `<strong>Enter this code only into the Local Agent terminal.</strong>
+                    <code class="computer-code">${esc(data.pairing_code)}</code>
+                    Expires ${esc(time(data.expires_at))}. This code can be used once.`;
+                expiryTimer = setTimeout(expire, remaining);
+            } catch (error) {
+                if (current()) output.textContent = error.message;
+            }
+        }
+
+        async function disableUntilDone(request) {
+            button.disabled = true;
+            try {
+                await request;
+            } finally {
+                if (pairingInFlight === request) pairingInFlight = null;
+                if (current()) button.disabled = false;
+            }
+        }
+
+        if (pairingInFlight) void disableUntilDone(pairingInFlight);
+        button.addEventListener("click", () => {
+            if (!current() || button.disabled || pairingInFlight) return;
+            pairingInFlight = createCode();
+            void disableUntilDone(pairingInFlight);
+        });
+    }
+
     async function renderComputerDashboard() {
         const main = document.querySelector(".main");
         if (!main || !customerSession.active()) return;
@@ -194,6 +251,7 @@
                     <div class="computer-toolbar"><button class="computer-button" id="computer-pair">Create pairing code</button>
                     <button class="computer-button danger" id="computer-stop">Emergency stop</button>
                     <button class="computer-button" id="computer-resume" hidden>Resume computer use</button></div>
+                    <div id="computer-error" class="computer-error" role="alert"></div>
                     <div id="computer-pairing" class="computer-meta" style="margin-top:12px"></div>
                     <div class="computer-note" style="margin-top:12px">Pairing codes are single-use and short-lived. The device credential stays on the Local Agent; it is never sent to this page. Local Agent execution is opt-in and disabled by default.</div>
                 </section>
@@ -202,12 +260,25 @@
                 <section class="card"><h2>Security events</h2><div id="computer-events">Loading events…</div></section>
             </div>`;
 
-        const [devicesData, commandsData, eventsData, statusData] = await Promise.all([
-            api("/computer/agent/devices"),
-            api("/computer/agent/commands"),
-            api("/computer/agent/automation-events"),
-            api("/computer/agent/status"),
-        ]);
+        // Navigation replaces main's children, including on a second Devices visit.
+        const view = main.querySelector(".computer-layout");
+        const current = () => view.isConnected && customerSession.active();
+        const errorMessage = view.querySelector("#computer-error");
+        bindPairing(view, current);
+
+        let devicesData, commandsData, eventsData, statusData;
+        try {
+            [devicesData, commandsData, eventsData, statusData] = await Promise.all([
+                api("/computer/agent/devices"),
+                api("/computer/agent/commands"),
+                api("/computer/agent/automation-events"),
+                api("/computer/agent/status"),
+            ]);
+        } catch (error) {
+            if (current()) view.replaceWith(error.message);
+            return;
+        }
+        if (!current()) return;
         const deviceList = devicesData.devices || [];
         const commandList = commandsData.commands || [];
         const browserSessions = new Map();
@@ -218,29 +289,29 @@
                 browserSessions.set(command.device_record_id, sessionId);
             }
         }
-        document.getElementById("computer-devices").innerHTML = deviceList.length
+        view.querySelector("#computer-devices").innerHTML = deviceList.length
             ? deviceList.map(device => deviceCard(
                 device, browserSessions.get(device.device_record_id || device.id) || "",
             )).join("")
             : '<div class="computer-meta">No paired devices. Create a code and pair the Local Agent from its own terminal.</div>';
-        document.getElementById("computer-commands").innerHTML = commandList.length
+        view.querySelector("#computer-commands").innerHTML = commandList.length
             ? commandList.map(commandCard).join("")
             : '<div class="computer-meta">No computer-use commands yet.</div>';
-        document.getElementById("computer-events").innerHTML = (eventsData.events || []).length
+        view.querySelector("#computer-events").innerHTML = (eventsData.events || []).length
             ? eventsData.events.slice(0, 25).map(event =>
                 `<div class="computer-command"><span class="computer-badge">${esc(event.event)}</span>
                 <div class="computer-meta">${esc(event.detail)} · ${esc(time(event.created_at))}</div></div>`
             ).join("")
             : '<div class="computer-meta">No security events yet.</div>';
-        document.getElementById("computer-stop").hidden = statusData.emergency_stop;
-        document.getElementById("computer-resume").hidden = !statusData.emergency_stop;
+        view.querySelector("#computer-stop").hidden = statusData.emergency_stop;
+        view.querySelector("#computer-resume").hidden = !statusData.emergency_stop;
 
         for (const device of deviceList) {
             const id = device.device_record_id || device.id;
+            const target = view.querySelector(`[data-device-permissions="${CSS.escape(id)}"]`);
             try {
                 const {permissions} = await api(`/computer/agent/devices/${encodeURIComponent(id)}/permissions`);
-                const target = document.querySelector(`[data-device-permissions="${CSS.escape(id)}"]`);
-                if (!target) continue;
+                if (!current()) return;
                 target.innerHTML = permissions.length
                     ? `<h3 style="margin-top:14px">Granted capabilities</h3>` + permissions.map(item =>
                         `<div class="computer-command"><div>${esc(item.capability)}
@@ -251,51 +322,42 @@
                         </div>`).join("")
                     : '<div class="computer-meta">No capabilities granted.</div>';
             } catch (error) {
-                const target = document.querySelector(`[data-device-permissions="${CSS.escape(id)}"]`);
-                if (target) target.textContent = error.message;
+                if (!current()) return;
+                target.textContent = error.message;
             }
         }
 
-        document.getElementById("computer-pair").addEventListener("click", async event => {
-            event.currentTarget.disabled = true;
+        async function update(path, options) {
+            if (!current()) return;
             try {
-                const data = await api("/computer/agent/pairing-codes", {method:"POST", body:{}});
-                document.getElementById("computer-pairing").innerHTML =
-                    `<strong>Enter this code only into the Local Agent terminal.</strong>
-                    <code class="computer-code">${esc(data.pairing_code)}</code>
-                    Expires ${esc(time(data.expires_at))}. This code can be used once.`;
+                await api(path, options);
+                if (current()) await renderComputerDashboard();
             } catch (error) {
-                document.getElementById("computer-pairing").textContent = error.message;
-            } finally {
-                event.currentTarget.disabled = false;
+                if (current()) errorMessage.textContent = error.message;
             }
-        });
+        }
 
-        document.getElementById("computer-stop").addEventListener("click", async () => {
+        view.querySelector("#computer-stop").addEventListener("click", async () => {
             if (!confirm("Stop computer actions on all your paired devices?")) return;
-            await api("/computer/agent/emergency-stop", {method:"POST", body:{reason:"Owner emergency stop"}});
-            await renderComputerDashboard();
+            await update("/computer/agent/emergency-stop", {method:"POST", body:{reason:"Owner emergency stop"}});
         });
-        document.getElementById("computer-resume").addEventListener("click", async () => {
+        view.querySelector("#computer-resume").addEventListener("click", async () => {
             if (!confirm("Clear the emergency stop for your paired devices?")) return;
-            await api("/computer/agent/emergency-resume", {method:"POST", body:{}});
-            await renderComputerDashboard();
+            await update("/computer/agent/emergency-resume", {method:"POST", body:{}});
         });
 
-        main.querySelectorAll("[data-device-revoke]").forEach(button => {
+        view.querySelectorAll("[data-device-revoke]").forEach(button => {
             button.addEventListener("click", async () => {
                 if (!confirm("Revoke this device credential and disconnect it?")) return;
-                await api(`/computer/agent/devices/${encodeURIComponent(button.dataset.deviceRevoke)}`, {method:"DELETE"});
-                await renderComputerDashboard();
+                await update(`/computer/agent/devices/${encodeURIComponent(button.dataset.deviceRevoke)}`, {method:"DELETE"});
             });
         });
-        main.querySelectorAll("[data-permission-revoke]").forEach(button => {
+        view.querySelectorAll("[data-permission-revoke]").forEach(button => {
             button.addEventListener("click", async () => {
-                await api(`/computer/agent/devices/${encodeURIComponent(button.dataset.permissionRevoke)}/permissions/${encodeURIComponent(button.dataset.capability)}`, {method:"DELETE"});
-                await renderComputerDashboard();
+                await update(`/computer/agent/devices/${encodeURIComponent(button.dataset.permissionRevoke)}/permissions/${encodeURIComponent(button.dataset.capability)}`, {method:"DELETE"});
             });
         });
-        main.querySelectorAll("[data-permission-form]").forEach(form => {
+        view.querySelectorAll("[data-permission-form]").forEach(form => {
             const capabilityField = form.elements.capability;
             const approvalField = form.elements.approval_required;
             const updateApprovalControl = () => {
@@ -307,6 +369,7 @@
             updateApprovalControl();
             form.addEventListener("submit", async event => {
                 event.preventDefault();
+                if (!current()) return;
                 const values = new FormData(form);
                 const capability = values.get("capability");
                 const hosts = String(values.get("hosts") || "").split(",").map(item => item.trim()).filter(Boolean);
@@ -318,13 +381,13 @@
                             approval_required: values.has("approval_required"),
                         },
                     });
-                    await renderComputerDashboard();
+                    if (current()) await renderComputerDashboard();
                 } catch (error) {
-                    form.insertAdjacentHTML("beforeend", `<div class="computer-error">${esc(error.message)}</div>`);
+                    if (current()) form.insertAdjacentHTML("beforeend", `<div class="computer-error">${esc(error.message)}</div>`);
                 }
             });
         });
-        main.querySelectorAll("[data-command-form]").forEach(form => {
+        view.querySelectorAll("[data-command-form]").forEach(form => {
             const actionField = form.elements.action;
             const parametersField = form.elements.parameters;
             actionField.addEventListener("change", () => {
@@ -339,6 +402,7 @@
             });
             form.addEventListener("submit", async event => {
                 event.preventDefault();
+                if (!current()) return;
                 const errorNode = form.querySelector("[data-command-error]");
                 try {
                     const parameters = JSON.parse(parametersField.value);
@@ -352,29 +416,27 @@
                             task_id:form.elements.task_id.value.trim() || null,
                         },
                     });
+                    if (!current()) return;
                     if (result.command_id) errorNode.textContent = `Command ${result.command_id}: ${result.status}.`;
                     await renderComputerDashboard();
                 } catch (error) {
-                    errorNode.textContent = error.message;
+                    if (current()) errorNode.textContent = error.message;
                 }
             });
         });
-        main.querySelectorAll("[data-command-approve]").forEach(button => {
+        view.querySelectorAll("[data-command-approve]").forEach(button => {
             button.addEventListener("click", async () => {
-                await api(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandApprove)}/approve`, {method:"POST",body:{}});
-                await renderComputerDashboard();
+                await update(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandApprove)}/approve`, {method:"POST",body:{}});
             });
         });
-        main.querySelectorAll("[data-command-dispatch]").forEach(button => {
+        view.querySelectorAll("[data-command-dispatch]").forEach(button => {
             button.addEventListener("click", async () => {
-                await api(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandDispatch)}/dispatch`, {method:"POST",body:{}});
-                await renderComputerDashboard();
+                await update(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandDispatch)}/dispatch`, {method:"POST",body:{}});
             });
         });
-        main.querySelectorAll("[data-command-cancel]").forEach(button => {
+        view.querySelectorAll("[data-command-cancel]").forEach(button => {
             button.addEventListener("click", async () => {
-                await api(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandCancel)}/cancel`, {method:"POST",body:{}});
-                await renderComputerDashboard();
+                await update(`/computer/agent/commands/${encodeURIComponent(button.dataset.commandCancel)}/cancel`, {method:"POST",body:{}});
             });
         });
     }

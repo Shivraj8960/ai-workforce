@@ -22,6 +22,7 @@ from database.tasks import Tasks
 from models import Task
 from migrations import apply_migrations
 from research_report import build_research_task_plan
+from verify_release_staging import _check_storage
 
 
 def legacy_workforce(path, owner="a"):
@@ -62,6 +63,21 @@ def legacy_devices(path):
         conn.execute("INSERT INTO devices VALUES('record','a',?,'Desktop',?,'active',?,NULL,NULL)",
                      (str(uuid.uuid4()), hashlib.sha256(token.encode()).hexdigest(), time.time()))
     return token
+
+
+def test_release_staging_checks_current_recovery_and_requires_new_migration_proofs(tmp_path, monkeypatch):
+    # Exercise the release checks in CI without requiring an Nginx installation.
+    db = Database(tmp_path / "fresh.db")
+    db.initialize()
+
+    def check(condition, name):
+        assert condition, name
+
+    _check_storage(tmp_path, db.path, check)
+    monkeypatch.setattr(schema, "REVISIONS", (*schema.REVISIONS, "future.sql"))
+    monkeypatch.setattr(schema, "VERSION", len(schema.REVISIONS))
+    with pytest.raises(AssertionError, match="migration assertions"):
+        _check_storage(tmp_path, db.path, check)
 
 
 def test_revision10_upgrade_preserves_custom_roles_and_workflow_guards(tmp_path, monkeypatch):
