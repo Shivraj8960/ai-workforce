@@ -1,0 +1,14 @@
+/var/log/nginx/nex-ai.access.log /var/log/nginx/nex-ai.error.log {
+    daily
+    rotate 30
+    maxsize 100M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        /usr/bin/test ! -s /run/nginx.pid || /bin/kill -USR1 "$(/bin/cat /run/nginx.pid)"
+    endscript
+}

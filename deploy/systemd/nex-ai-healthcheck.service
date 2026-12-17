@@ -1,0 +1,33 @@
+[Unit]
+Description=Read-only NEX AI health and storage check
+After=nex-ai.service
+OnFailure=nex-ai-alert@%n.service
+
+[Service]
+Type=oneshot
+User=shiva
+Group=shiva
+WorkingDirectory=/home/shiva/nex-ai/backend
+ExecStart=/home/shiva/nex-ai/backend/venv/bin/python /home/shiva/nex-ai/deploy/healthcheck.py --url http://127.0.0.1:8000/health --database /var/lib/nex-ai/workforce.db --minimum-free-mib 512
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/home/shiva/nex-ai /var/lib/nex-ai
+MemoryMax=256M
+TasksMax=32
+TimeoutStartSec=15

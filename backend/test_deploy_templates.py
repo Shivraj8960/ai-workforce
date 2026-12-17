@@ -27,6 +27,21 @@ class DeploymentTemplateTests(TestCase):
         self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", config)
         self.assertIn("proxy_set_header Authorization $http_authorization;", config)
 
+    def test_nginx_auth_rate_limit_and_access_logging_avoid_query_strings(self):
+        config = (ROOT / "deploy/nginx/nex-ai.conf").read_text()
+
+        self.assertIn("limit_req_zone $binary_remote_addr zone=nex_ai_auth:10m rate=20r/m;", config)
+        self.assertIn("limit_req_status 429;", config)
+        self.assertIn(
+            "location ~ ^/auth/(login|register|refresh|forgot-password|reset-password|verify-email|resend-verification)$",
+            config,
+        )
+        self.assertIn("limit_req zone=nex_ai_auth burst=20 nodelay;", config)
+        self.assertIn("$request_method $uri $status", config)
+        access_format = config.split("log_format nex_ai", 1)[1].split(";", 1)[0]
+        self.assertNotIn("$request_uri", access_format)
+        self.assertIn("/var/log/nginx/nex-ai.access.log", config)
+
     def test_websocket_and_sse_have_dedicated_bounded_proxy_settings(self):
         config = (ROOT / "deploy/nginx/nex-ai.conf").read_text()
 
@@ -71,7 +86,28 @@ class DeploymentTemplateTests(TestCase):
         self.assertIn("ProtectHome=read-only", service)
         self.assertIn("StateDirectory=nex-ai", service)
         self.assertIn("ReadWritePaths=/var/lib/nex-ai", service)
+        self.assertIn("StartLimitBurst=5", service)
+        self.assertIn("NoNewPrivileges=true", service)
         self.assertNotIn("ReadWritePaths=/home/", service)
+
+    def test_health_backup_and_alert_units_are_separate_hardened_jobs(self):
+        health = (ROOT / "deploy/systemd/nex-ai-healthcheck.service").read_text()
+        health_timer = (ROOT / "deploy/systemd/nex-ai-healthcheck.timer").read_text()
+        backup = (ROOT / "deploy/systemd/nex-ai-backup.service").read_text()
+        backup_timer = (ROOT / "deploy/systemd/nex-ai-backup.timer").read_text()
+        alert = (ROOT / "deploy/systemd/nex-ai-alert@.service").read_text()
+        env = (ROOT / "deploy/nex-ai.env.example").read_text()
+        sandbox = (ROOT / "deploy/nex-ai-payment-sandbox.env.example").read_text()
+
+        self.assertIn("ReadOnlyPaths=/home/shiva/nex-ai /var/lib/nex-ai", health)
+        self.assertIn("OnUnitActiveSec=60s", health_timer)
+        self.assertIn("StateDirectory=nex-ai-backups", backup)
+        self.assertIn("--minimum-free-mib 512", backup)
+        self.assertIn("OnCalendar=*-*-* 02:15:00 UTC", backup_timer)
+        self.assertIn("/usr/bin/logger", alert)
+        self.assertIn("NEX_BILLING_PROVIDER=disabled", env)
+        self.assertIn("NEX_BILLING_LIVE_ENABLED=false", env)
+        self.assertIn("NEX_SANDBOX_PAYMENTS_ENABLED=false", sandbox)
 
 
 if __name__ == "__main__":

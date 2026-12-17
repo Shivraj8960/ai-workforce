@@ -56,15 +56,17 @@ def _smtp_configuration(env):
     return host, port, mode, username, password
 
 
-def verify_smtp(env=None):
+def verify_smtp(env=None, *, timeout=10):
     """Verify the configured SMTP greeting, TLS mode, and optional auth only."""
+    if type(timeout) is not int or not 1 <= timeout <= 15:
+        raise ValueError("SMTP probe timeout is invalid")
     env = os.environ if env is None else env
     host, port, mode, username, password = _smtp_configuration(env)
     context = ssl.create_default_context()
     if mode == "tls":
-        smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=context)
+        smtp = smtplib.SMTP_SSL(host, port, timeout=timeout, context=context)
     else:
-        smtp = smtplib.SMTP(host, port, timeout=10)
+        smtp = smtplib.SMTP(host, port, timeout=timeout)
 
     with smtp:
         code, _reply = smtp.ehlo()
@@ -109,7 +111,7 @@ def main(argv=None):
 
     try:
         if args.smtp:
-            verify_smtp()
+            verify_smtp(timeout=args.timeout)
             print("SMTP greeting, TLS, and configured authentication verified; no email sent.")
         else:
             models = providers.discover_models(args.provider, timeout=args.timeout)

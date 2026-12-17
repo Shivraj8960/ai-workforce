@@ -62,6 +62,14 @@ def _write_nginx_config(run_dir, ports, cert, key, static_root):
         ("server 127.0.0.1:8000;", f"server 127.0.0.1:{api_port};"),
         ("root /var/www/nex-ai;", f"root {static_root};"),
         (
+            "/var/log/nginx/nex-ai.access.log",
+            str(run_dir / "nex-ai.access.log"),
+        ),
+        (
+            "/var/log/nginx/nex-ai.error.log",
+            str(run_dir / "nex-ai.error.log"),
+        ),
+        (
             "/etc/letsencrypt/live/127.0.0.1/fullchain.pem",
             str(cert),
         ),

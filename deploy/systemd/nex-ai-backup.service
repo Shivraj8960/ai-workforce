@@ -1,0 +1,37 @@
+[Unit]
+Description=Create and verify a NEX AI SQLite snapshot
+After=nex-ai.service
+OnFailure=nex-ai-alert@%n.service
+
+[Service]
+Type=oneshot
+User=shiva
+Group=shiva
+WorkingDirectory=/home/shiva/nex-ai/backend
+Environment=NEX_DATABASE_PATH=/var/lib/nex-ai/workforce.db
+ExecStart=/home/shiva/nex-ai/backend/venv/bin/python /home/shiva/nex-ai/deploy/backup_database.py --source /var/lib/nex-ai/workforce.db --directory /var/lib/nex-ai-backups --minimum-free-mib 512
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StateDirectory=nex-ai-backups
+StateDirectoryMode=0700
+ReadOnlyPaths=/home/shiva/nex-ai /var/lib/nex-ai
+ReadWritePaths=/var/lib/nex-ai-backups
+MemoryMax=512M
+TasksMax=32
+TimeoutStartSec=30min
