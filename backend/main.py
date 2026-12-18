@@ -14,7 +14,7 @@ from workforce.worker import WorkflowWorker
 from auth import decode_access_token
 from database import identity
 from security import BodyLimit, allowed_browser_request, api_path, cors_origins, observation_upload, security_log
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from database import Database
 from database.repositories import Agents, Customers, History, Memory, Projects, Conflict, NotFound
 from database.tasks import Tasks, recover_interrupted
@@ -64,14 +64,19 @@ async def lifespan(app):
             concurrency=settings.worker_concurrency,
             max_concurrent_workflows=settings.max_concurrent_workflows,
         )
-        _workflow_worker.start()
-        try:
-            yield
-        finally:
-            _workflow_worker.stop()
-            _workflow_worker = None
-            _device_registry = None
-            _computer_agent_service = None
+        # The last SQLite close removes -wal and -shm. Read-only systemd
+        # health/backup jobs can't recreate them when the app is idle. Keep
+        # them available without holding a read transaction across requests.
+        with closing(db.connect()) as wal_anchor:
+            wal_anchor.execute("PRAGMA query_only = ON")
+            _workflow_worker.start()
+            try:
+                yield
+            finally:
+                _workflow_worker.stop()
+                _workflow_worker = None
+                _device_registry = None
+                _computer_agent_service = None
 
 
 app = FastAPI(

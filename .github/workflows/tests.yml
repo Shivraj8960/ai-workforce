@@ -10,6 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  release-packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install isolated release check tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl apparmor apparmor-utils python3-venv restic shellcheck
+      - name: Verify release, encrypted recovery and sandbox on Noble
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          shellcheck deploy/cloud/*.sh deploy/tests/noble.sh
+          bash deploy/tests/noble.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nex-ai-release-${{ github.sha }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/package/
+
   regression-tests:
     # The 24.04 image restricts user namespaces for Playwright's downloaded
     # headless shell. Keep Chromium sandboxed on a compatible hosted VM.
@@ -29,15 +52,18 @@ jobs:
       - uses: actions/checkout@v7
       - name: Configure isolated test paths
         run: |
-          echo "NEX_DATABASE_PATH=${RUNNER_TEMP}/nex-ai-workforce.db" >> "$GITHUB_ENV"
-          echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/nex-ai-browsers" >> "$GITHUB_ENV"
-          echo "NEX_TEST_ARTIFACT_DIR=${RUNNER_TEMP}/nex-task7-screenshots" >> "$GITHUB_ENV"
+          {
+            echo "NEX_DATABASE_PATH=${RUNNER_TEMP}/nex-ai-workforce.db"
+            echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/nex-ai-browsers"
+            echo "NEX_TEST_ARTIFACT_DIR=${RUNNER_TEMP}/nex-task7-screenshots"
+          } >> "$GITHUB_ENV"
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: |
             backend/requirements.txt
+            backend/requirements.lock
             backend/requirements-test.txt
             backend/constraints.txt
             local_agent/requirements.txt
@@ -58,13 +84,22 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
+          python -m pip install --only-binary=:all: --require-hashes -r backend/requirements.lock
           python -m pip install -r backend/requirements-test.txt -r local_agent/requirements.txt
           python -m pip install pip-audit
       - name: Verify dependency consistency
         run: |
           python -m pip check
           python - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+          import re
           import sqlite3
+          pins = re.findall(r"(?m)^([\w.-]+)==(\S+)", Path("backend/requirements.lock").read_text())
+          drift = [package for package, pin in pins if version(package) != pin]
+          if not pins or drift:
+              raise SystemExit(f"Runtime lock mismatch: {drift}")
+          print(f"Verified {len(pins)} locked runtime packages")
           print(f"SQLite {sqlite3.sqlite_version}")
           sqlite3.connect(":memory:").execute("SELECT unixepoch()").fetchone()
           PY
@@ -86,6 +121,7 @@ jobs:
           for file in frontend/*.js; do node --check "$file"; done
       - name: Dependency vulnerability audit
         run: |
+          python -m pip_audit --require-hashes -r backend/requirements.lock
           python -m pip_audit -r backend/requirements-test.txt -r local_agent/requirements.txt
       - name: Upload synthetic regression artifacts
         if: always()

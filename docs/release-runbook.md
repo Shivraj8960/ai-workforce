@@ -1,5 +1,10 @@
 # NEX AI release runbook
 
+For **versioned Ubuntu cloud releases** use the [cloud launch package](cloud-launch-package.md)
+end to end. This legacy procedure describes the pre-existing `/home/shiva`
+installation. Do not mix its site, unit or database-path commands with the
+`/opt/nex-ai/current` release layout.
+
 ## Scope and guardrails
 
 These are prepared operator commands, not approval to run them. No production
@@ -123,9 +128,9 @@ sudo systemctl reload nginx
 
 Do not use this sequence until the host, certificate, installed configuration,
 service account, backend release contents, database candidate, and rollback
-have all been separately reviewed and approved. The repository does not yet
-provide an immutable backend release archive or atomic code switch; this
-deployment sequence is not a code rollback mechanism.
+have all been separately reviewed and approved. This legacy deployment
+sequence is not a code rollback mechanism. `deploy/release.py` implements
+the versioned installation and atomic switch for the cloud profile.
 
 ## Health verification
 
