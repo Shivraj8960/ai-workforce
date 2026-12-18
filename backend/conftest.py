@@ -108,7 +108,6 @@ def inbox(identity_env, monkeypatch):
     controller = Controller(handler, hostname="127.0.0.1", port=port)
     messages.deliveries = deliveries
     messages.smtp_handler = handler
-    messages.smtp_controller = controller
     monkeypatch.setenv("NEX_ENV", "development")
     monkeypatch.setenv("NEX_SMTP_HOST", "127.0.0.1")
     monkeypatch.setenv("NEX_SMTP_SECURITY", "local")

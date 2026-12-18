@@ -73,24 +73,36 @@ token in the Billing & Team “Join a team” form. The token is sent in the
 authenticated request body, cleared from the form after submission, and is not
 placed in browser storage, analytics, or a URL. On successful SMTP acceptance,
 the raw token is not returned to the inviter. If delivery cannot be confirmed,
-the authorized inviter receives the token once in the response for secure
-manual sharing. The UI clearly distinguishes that fallback from an email
-accepted by the SMTP server.
+the server rechecks the session and manager's organization before returning a
+still-valid token once for manual sharing. Use **Show token** to reveal it and
+share it securely with the named recipient. SMTP acceptance does not confirm
+inbox delivery. A failed or interrupted send can be retried from the pending
+list; delivery uses the same [SMTP settings](authentication.md) as account mail.
 
-Owners and billing admins can list pending invitations and resend them. A
-resend rotates the token hash and renews its seven-day expiry, invalidating the
-previous token before mail submission; expired pending invitations can be
-renewed this way. Resends are limited to three per invitation per 15 minutes
-and 20 per client IP per 15 minutes. New invitations are limited to three per
-organization/address per hour and 20 per client IP per hour. Email submission
-uses the existing SMTP configuration and security modes; no invitation email
-is sent if SMTP is unavailable. Organizations have one billing owner and a
-seat limit from their active plan. Team members can see organization billing
-data; only the owner and billing admins can manage it.
+Only the organization owner and billing admins can manage invitations:
+
+- `POST /billing/organization/invites` takes `email` and `role` (`member` by
+  default, or `billing_admin`). An active duplicate is rejected. Once expired,
+  an invitation can be replaced with a new one, including a different role.
+- `GET /billing/organization/invites` returns the latest unaccepted invitation
+  per address, including expiry but no secrets. Use `offset` and `has_more`
+  for pages of 100. Accepted and superseded grants cannot be renewed.
+- `POST /billing/organization/invites/{id}/resend` takes no recipient or role
+  overrides. It rotates the token and starts a fresh seven-day expiry, including
+  for an expired invitation. Earlier copies stop working even if SMTP fails.
+  A concurrent send for the same invitation returns `409`. SMTP runs outside
+  the database transaction under the application's single-worker guard.
+
+Resends are limited to three per invitation and 20 per client IP per 15 minutes.
+Creation is limited to three per organization/address and 20 per client IP per
+hour. A `429` includes `Retry-After`. Both actions require an eligible recipient
+and an available seat. Invitations do not reserve seats: `POST /billing/invites/accept`
+checks capacity and consumes the token atomically with membership creation.
+Team members can see organization billing data; only the owner and billing
+admins can manage it.
 
 Billing, subscription, refund, and team activity appears in the authenticated
-in-app notification list. No billing email or external notification provider
-is configured.
+in-app notification list. Only team invitations trigger email in this workspace.
 
 The public `/pricing.html` page displays only active public plans from
 `GET /billing/plans`. Customer billing data, invoices, team membership, and
@@ -100,5 +112,5 @@ queries.
 ## Synthetic verification
 
 Billing tests use the autouse temporary database fixture, synthetic accounts,
-and signed local payloads. Migration/restore/rollback coverage uses only
+a loopback SMTP sink and signed local payloads. Migration/restore/rollback coverage uses only
 temporary synthetic databases and includes migration to revision 10.

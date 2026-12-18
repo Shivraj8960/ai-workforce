@@ -1,6 +1,7 @@
 """SMTP delivery only. Account secrets never enter URLs sent to the web server."""
 
 import os
+import re
 import smtplib
 import ssl
 from email.message import EmailMessage
@@ -11,37 +12,30 @@ from security import trusted_origin
 
 
 def _send_message(message, recipient):
-    try:
-        host = os.environ["NEX_SMTP_HOST"]
-        mode = os.getenv("NEX_SMTP_SECURITY", "starttls")
-        port = int(os.getenv("NEX_SMTP_PORT", "465" if mode == "tls" else "587"))
-        user, password = os.getenv("NEX_SMTP_USER"), os.getenv("NEX_SMTP_PASSWORD")
-        if not host or bool(user) != bool(password):
-            raise ValueError("Incomplete mail configuration")
-        context = ssl.create_default_context()
-        if mode == "tls":
-            smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=context)
-        elif mode == "starttls":
-            smtp = smtplib.SMTP(host, port, timeout=10)
-        elif (mode == "local" and host in ("localhost", "127.0.0.1", "::1")
-              and os.getenv("NEX_ENV") == "development" and not user):
-            smtp = smtplib.SMTP(host, port, timeout=10)
-        else:
-            raise ValueError("Unsafe mail configuration")
-        with smtp:
-            if mode == "starttls":
-                smtp.starttls(context=context)
-            if user:
-                smtp.login(user, password)
-            # Do not let additional message headers or aliases expand the
-            # SMTP envelope beyond the single address authorized for this mail.
-            refused = smtp.send_message(message, to_addrs=[recipient])
-            if refused:
-                raise smtplib.SMTPRecipientsRefused(refused)
-    except (OSError, ValueError, KeyError, smtplib.SMTPException):
-        # SMTP exception text may contain recipient addresses or message data.
-        return False
-    return True
+    host = os.environ["NEX_SMTP_HOST"]
+    mode = os.getenv("NEX_SMTP_SECURITY", "starttls")
+    port = int(os.getenv("NEX_SMTP_PORT", "465" if mode == "tls" else "587"))
+    user, password = os.getenv("NEX_SMTP_USER"), os.getenv("NEX_SMTP_PASSWORD")
+    if not host or not 1 <= port <= 65535 or bool(user) != bool(password):
+        raise ValueError("Incomplete mail configuration")
+    context = ssl.create_default_context()
+    if mode == "tls":
+        smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=context)
+    elif mode == "starttls":
+        smtp = smtplib.SMTP(host, port, timeout=10)
+    elif (mode == "local" and host in ("localhost", "127.0.0.1", "::1")
+          and os.getenv("NEX_ENV") == "development" and not user):
+        smtp = smtplib.SMTP(host, port, timeout=10)
+    else:
+        raise ValueError("Unsafe mail configuration")
+    with smtp:
+        if mode == "starttls":
+            smtp.starttls(context=context)
+        if user:
+            smtp.login(user, password)
+        # Never infer additional envelope recipients from message headers.
+        refused = smtp.send_message(message, to_addrs=[recipient])
+        return "failed" if refused else "sent"
 
 
 def send_organization_invitation(db, owner, recipient, organization, role, token):
@@ -49,6 +43,10 @@ def send_organization_invitation(db, owner, recipient, organization, role, token
     try:
         origin = trusted_origin(os.environ["NEX_PUBLIC_ORIGIN"])
         role_name = role.replace("_", " ").title()
+        # Organization names are supplied by the sender. Avoid injected
+        # instructions on separate lines and auto-linked third-party sites.
+        if not organization.isprintable() or re.search(r"://|\w\.\w|@", organization):
+            organization = "a team"
         plain = (
             f"You have been invited to join {organization} on NEX AI as "
             f"{role_name}.\n\n"
@@ -102,7 +100,7 @@ def send_organization_invitation(db, owner, recipient, organization, role, token
             """,
             subtype="html",
         )
-        outcome = "sent" if _send_message(message, recipient) else "failed"
+        outcome = _send_message(message, recipient)
     except (OSError, ValueError, KeyError, smtplib.SMTPException):
         # Do not log the exception: provider responses can contain recipient or
         # message data, and invitation messages contain the one-time token.
@@ -116,12 +114,6 @@ def send_organization_invitation(db, owner, recipient, organization, role, token
 def send_link(db, owner, recipient, purpose, token):
     try:
         origin = trusted_origin(os.environ["NEX_PUBLIC_ORIGIN"])
-        host = os.environ["NEX_SMTP_HOST"]
-        mode = os.getenv("NEX_SMTP_SECURITY", "starttls")
-        port = int(os.getenv("NEX_SMTP_PORT", "465" if mode == "tls" else "587"))
-        user, password = os.getenv("NEX_SMTP_USER"), os.getenv("NEX_SMTP_PASSWORD")
-        if not host or bool(user) != bool(password):
-            raise ValueError("Incomplete mail configuration")
         message = EmailMessage()
         message["From"] = os.environ["NEX_SMTP_FROM"]
         message["To"] = recipient
@@ -133,26 +125,9 @@ def send_link(db, owner, recipient, purpose, token):
             f"{origin}/#{purpose}={token}\n\n"
             "If you did not request this, ignore this message."
         )
-        context = ssl.create_default_context()
-        if mode == "tls":
-            smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=context)
-        elif mode == "starttls":
-            smtp = smtplib.SMTP(host, port, timeout=10)
-        elif (mode == "local" and host in ("localhost", "127.0.0.1", "::1")
-              and os.getenv("NEX_ENV") == "development" and not user):
-            smtp = smtplib.SMTP(host, port, timeout=10)
-        else:
-            raise ValueError("Unsafe mail configuration")
-        with smtp:
-            if mode == "starttls":
-                smtp.starttls(context=context)
-            if user:
-                smtp.login(user, password)
-            smtp.send_message(message)
+        outcome = _send_message(message, recipient)
     except (OSError, ValueError, KeyError, smtplib.SMTPException):
         # Exception strings can include the server response or recipient.
         outcome = "failed"
-    else:
-        outcome = "sent"
     with db.transaction() as conn:
         event(conn, f"{purpose}.delivery_{outcome}", owner)

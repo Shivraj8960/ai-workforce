@@ -14,10 +14,11 @@ import secrets
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from threading import Lock
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field, field_validator
 
 import accounts
@@ -31,29 +32,23 @@ _PLAN_SLUG = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 _ENTITLEMENT = re.compile(r"^[a-z][a-z0-9_.-]{0,79}$")
 _INVITE_ID = re.compile(r"^[0-9a-f]{32}$")
 _MAX_CREDITS = 1_000_000_000_000
-_INVITE_DELIVERY_LOCKS = tuple(Lock() for _ in range(64))
+_INVITE_DELIVERY_LOCK = Lock()
+_INVITES_IN_FLIGHT = set()
 
 
-def _invite_delivery_lock(invite_id):
-    # Serialize token rotation through SMTP submission so concurrent resends
-    # cannot deliver an already-invalidated token after a newer one.
-    stripe = int(hashlib.sha256(invite_id.encode("utf-8")).hexdigest()[:8], 16)
-    return _INVITE_DELIVERY_LOCKS[stripe % len(_INVITE_DELIVERY_LOCKS)]
-
-
-def _invite_delivery_result(invite, token, delivery):
-    result = {
-        "id": invite["id"],
-        "email": invite["email"],
-        "role": invite["role"],
-        "expires_at": invite["expires_at"],
-        "delivery_status": delivery,
-    }
-    # SMTP configuration or delivery can fail. Reveal the raw token only to
-    # the authorized manager in this one response as the manual fallback.
-    if delivery != "sent":
-        result["invite_token"] = token
-    return result
+@contextmanager
+def _invite_delivery(invite_id):
+    # Database.exclusive enforces one worker. Reserve before the row becomes
+    # visible and reject overlaps, without tying up writers during SMTP.
+    with _INVITE_DELIVERY_LOCK:
+        if invite_id in _INVITES_IN_FLIGHT:
+            raise HTTPException(409, "An invitation email is already being sent. Try again later.")
+        _INVITES_IN_FLIGHT.add(invite_id)
+    try:
+        yield
+    finally:
+        with _INVITE_DELIVERY_LOCK:
+            _INVITES_IN_FLIGHT.remove(invite_id)
 
 
 class OrganizationCreate(Input):
@@ -194,6 +189,113 @@ def _can_manage_billing(conn, actor_id, owner_id):
 def _require_billing_manager(conn, actor_id, owner_id):
     if not _can_manage_billing(conn, actor_id, owner_id):
         raise HTTPException(403, "Organization billing permission required")
+
+
+def _invite_organization(conn, customer, *, creating=False):
+    organization = _organization(conn, customer["id"])
+    if not organization:
+        if creating:
+            raise HTTPException(409, "Complete organization setup first")
+        raise HTTPException(404, "Organization not found")
+    _require_billing_manager(conn, customer["id"], organization["owner_id"])
+    return organization
+
+
+def _recheck_inviter(conn, customer, expected):
+    accounts.recheck(conn, customer)
+    current = _invite_organization(conn, customer)
+    if current["owner_id"] != expected["owner_id"] or current["id"] != expected["id"]:
+        raise HTTPException(403, "Organization billing permission required")
+    return current
+
+
+def _require_invitable_recipient(conn, email):
+    recipient = conn.execute("""
+        SELECT id,is_active FROM customers WHERE email=? COLLATE NOCASE
+    """, (email,)).fetchone()
+    if recipient and not recipient["is_active"]:
+        raise HTTPException(409, "The invited account is inactive")
+    if recipient and conn.execute("""
+        SELECT 1 FROM organization_members WHERE member_id=?
+    """, (recipient["id"],)).fetchone():
+        raise HTTPException(409, "This account already belongs to an organization")
+
+
+def _require_available_seat(conn, owner_id, organization_id):
+    subscription = conn.execute("""
+        SELECT p.seat_limit FROM billing_subscriptions s
+        JOIN billing_plans p ON p.id=s.plan_id
+        WHERE s.owner_id=? AND s.status IN ('active','trialing','past_due')
+        ORDER BY s.created_at DESC LIMIT 1
+    """, (owner_id,)).fetchone()
+    seat_limit = subscription["seat_limit"] if subscription else 1
+    seats = conn.execute("""
+        SELECT count(*) FROM organization_members
+        WHERE owner_id=? AND organization_id=?
+    """, (owner_id, organization_id)).fetchone()[0]
+    if seats >= seat_limit:
+        raise HTTPException(409, "The organization has reached its seat limit")
+
+
+def _issue_invite(db, customer, organization, invite_id, body, *, previous_hash=None):
+    owner_id, organization_id = organization["owner_id"], organization["id"]
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with db.transaction() as conn:
+        organization = _recheck_inviter(conn, customer, organization)
+        # A new invitation may follow an expired one. Older grants (possibly
+        # for a different role) must never become renewable again.
+        latest = conn.execute("""
+            SELECT id,accepted_at,expires_at,token_hash,role FROM organization_invites
+            WHERE owner_id=? AND organization_id=? AND email=? COLLATE NOCASE
+            ORDER BY created_at DESC,rowid DESC LIMIT 1
+        """, (owner_id, organization_id, body.email)).fetchone()
+        now = int(time.time())
+        expires_at = now + 7 * 86400
+        if previous_hash is not None:
+            if not latest or latest["id"] != invite_id or latest["accepted_at"] is not None:
+                raise HTTPException(404, "Pending invitation not found")
+            if latest["token_hash"] != previous_hash or latest["role"] != body.role:
+                raise HTTPException(409, "Invitation changed. Refresh the invitation list.")
+        elif latest and latest["accepted_at"] is None and latest["expires_at"] > now:
+            raise HTTPException(409, "A pending invitation already exists")
+        _require_invitable_recipient(conn, body.email)
+        _require_available_seat(conn, owner_id, organization_id)
+        if previous_hash is None:
+            conn.execute("""
+                INSERT INTO organization_invites(
+                    id,owner_id,organization_id,email,role,token_hash,expires_at
+                ) VALUES(?,?,?,?,?,?,?)
+            """, (invite_id, owner_id, organization_id, body.email, body.role, token_hash, expires_at))
+        else:
+            changed = conn.execute("""
+                UPDATE organization_invites SET token_hash=?,expires_at=?
+                WHERE id=? AND owner_id=? AND organization_id=?
+                  AND accepted_at IS NULL AND token_hash=?
+            """, (token_hash, expires_at, invite_id, owner_id, organization_id, previous_hash)).rowcount
+            if changed != 1:
+                raise HTTPException(409, "Invitation changed. Refresh the invitation list.")
+
+    delivery = send_organization_invitation(
+        db, owner_id, body.email, organization["name"], body.role, token,
+    )
+    result = {
+        "id": invite_id, "email": body.email, "role": body.role,
+        "expires_at": expires_at, "delivery_status": delivery,
+    }
+    if delivery == "failed":
+        # The session or billing role may have been revoked while SMTP was
+        # in progress. Only release a still-current fallback to a manager.
+        with db.transaction() as conn:
+            _recheck_inviter(conn, customer, organization)
+            if not conn.execute("""
+                SELECT 1 FROM organization_invites
+                WHERE id=? AND owner_id=? AND organization_id=? AND token_hash=?
+                  AND accepted_at IS NULL AND expires_at>unixepoch()
+            """, (invite_id, owner_id, organization_id, token_hash)).fetchone():
+                raise HTTPException(409, "Invitation is no longer pending")
+            result["invite_token"] = token
+    return result
 
 
 def _plan(conn, plan_id):
@@ -851,156 +953,75 @@ def router(database, current_customer):
     @api.post("/billing/organization/invites", status_code=201)
     def create_invite(body: Invite, request: Request, customer=current):
         db = database()
-        invite_id = uuid.uuid4().hex
-        with db.transaction() as conn:
-            accounts.recheck(conn, customer)
-            organization = _organization(conn, customer["id"])
-            if not organization:
-                raise HTTPException(409, "Complete organization setup first")
-            _require_billing_manager(conn, customer["id"], organization["owner_id"])
-            owner_id = organization["owner_id"]
-            organization_id = organization["id"]
-
+        with db.read() as conn:
+            organization = _invite_organization(conn, customer, creating=True)
         limit_auth(
             db, request, "organization_invite_create",
-            f"{owner_id}:{organization_id}:{body.email}",
+            f"{organization['owner_id']}:{organization['id']}:{body.email}",
             per_identity=3, per_ip=20, window=3600,
         )
-        token = secrets.token_urlsafe(32)
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        now = int(time.time())
-        expires_at = now + 604800
-        with db.transaction() as conn:
-            accounts.recheck(conn, customer)
-            organization = _organization(conn, customer["id"])
-            if not organization:
-                raise HTTPException(409, "Complete organization setup first")
-            _require_billing_manager(conn, customer["id"], organization["owner_id"])
-            recipient = conn.execute("""
-                SELECT id,is_active FROM customers WHERE email=? COLLATE NOCASE
-            """, (body.email,)).fetchone()
-            if recipient and not recipient["is_active"]:
-                raise HTTPException(409, "The invited account is inactive")
-            if recipient and conn.execute("""
-                SELECT 1 FROM organization_members WHERE member_id=?
-            """, (recipient["id"],)).fetchone():
-                raise HTTPException(409, "This account already belongs to an organization")
-            pending = conn.execute("""
-                SELECT 1 FROM organization_invites
-                WHERE owner_id=? AND organization_id=? AND email=? COLLATE NOCASE
-                  AND accepted_at IS NULL
-            """, (organization["owner_id"], organization["id"], body.email)).fetchone()
-            if pending:
-                raise HTTPException(409, "A pending invitation already exists")
-            conn.execute("""
-                INSERT INTO organization_invites(
-                    id,owner_id,organization_id,email,role,token_hash,expires_at
-                ) VALUES(?,?,?,?,?,?,?)
-            """, (
-                invite_id, organization["owner_id"], organization["id"], body.email,
-                body.role, token_hash, expires_at,
-            ))
-            invite = {
-                "id": invite_id, "email": body.email, "role": body.role,
-                "expires_at": expires_at,
-            }
-            organization_name = organization["name"]
-
-        with _invite_delivery_lock(invite_id):
-            delivery = send_organization_invitation(
-                db, owner_id, invite["email"], organization_name, invite["role"], token,
-            )
-        return _invite_delivery_result(invite, token, delivery)
+        invite_id = uuid.uuid4().hex
+        with _invite_delivery(invite_id):
+            return _issue_invite(db, customer, organization, invite_id, body)
 
     @api.get("/billing/organization/invites")
-    def organization_invites(customer=current):
+    def organization_invites(customer=current, offset: int = Query(default=0, ge=0, le=2147483647)):
         with database().read() as conn:
-            organization = _organization(conn, customer["id"])
-            if not organization:
-                raise HTTPException(404, "Organization not found")
-            _require_billing_manager(conn, customer["id"], organization["owner_id"])
+            organization = _invite_organization(conn, customer)
             rows = conn.execute("""
                 SELECT id,email,role,expires_at,created_at
-                FROM organization_invites
-                WHERE owner_id=? AND organization_id=? AND accepted_at IS NULL
-                ORDER BY created_at DESC,id DESC LIMIT 100
-            """, (organization["owner_id"], organization["id"])).fetchall()
+                FROM (
+                    SELECT id,email,role,expires_at,created_at,accepted_at,
+                           row_number() OVER (
+                               PARTITION BY email COLLATE NOCASE ORDER BY created_at DESC,rowid DESC
+                           ) AS recency
+                    FROM organization_invites WHERE owner_id=? AND organization_id=?
+                )
+                WHERE recency=1 AND accepted_at IS NULL
+                ORDER BY created_at DESC,id DESC LIMIT 101 OFFSET ?
+            """, (organization["owner_id"], organization["id"], offset)).fetchall()
             now = int(time.time())
             return {
                 "invites": [
                     {**dict(row), "expired": row["expires_at"] <= now}
-                    for row in rows
+                    for row in rows[:100]
                 ],
+                "has_more": len(rows) > 100,
             }
 
     @api.post("/billing/organization/invites/{invite_id}/resend")
-    def resend_invite(invite_id: str, request: Request, customer=current):
+    def resend_invite(invite_id: str, request: Request, body: Input | None = None, customer=current):
         if not _INVITE_ID.fullmatch(invite_id):
             raise HTTPException(404, "Pending invitation not found")
         db = database()
-        with _invite_delivery_lock(invite_id):
-            with db.transaction() as conn:
-                accounts.recheck(conn, customer)
-                organization = _organization(conn, customer["id"])
-                if not organization:
-                    raise HTTPException(404, "Organization not found")
-                _require_billing_manager(conn, customer["id"], organization["owner_id"])
-                existing = conn.execute("""
-                    SELECT email,role FROM organization_invites
-                    WHERE id=? AND owner_id=? AND organization_id=?
-                      AND accepted_at IS NULL
-                """, (invite_id, organization["owner_id"], organization["id"])).fetchone()
-                if not existing:
-                    raise HTTPException(404, "Pending invitation not found")
-
+        with db.read() as conn:
+            organization = _invite_organization(conn, customer)
+            existing = conn.execute("""
+                SELECT email,role,token_hash FROM organization_invites
+                WHERE id=? AND owner_id=? AND organization_id=? AND accepted_at IS NULL
+            """, (invite_id, organization["owner_id"], organization["id"])).fetchone()
+            if not existing:
+                raise HTTPException(404, "Pending invitation not found")
+        # No caller-supplied recipient or role, even on a legacy invitation.
+        try:
+            invite = Invite(email=existing["email"], role=existing["role"])
+        except ValueError:
+            raise HTTPException(409, "Invalid invitation address or role") from None
+        with _invite_delivery(invite_id):
             limit_auth(
                 db, request, "organization_invite_resend",
                 f"{organization['owner_id']}:{invite_id}",
                 per_identity=3, per_ip=20, window=900,
             )
-            token = secrets.token_urlsafe(32)
-            now = int(time.time())
-            expires_at = now + 604800
-            with db.transaction() as conn:
-                accounts.recheck(conn, customer)
-                organization = _organization(conn, customer["id"])
-                if not organization:
-                    raise HTTPException(404, "Organization not found")
-                _require_billing_manager(conn, customer["id"], organization["owner_id"])
-                invite_row = conn.execute("""
-                    SELECT email,role FROM organization_invites
-                    WHERE id=? AND owner_id=? AND organization_id=?
-                      AND accepted_at IS NULL
-                """, (invite_id, organization["owner_id"], organization["id"])).fetchone()
-                if not invite_row:
-                    raise HTTPException(404, "Pending invitation not found")
-                changed = conn.execute("""
-                    UPDATE organization_invites SET token_hash=?,expires_at=?
-                    WHERE id=? AND owner_id=? AND organization_id=?
-                      AND accepted_at IS NULL
-                """, (
-                    hashlib.sha256(token.encode("utf-8")).hexdigest(), expires_at,
-                    invite_id, organization["owner_id"], organization["id"],
-                )).rowcount
-                if changed != 1:
-                    raise HTTPException(409, "Invitation is no longer pending")
-                invite = {
-                    "id": invite_id, "email": invite_row["email"],
-                    "role": invite_row["role"], "expires_at": expires_at,
-                }
-                organization_name = organization["name"]
-
-            delivery = send_organization_invitation(
-                db, organization["owner_id"], invite["email"], organization_name,
-                invite["role"], token,
+            return _issue_invite(
+                db, customer, organization, invite_id, invite, previous_hash=existing["token_hash"],
             )
-            return _invite_delivery_result(invite, token, delivery)
 
     @api.post("/billing/invites/accept")
     def accept_invite(body: AcceptInvite, customer=current):
         token_hash = hashlib.sha256(body.token.encode("utf-8")).hexdigest()
         with database().transaction() as conn:
-            accounts.recheck(conn, customer)
+            customer = accounts.recheck(conn, customer)
             if conn.execute("""
                 SELECT 1 FROM organization_members WHERE member_id=?
             """, (customer["id"],)).fetchone():
@@ -1014,29 +1035,22 @@ def router(database, current_customer):
             """, (token_hash, customer["email"])).fetchone()
             if not invite:
                 raise HTTPException(404, "Invitation not found or expired")
-            subscription = conn.execute("""
-                SELECT p.seat_limit FROM billing_subscriptions s
-                JOIN billing_plans p ON p.id=s.plan_id
-                WHERE s.owner_id=? AND s.status IN ('active','trialing','past_due')
-                ORDER BY s.created_at DESC LIMIT 1
-            """, (invite["owner_id"],)).fetchone()
-            seat_limit = subscription["seat_limit"] if subscription else 1
-            seats = conn.execute("""
-                SELECT count(*) FROM organization_members
-                WHERE owner_id=? AND organization_id=?
-            """, (invite["owner_id"], invite["organization_id"])).fetchone()[0]
-            if seats >= seat_limit:
-                raise HTTPException(409, "The organization has reached its seat limit")
+            _require_available_seat(conn, invite["owner_id"], invite["organization_id"])
+            consumed = conn.execute("""
+                UPDATE organization_invites SET accepted_at=unixepoch(),accepted_by=?
+                WHERE id=? AND owner_id=? AND organization_id=? AND token_hash=?
+                  AND accepted_at IS NULL AND expires_at>unixepoch()
+            """, (
+                customer["id"], invite["id"], invite["owner_id"], invite["organization_id"], token_hash,
+            )).rowcount
+            if consumed != 1:
+                raise HTTPException(404, "Invitation not found or expired")
             conn.execute("""
                 INSERT INTO organization_members(owner_id,organization_id,member_id,role)
                 VALUES(?,?,?,?)
             """, (
                 invite["owner_id"], invite["organization_id"], customer["id"], invite["role"],
             ))
-            conn.execute("""
-                UPDATE organization_invites SET accepted_at=unixepoch(),accepted_by=?
-                WHERE id=? AND accepted_at IS NULL
-            """, (customer["id"], invite["id"]))
             _create_notification(
                 conn, invite["owner_id"], "organization.member_joined",
                 "Team member joined", f"{customer['email']} joined {invite['name']}.",
