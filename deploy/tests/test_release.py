@@ -44,6 +44,16 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest"):
             release.unpack(archive, release.digest(archive))
 
+    def test_browser_pin_ignores_only_path_registration(self):
+        browser = release.BROWSERS + "chromium-1255/chrome-linux64/chrome"
+        files = {browser: "original", release.BROWSERS + ".links/installed": "/one"}
+        pinned = release.browser_digest(files)
+        files[release.BROWSERS + ".links/installed"] = "/two"
+        self.assertEqual(release.browser_digest(files), pinned)
+        files[browser] = "tampered"
+        self.assertNotEqual(release.browser_digest(files), pinned)
+        self.assertNotEqual(release.browser_digest({}), pinned)
+
     def test_two_way_switch_failed_readiness_and_stale_operator(self):
         old, new = "a" * 40, "b" * 40
         root = self.root

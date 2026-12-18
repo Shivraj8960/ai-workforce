@@ -44,6 +44,10 @@ def request(conn, path, email, token):
             return "missing agents"
         if path == "/files" and body["files"] != []:
             return "unexpected files"
+        if path == "/billing/plans" and not body["plans"]:
+            return "empty plan catalog"
+        if path == "/health" and body != {"status": "healthy"}:
+            return "unhealthy"
         return "ok"
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
         conn.close()
@@ -133,6 +137,9 @@ def run(home, rounds):
         "NEX_BILLING_PROVIDER": "disabled", "NEX_BILLING_LIVE_ENABLED": "false",
     }
     with socket.socket() as listener:
+        # Uvicorn's --fd path wraps even TCP sockets as AF_UNIX, so asyncio
+        # misses the TCP_NODELAY it normally sets for --host 127.0.0.1.
+        listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         fd = listener.fileno()
@@ -141,6 +148,9 @@ def run(home, rounds):
             "--workers", "1", "--no-access-log", "--log-level", "warning",
         ], env=env, cwd=BACKEND, pass_fds=(fd,))
     try:
+        # Bound only the worker, not the clients. CPU affinity approximates
+        # the service's two-core budget, without requiring privileged cgroups.
+        os.sched_setaffinity(proc.pid, sorted(os.sched_getaffinity(0))[:2])
         for _ in range(200):
             if proc.poll() is not None:
                 raise RuntimeError("Worker exited")
@@ -170,6 +180,7 @@ if __name__ == "__main__":
         parser.error("Specify between 1 and 200 rounds per client")
     with tempfile.TemporaryDirectory() as home:
         report = run(home, args.rounds)
-    print(json.dumps({"routes": ROUTES, "results": report}, indent=2))
+    print(json.dumps({"routes": ROUTES, "worker_cpus": min(2, len(os.sched_getaffinity(0))),
+                      "results": report}, indent=2))
     if any(result["errors"] for result in report):
         raise SystemExit(1)

@@ -24,6 +24,10 @@ import uuid
 PROJECT = Path(__file__).resolve().parents[1]
 PRODUCTION = Path("/opt/nex-ai")
 LOCK = "backend/requirements.lock"
+# Playwright 1.65.2 downloads Chromium and headless shell 1255 and FFmpeg
+# 1013 outside pip. Pin their unpacked Linux x86_64 files independently.
+BROWSERS = "backend/venv/lib/python3.13/site-packages/playwright/driver/package/.local-browsers/"
+BROWSER_SHA256 = "55c77d1b8892ab9927bb6bee8fd392767fc9cd6b158eb4cbb00db5683a6e7060"
 REQUIRED = {"backend/main.py", LOCK, "frontend/index.html", "frontend/app.js",
             "deploy/nginx/nex-ai.conf", "deploy/systemd/nex-ai.service"}
 
@@ -152,6 +156,14 @@ def inventory(directory):
     return result
 
 
+def browser_digest(files):
+    # Only the installer registration in .links depends on the absolute
+    # release path. It is still checked by the per-installation inventory.
+    tree = {name.removeprefix(BROWSERS): value for name, value in files.items()
+            if name.startswith(BROWSERS) and not name.startswith(BROWSERS + ".links/")}
+    return hashlib.sha256(json.dumps(tree, sort_keys=True).encode()).hexdigest()
+
+
 def install(root, archive, expected, wheels, chromium):
     check_runtime()
     commit, files = unpack(archive, expected)
@@ -179,8 +191,11 @@ def install(root, archive, expected, wheels, chromium):
         subprocess.run([*pip, "check"], check=True, env=env)
         if chromium:
             subprocess.run([*python, "playwright", "install", "chromium"], check=True, env=env)
+        installed = inventory(directory)
+        if chromium and browser_digest(installed) != BROWSER_SHA256:
+            raise ValueError("Playwright browser download checksum mismatch")
         receipt = directory / ".installed.json"
-        receipt.write_text(json.dumps({"archive": expected, "files": inventory(directory)},
+        receipt.write_text(json.dumps({"archive": expected, "files": installed},
                                       sort_keys=True))
         receipt.chmod(0o444)
         directory.chmod(0o755)
