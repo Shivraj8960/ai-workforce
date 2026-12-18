@@ -91,7 +91,15 @@ jobs:
         run: |
           python -m pip check
           python - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+          import re
           import sqlite3
+          pins = re.findall(r"(?m)^([\w.-]+)==(\S+)", Path("backend/requirements.lock").read_text())
+          drift = [package for package, pin in pins if version(package) != pin]
+          if not pins or drift:
+              raise SystemExit(f"Runtime lock mismatch: {drift}")
+          print(f"Verified {len(pins)} locked runtime packages")
           print(f"SQLite {sqlite3.sqlite_version}")
           sqlite3.connect(":memory:").execute("SELECT unixepoch()").fetchone()
           PY
@@ -113,6 +121,7 @@ jobs:
           for file in frontend/*.js; do node --check "$file"; done
       - name: Dependency vulnerability audit
         run: |
+          python -m pip_audit --require-hashes -r backend/requirements.lock
           python -m pip_audit -r backend/requirements-test.txt -r local_agent/requirements.txt
       - name: Upload synthetic regression artifacts
         if: always()

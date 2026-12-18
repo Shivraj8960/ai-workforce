@@ -1,9 +1,13 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
+import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +51,48 @@ class OperationsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             operations.notify(self.config, unit)
         self.assertEqual(connection.request.call_count, 2)
+
+    def test_loopback_alert_requires_a_trusted_certificate_and_bearer(self):
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", key, "-out", cert, "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=IP:127.0.0.1",
+        ], check=True, capture_output=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        received = []
+        token = secrets.token_hex(32)
+
+        class Receiver(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != "/notify" or self.headers["Authorization"] != "Bearer " + token:
+                    self.send_error(403)
+                    return
+                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            self.config.write_text(json.dumps({
+                "enabled": True, "url": f"https://127.0.0.1:{server.server_port}/notify",
+                "token": token,
+            }))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(ssl.SSLCertVerificationError):
+                    operations.notify(self.config, "nex-ai-backup.service")
+                with patch.dict(os.environ, SSL_CERT_FILE=str(cert)):
+                    self.assertTrue(operations.notify(self.config, "nex-ai-backup.service"))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+        self.assertEqual(received, [{"event": "service_failure", "unit": "nex-ai-backup.service"}])
 
     def test_backup_configuration_fails_closed(self):
         settings = {"enabled": True, "repository": "s3:https://s3.example.org/bucket/nex",

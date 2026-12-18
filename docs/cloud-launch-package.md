@@ -40,8 +40,8 @@ before approval. AI usage needs its own provider quota and spend cap.
 The systemd template currently sets `CPUQuota=200%`, `MemoryHigh=2G`,
 `MemoryMax=3G`, `TasksMax=256`, and `LimitNOFILE=8192`. Keep at least 8 GiB
 initially so the OS, Nginx, SQLite, backups, and monitoring have headroom. The
-above staging concurrency result is only two synthetic clients; perform a
-representative, approved load and soak test before setting customer capacity.
+two-browser staging smoke and the [API benchmark](#isolated-checks) exercise
+different workloads. Run a representative soak before setting customer capacity.
 
 ## Network and firewall
 
@@ -93,9 +93,13 @@ from the intended push; a pull-request build can have a synthetic merge ID.
 For an offline Python install, use the exact lock from that release and
 `python3.13 -m pip download --only-binary=:all: --require-hashes -r backend/requirements.lock -d "$OUT/wheels"`
 on a matching host. Supply `--wheels /srv/incoming/wheels` to `install`.
-Playwright's Chromium revision is determined by the locked package and is
-downloaded separately; permit the Playwright CDN and redirect destinations
-during provisioning. The installation inventory covers the browser binaries.
+Playwright downloads Chromium separately; permit its CDN and redirect
+destinations during provisioning. The installer checks the unpacked browser,
+headless shell and FFmpeg files against `BROWSER_SHA256` before sealing the
+release. When upgrading Playwright, independently verify the new binaries and
+review the tree hash change alongside the lock. `browser_digest()` excludes
+only the path-dependent `.links` registration from the portable hash; the
+local installation inventory also covers that registration.
 
 ## 2. Approved clean Ubuntu 24.04 LTS amd64 host
 
@@ -238,6 +242,11 @@ logs and any external log forwarding for sensitive data and apply the approved
 retention policy.
 
 Health runs once a minute, backups daily at 02:15 UTC plus up to 15 minutes.
+The running app keeps a query-only SQLite connection open without a read
+transaction. This keeps the WAL and shared-memory files available to the
+read-only health and backup services between requests. Take the online
+backup **before** stopping the app; do not relax filesystem permissions or
+use `immutable=1` on a live database.
 Defaults are a critical journal entry and local snapshots. External delivery
 requires separate root-owned `0600` JSON files in `/etc/nex-ai` from the
 secret manager and the matching drop-ins. Keep them out of the app environment.
@@ -364,9 +373,27 @@ NEX_RELEASE_ARTIFACT_DIR="$LAB" "$C/backend/venv/bin/python" -B "$C/backend/veri
 ```
 
 The benchmark targets only its own loopback subprocess. It uses eight synthetic
-accounts and a mixed five-route request cycle at 1, 4 and 8 clients. CPU is
-worker user+system time as a percentage of one core. Sampled peak worker RSS
-excludes load generation, registration, Nginx, TLS and external providers.
+accounts and a mixed five-route request cycle at 1, 4 and 8 clients. The worker
+uses at most two CPUs via Linux affinity, an approximation of the service quota.
+CPU is worker user+system time as a percentage of one core. RSS is sampled
+every 10 ms during the measured requests. The measurements exclude registration,
+the load generator's resource usage, Nginx, TLS and external providers.
+
+### Measured reference
+
+On 2026-12-18, the isolated installed revision `63776ee` (CPython 3.13.18,
+SQLite 3.55.0, two logical CPUs) completed 40 rounds per client across
+`/auth/me`, `/agents`, `/files`, `/billing/plans` and `/health`:
+
+| Clients | Requests | Requests/s | p50 / p95 / p99 (ms) | CPU | Peak sampled RSS | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 200 | 236.34 | 3.40 / 6.62 / 14.16 | 108.72% | 88.53 MiB | 0 |
+| 4 | 800 | 192.57 | 19.83 / 40.89 / 46.82 | 192.81% | 92.71 MiB | 0 |
+| 8 | 1,600 | 191.26 | 39.20 / 79.20 / 89.88 | 195.56% | 98.24 MiB | 0 |
+
+At four clients the worker already used nearly two cores. Doubling the
+client count roughly doubled p95 latency with no throughput gain. These
+short synthetic measurements do not establish a customer capacity target.
 
 ## Approval gates and unresolved decisions
 
