@@ -20,7 +20,7 @@ jobs:
       - name: Install isolated release check tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y apparmor apparmor-utils python3-venv restic shellcheck
+          sudo apt-get install -y acl apparmor apparmor-utils python3-venv restic shellcheck
       - name: Verify release, encrypted recovery and sandbox on Noble
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

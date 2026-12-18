@@ -23,6 +23,21 @@ class OperationsTests(unittest.TestCase):
         self.config = self.root / "configuration.json"
         self.config.touch(mode=0o600)
 
+    def test_systemd_credential_acl_is_not_an_ordinary_group_grant(self):
+        self.config.write_text('{"enabled":false}')
+        self.config.chmod(0o440)
+        with self.assertRaises(PermissionError):
+            operations.private_json(self.config)
+        self.config.chmod(0o400)
+        subprocess.run(["setfacl", "-m", f"u:{os.geteuid()}:r", self.config], check=True)
+        self.assertEqual(operations.private_json(self.config), {"enabled": False})
+        for extra in ("g::r", f"g:{os.getegid()}:r", f"u:{os.geteuid()+1}:r"):
+            subprocess.run(["setfacl", "-m", extra, self.config], check=True)
+            with self.assertRaises(PermissionError):
+                operations.private_json(self.config)
+            subprocess.run(["setfacl", "--set", f"u::r,u:{os.geteuid()}:r,g::-,o::-", self.config],
+                           check=True)
+
     @patch("deploy.operations.http.client.HTTPSConnection")
     def test_strict_opt_in_and_bounded_alert_payload(self, transport):
         settings = {"enabled": False, "url": "https://alerts.invalid/receive",

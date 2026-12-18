@@ -8,15 +8,40 @@ from pathlib import Path
 import re
 import ssl
 import stat
+import struct
 from urllib.parse import urlsplit
+
+
+def _service_reader_acl(fd):
+    # On Linux, systemd LoadCredential can set a named-user ACL on a 0400
+    # file. stat then reports 0440: the group bits represent the ACL mask,
+    # not the owning group's access. Accept only this exact set of readers.
+    try:
+        acl = os.getxattr(fd, "system.posix_acl_access")
+    except OSError:
+        return False
+    if len(acl) != 44 or int.from_bytes(acl[:4], "little") != 2:
+        return False
+    # linux/posix_acl_xattr.h: tag, permissions, uid/gid (or undefined).
+    undefined = 0xFFFFFFFF
+    return list(struct.iter_unpack("<HHI", acl[4:])) == [
+        (0x01, 4, undefined),     # owner: read
+        (0x02, 4, os.geteuid()), # named service user: read
+        (0x04, 0, undefined),     # owning group: none
+        (0x10, 4, undefined),     # mask: read
+        (0x20, 0, undefined),     # other: none
+    ]
 
 
 def private_json(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+        if (not stat.S_ISREG(info.st_mode)
                 or info.st_uid not in {0, os.geteuid()} or info.st_size > 16384):
+            raise PermissionError("Private configuration required")
+        mode = stat.S_IMODE(info.st_mode)
+        if mode not in (0o400, 0o600) and not (mode == 0o440 and _service_reader_acl(fd)):
             raise PermissionError("Private configuration required")
         return json.load(stream)
 
