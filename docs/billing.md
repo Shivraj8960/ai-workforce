@@ -62,13 +62,31 @@ responses and synthetic test keys.
 
 Billing onboarding creates a personal organization and its owner membership.
 Invitations are email-bound, expire after seven days, and persist only a
-SHA-256 token hash. The raw invite token is returned once to the authorized
-inviter to share securely; no invitation email is sent. An invited customer
-signs in with the matching email address and enters the token in the Billing &
-Team “Join a team” form. The token is cleared from the form after submission
-and is not stored in browser storage or placed in a URL. Organizations have one
-billing owner and a seat limit from their active plan. Team members can see
-organization billing data; only the owner and billing admins can manage it.
+SHA-256 token hash. The existing SMTP mailer sends a plain-text and HTML
+invitation only to the normalized invited address. The message explains how to
+sign in with that address, open Billing & Team, and enter the one-time token.
+The token is in the email body, never a URL, and invitation delivery outcomes
+are recorded without tokens or recipient addresses.
+
+An invited customer signs in with the matching email address and enters the
+token in the Billing & Team “Join a team” form. The token is sent in the
+authenticated request body, cleared from the form after submission, and is not
+placed in browser storage, analytics, or a URL. On successful SMTP acceptance,
+the raw token is not returned to the inviter. If delivery cannot be confirmed,
+the authorized inviter receives the token once in the response for secure
+manual sharing. The UI clearly distinguishes that fallback from an email
+accepted by the SMTP server.
+
+Owners and billing admins can list pending invitations and resend them. A
+resend rotates the token hash and renews its seven-day expiry, invalidating the
+previous token before mail submission; expired pending invitations can be
+renewed this way. Resends are limited to three per invitation per 15 minutes
+and 20 per client IP per 15 minutes. New invitations are limited to three per
+organization/address per hour and 20 per client IP per hour. Email submission
+uses the existing SMTP configuration and security modes; no invitation email
+is sent if SMTP is unavailable. Organizations have one billing owner and a
+seat limit from their active plan. Team members can see organization billing
+data; only the owner and billing admins can manage it.
 
 Billing, subscription, refund, and team activity appears in the authenticated
 in-app notification list. No billing email or external notification provider

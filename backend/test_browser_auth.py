@@ -1,8 +1,10 @@
 """Exercise the shipped HTML/JS against the real API and a loopback SMTP sink."""
 
 import base64
+import html
 import json
 import os
+import re
 import secrets
 import socket
 import threading
@@ -144,7 +146,7 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         browser.close()
 
 
-def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin):
+def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin, inbox):
     owner_password = secrets.token_urlsafe(18)
     member_password = secrets.token_urlsafe(18)
     with main.database().transaction() as conn:
@@ -163,7 +165,9 @@ def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin):
         page = browser.new_page()
         page.set_default_timeout(8000)
         errors = []
+        request_urls = []
         page.on("pageerror", lambda error: errors.append(error.name))
+        page.on("request", lambda request: request_urls.append(request.url))
 
         def sign_in(email, password):
             page.locator("#loginEmail").fill(email)
@@ -187,7 +191,45 @@ def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin):
         ) as invite_response:
             invite_form.locator("button").click()
         assert invite_response.value.status == 201
-        invite_token = invite_response.value.json()["invite_token"]
+        invite_result = invite_response.value.json()
+        assert invite_result["delivery_status"] == "sent"
+        assert "invite_token" not in invite_result
+        expect(page.locator("#billingInviteMessage")).to_contain_text(
+            "mail server accepted the invitation",
+        )
+        email, recipients = inbox.deliveries.get(timeout=5)
+        assert recipients == ("invite-member@test.invalid",)
+        assert email["To"] == "invite-member@test.invalid"
+        plain = email.get_body(preferencelist=("plain",)).get_content()
+        html_body = email.get_body(preferencelist=("html",)).get_content()
+        token_match = re.search(r"<code\b[^>]*>([^<]+)</code>", html_body, re.IGNORECASE)
+        assert token_match
+        invite_token = html.unescape(token_match.group(1))
+        assert invite_token and invite_token not in email["Subject"]
+        assert invite_token not in browser_origin
+        assert invite_token not in page.url
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        expect(page.locator("#billingInvites")).to_contain_text("invite-member@test.invalid")
+        with page.expect_response(
+            lambda response: response.url.endswith(
+                f"/billing/organization/invites/{invite_result['id']}/resend",
+            ) and response.request.method == "POST"
+        ) as resend_response:
+            page.locator("#billingInvites [data-resend-invite]").click()
+        assert resend_response.value.status == 200
+        assert resend_response.value.json()["delivery_status"] == "sent"
+        assert "invite_token" not in resend_response.value.json()
+        expect(page.locator("#billingInviteMessage")).to_contain_text(
+            "mail server accepted the updated invitation",
+        )
+        resent_email, resent_recipients = inbox.deliveries.get(timeout=5)
+        assert resent_recipients == ("invite-member@test.invalid",)
+        resent_html = resent_email.get_body(preferencelist=("html",)).get_content()
+        resent_match = re.search(r"<code\b[^>]*>([^<]+)</code>", resent_html, re.IGNORECASE)
+        assert resent_match
+        resent_token = html.unescape(resent_match.group(1))
+        assert resent_token != invite_token
+        invite_token = resent_token
 
         page.locator("#logoutButton").click()
         expect(page.locator("#loginForm")).to_be_visible()
@@ -208,6 +250,7 @@ def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin):
             accept_form.locator("button").click()
         assert accept_response.value.status == 200
         assert invite_token not in accept_response.value.url
+        assert all(invite_token not in url for url in request_urls)
         expect(page.locator("#billingMessage")).to_have_text("Team invitation accepted.")
         expect(page.locator("#billingMembers")).to_contain_text("invite-member@test.invalid")
         assert token_element.evaluate("(element) => element.value") == ""

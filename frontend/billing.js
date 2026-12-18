@@ -122,9 +122,12 @@ async function renderBilling() {
                         <label>Invite by email<input name="email" type="email" maxlength="254" required></label>
                         <label>Role<select name="role"><option value="member">Member</option>
                             <option value="billing_admin">Billing admin</option></select></label>
-                        <button type="submit">Create invite</button>
-                    </form><p class="task-meta">Invitations are not emailed. Share the returned one-time token securely.</p>
+                        <button type="submit">Send invitation</button>
+                    </form><p class="task-meta">The invite is emailed to the invited address. Resending rotates the token and invalidates earlier copies.</p>
                     <p id="billingInviteMessage" class="feedback" role="status"></p>` : ""}
+                    ${overview.can_manage_billing ? `<div id="billingInvites">
+                        <p class="task-meta">Loading pending invitations…</p>
+                    </div>` : ""}
                 </section>` : ""}
                 ${overview.is_platform_admin ? `<section class="card billing-section">
                     <div class="card-header"><div><h2>Platform billing controls</h2>
@@ -143,7 +146,10 @@ async function renderBilling() {
                 </section>` : ""}`;
             message.textContent = "";
             bindPlanActions(overview, load);
-            if (organization) await loadMembers();
+            if (organization) {
+                await loadMembers();
+                if (overview.can_manage_billing) await loadInvites();
+            }
             bindOnboarding();
             bindAcceptInvite(load);
             bindInvites();
@@ -181,6 +187,85 @@ async function renderBilling() {
         } catch (error) {
             holder.textContent = error.message || "Organization members are unavailable.";
         }
+    }
+
+    async function loadInvites() {
+        const holder = document.getElementById("billingInvites");
+        if (!holder) return;
+        try {
+            const { invites = [] } = await api("/billing/organization/invites");
+            if (!holder.isConnected) return;
+            holder.innerHTML = invites.length ? invites.map(invite => {
+                const expiration = new Date(Number(invite.expires_at) * 1000).toLocaleDateString();
+                const status = invite.expired
+                    ? "Expired · resend to issue a fresh invitation"
+                    : `Expires ${expiration}`;
+                return `<div class="billing-member">
+                    <div><strong>${escapeHtml(invite.email)}</strong>
+                        <div class="task-meta">${escapeHtml(invite.role.replaceAll("_", " "))} · ${status}</div></div>
+                    <button type="button" class="wf-secondary" data-resend-invite="${escapeHtml(invite.id)}">
+                        Resend email</button>
+                </div>`;
+            }).join("") : '<p class="task-meta">No pending invitations.</p>';
+            holder.querySelectorAll("[data-resend-invite]").forEach(button => {
+                button.addEventListener("click", async () => {
+                    const output = document.getElementById("billingInviteMessage");
+                    const inviteId = button.dataset.resendInvite;
+                    button.disabled = true;
+                    output.textContent = "Sending a fresh invitation…";
+                    try {
+                        const result = await api(
+                            `/billing/organization/invites/${encodeURIComponent(inviteId)}/resend`,
+                            { method: "POST" },
+                        );
+                        output.textContent = invitationDeliveryMessage(result, true);
+                        await loadInvites();
+                    } catch (error) {
+                        output.textContent = invitationErrorMessage(error, true);
+                    } finally {
+                        if (button.isConnected) button.disabled = false;
+                    }
+                });
+            });
+        } catch {
+            holder.textContent = "Pending invitations are unavailable. Refresh the page and try again.";
+        }
+    }
+
+    function invitationDeliveryMessage(result, resent) {
+        const email = result.email || "the invited address";
+        if (result.delivery_status === "sent") {
+            return `The mail server accepted the ${resent ? "updated " : ""}invitation for ${email}. ` +
+                "Ask the recipient to check that address, including its spam folder.";
+        }
+        const token = result.invite_token;
+        delete result.invite_token;
+        if (token) {
+            return `Email delivery could not be confirmed for ${email}. Securely share this one-time ` +
+                `token with that address only: ${token}. Resending rotates the token and invalidates this one.`;
+        }
+        return `Email delivery could not be confirmed for ${email}. Use Resend email to try again.`;
+    }
+
+    function invitationErrorMessage(error, resent) {
+        if (error.status === 429) {
+            return `Invitation email limit reached. Wait before trying to ${resent ? "resend" : "invite"} again.`;
+        }
+        if (error.status === 403) {
+            return "Only organization owners and billing admins can send invitation emails.";
+        }
+        if (error.status === 404 && resent) {
+            return "This invitation is no longer pending. Refresh the page and check the invitation list.";
+        }
+        if (error.status === 409 && !resent && /pending invitation/i.test(error.message || "")) {
+            return "An invitation already exists for this address. Use Resend email in the pending list.";
+        }
+        if (error.status === 409 && resent) {
+            return "The invitation changed while resending. Refresh the page and try again if it is still pending.";
+        }
+        return error.message || (resent
+            ? "Invitation could not be resent. Check your connection and try again."
+            : "Invitation could not be created. Check the address and try again.");
     }
 
     function bindOnboarding() {
@@ -282,14 +367,16 @@ async function renderBilling() {
             event.preventDefault();
             const button = form.querySelector("button");
             button.disabled = true;
+            output.textContent = "Sending invitation email…";
             try {
                 const invite = await api("/billing/organization/invites", {
                     method: "POST", body: Object.fromEntries(new FormData(form)),
                 });
-                output.textContent = `Invite created for ${invite.email}. Share this one-time token securely: ${invite.invite_token}`;
+                output.textContent = invitationDeliveryMessage(invite, false);
                 form.reset();
+                await loadInvites();
             } catch (error) {
-                output.textContent = error.message || "Invite creation failed.";
+                output.textContent = invitationErrorMessage(error, false);
             } finally {
                 button.disabled = false;
             }

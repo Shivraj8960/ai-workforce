@@ -2,8 +2,11 @@
 
 import hashlib
 import hmac
+import html
 import json
+import re
 import sqlite3
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi import HTTPException
@@ -81,6 +84,13 @@ def _signed_event(workspace, event_id, event_type, data, *, secret):
     )
 
 
+def _mail_invitation_token(message):
+    body = message.get_body(preferencelist=("html",)).get_content()
+    match = re.search(r"<code\b[^>]*>([^<]+)</code>", body, re.IGNORECASE)
+    assert match
+    return html.unescape(match.group(1))
+
+
 def test_public_plan_catalog_is_safe_and_payment_is_disabled_by_default(billing_workspace):
     workspace = billing_workspace
     response = workspace.raw("/billing/plans")
@@ -154,6 +164,7 @@ def test_organization_invites_are_email_bound_and_owner_scoped(billing_workspace
     invite = workspace("/billing/organization/invites", {
         "email": "member@test.invalid", "role": "member",
     }, status=201)
+    assert invite["delivery_status"] == "failed"
     with main.database().read() as conn:
         stored = conn.execute("""
             SELECT token_hash FROM organization_invites WHERE id=?
@@ -194,6 +205,192 @@ def test_organization_invites_are_email_bound_and_owner_scoped(billing_workspace
     assert workspace.raw(
         "/billing/overview", owner="billing-member",
     ).json()["organization"] is None
+
+
+def test_invitation_delivery_targets_only_invited_address_and_redacts_token(
+    billing_workspace, inbox, caplog,
+):
+    workspace = billing_workspace
+    workspace("/billing/onboarding", {"name": "SMTP Invitation Team"}, status=201)
+    response = workspace.raw("/billing/organization/invites", method="POST", body={
+        "email": "member@test.invalid", "role": "billing_admin",
+    })
+    assert response.status_code == 201
+    result = response.json()
+    assert result["delivery_status"] == "sent"
+    assert "invite_token" not in result
+
+    message, recipients = inbox.deliveries.get(timeout=5)
+    assert recipients == ("member@test.invalid",)
+    assert message["To"] == "member@test.invalid"
+    assert "NEX AI" in message["Subject"]
+    plain = message.get_body(preferencelist=("plain",)).get_content()
+    html_body = message.get_body(preferencelist=("html",)).get_content()
+    token = _mail_invitation_token(message)
+    assert token and token in html_body
+    assert "Billing & Team" in plain
+    assert "member@test.invalid" in plain
+    assert "seven days" in plain
+    urls = re.findall(r"https?://[^\s<>]+", plain)
+    urls.extend(re.findall(r'href="([^"]+)"', html_body, re.IGNORECASE))
+    assert urls and all(not urlsplit(url).query and not urlsplit(url).fragment for url in urls)
+    assert all(token not in url for url in urls)
+    assert token not in caplog.text
+
+    listed = workspace.raw("/billing/organization/invites").json()["invites"]
+    assert len(listed) == 1 and listed[0]["id"] == result["id"]
+    assert "token_hash" not in listed[0]
+    with main.database().read() as conn:
+        stored = conn.execute(
+            "SELECT token_hash FROM organization_invites WHERE id=?", (result["id"],),
+        ).fetchone()
+        assert stored["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
+        assert token not in "\n".join(conn.iterdump())
+
+
+def test_invitation_smtp_failure_returns_manual_fallback_without_false_success(
+    billing_workspace, inbox, caplog,
+):
+    workspace = billing_workspace
+    workspace("/billing/onboarding", {"name": "SMTP Failure Team"}, status=201)
+    inbox.smtp_handler.reject_delivery = True
+    response = workspace.raw("/billing/organization/invites", method="POST", body={
+        "email": "member@test.invalid", "role": "member",
+    })
+    assert response.status_code == 201
+    result = response.json()
+    assert result["delivery_status"] == "failed"
+    assert result["invite_token"]
+    assert inbox.deliveries.empty()
+    assert result["invite_token"] not in caplog.text
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT 1 FROM security_events
+            WHERE owner_id='billing-owner' AND event='organization_invite.delivery_failed'
+        """).fetchone()
+
+    accepted = workspace(
+        "/billing/invites/accept", {"token": result["invite_token"]},
+        owner="billing-member",
+    )
+    assert accepted["status"] == "accepted"
+
+
+def test_expired_invite_resend_rotates_token_and_acceptance_is_one_time(
+    billing_workspace, inbox,
+):
+    workspace = billing_workspace
+    workspace("/billing/onboarding", {"name": "Invite Renewal Team"}, status=201)
+    created = workspace("/billing/organization/invites", {
+        "email": "member@test.invalid", "role": "member",
+    }, status=201)
+    first_message, first_recipients = inbox.deliveries.get(timeout=5)
+    assert first_recipients == ("member@test.invalid",)
+    old_token = _mail_invitation_token(first_message)
+    with main.database().transaction() as conn:
+        conn.execute(
+            "UPDATE organization_invites SET expires_at=unixepoch()-1 WHERE id=?",
+            (created["id"],),
+        )
+    assert workspace(
+        "/billing/invites/accept", {"token": old_token},
+        owner="billing-member", status=404,
+    )["detail"] == "Invitation not found or expired"
+
+    resent = workspace(
+        f"/billing/organization/invites/{created['id']}/resend",
+        owner="billing-owner", status=200,
+    )
+    assert resent["delivery_status"] == "sent"
+    assert "invite_token" not in resent
+    second_message, second_recipients = inbox.deliveries.get(timeout=5)
+    assert second_recipients == ("member@test.invalid",)
+    new_token = _mail_invitation_token(second_message)
+    assert new_token != old_token
+    with main.database().read() as conn:
+        renewed = conn.execute("""
+            SELECT token_hash,expires_at FROM organization_invites WHERE id=?
+        """, (created["id"],)).fetchone()
+        assert renewed["token_hash"] == hashlib.sha256(new_token.encode()).hexdigest()
+        assert renewed["expires_at"] > conn.execute("SELECT unixepoch()").fetchone()[0]
+
+    assert workspace(
+        "/billing/invites/accept", {"token": old_token},
+        owner="billing-member", status=404,
+    )["detail"] == "Invitation not found or expired"
+    accepted = workspace(
+        "/billing/invites/accept", {"token": new_token},
+        owner="billing-member",
+    )
+    assert accepted["status"] == "accepted"
+    assert workspace(
+        "/billing/invites/accept", {"token": new_token},
+        owner="billing-member", status=409,
+    )["detail"] == "This account already belongs to an organization"
+
+
+def test_invite_list_and_resend_enforce_manager_tenant_scope_and_rate_limits(
+    billing_workspace, inbox,
+):
+    workspace = billing_workspace
+    workspace("/billing/onboarding", {"name": "Owner Invitation Team"}, status=201)
+    owner_invite = workspace("/billing/organization/invites", {
+        "email": "owner-target@test.invalid", "role": "member",
+    }, status=201)
+    workspace(
+        "/billing/onboarding", {"name": "Other Invitation Team"},
+        owner="billing-other", status=201,
+    )
+    other_invite = workspace(
+        "/billing/organization/invites", {
+            "email": "other-target@test.invalid", "role": "member",
+        }, owner="billing-other", status=201,
+    )
+
+    with main.database().transaction() as conn:
+        organization = conn.execute(
+            "SELECT id FROM organizations WHERE owner_id='billing-owner'",
+        ).fetchone()["id"]
+        conn.execute("""
+            INSERT INTO organization_members(owner_id,organization_id,member_id,role)
+            VALUES('billing-owner',?,'billing-member','member')
+        """, (organization,))
+
+    listed = workspace.raw(
+        "/billing/organization/invites", owner="billing-owner",
+    ).json()["invites"]
+    assert [item["id"] for item in listed] == [owner_invite["id"]]
+    other_listed = workspace.raw(
+        "/billing/organization/invites", owner="billing-other",
+    ).json()["invites"]
+    assert [item["id"] for item in other_listed] == [other_invite["id"]]
+    assert workspace.raw(
+        "/billing/organization/invites", owner="billing-member",
+    ).status_code == 403
+    assert workspace.raw(
+        f"/billing/organization/invites/{owner_invite['id']}/resend",
+        owner="billing-member", method="POST",
+    ).status_code == 403
+    assert workspace.raw(
+        f"/billing/organization/invites/{owner_invite['id']}/resend",
+        owner="billing-other", method="POST",
+    ).status_code == 404
+    assert workspace.raw(
+        f"/billing/organization/invites/{other_invite['id']}/resend",
+        owner="billing-owner", method="POST",
+    ).status_code == 404
+
+    for _ in range(3):
+        assert workspace.raw(
+            f"/billing/organization/invites/{owner_invite['id']}/resend",
+            owner="billing-owner", method="POST",
+        ).status_code == 200
+    limited = workspace.raw(
+        f"/billing/organization/invites/{owner_invite['id']}/resend",
+        owner="billing-owner", method="POST",
+    )
+    assert limited.status_code == 429
+    assert limited.json()["detail"] == "Too many attempts. Try again later."
 
 
 def test_signed_mock_checkout_ledger_replay_refund_and_reconciliation(
