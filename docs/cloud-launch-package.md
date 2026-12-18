@@ -250,6 +250,9 @@ use `immutable=1` on a live database.
 Defaults are a critical journal entry and local snapshots. External delivery
 requires separate root-owned `0600` JSON files in `/etc/nex-ai` from the
 secret manager and the matching drop-ins. Keep them out of the app environment.
+systemd may expose its runtime copy as `0440` with an ACL granting read access
+only to the service UID and root. Ordinary group-readable files are rejected;
+do not change the permissions of the source files to match the runtime copy.
 
 | File | Required fields |
 | --- | --- |
@@ -356,8 +359,9 @@ restores data or changes payments.
 
 ## Isolated checks
 
-On a disposable Linux builder with Nginx ≥1.25.1, OpenSSL, Node 24 and restic,
-install into a new root without `--systemd`. Set `A`, `REV`, `SHA256` to the
+On a disposable Linux builder with Nginx ≥1.25.1, OpenSSL, Node 24, `acl` and
+restic, run from the reviewed source checkout. Install into a new root without
+`--systemd`. Set `A`, `REV`, `SHA256` to the
 candidate archive, ID and independently recorded digest. For a two-version
 rehearsal install the prior archive there too and run `activate` and `rollback`
 as above using `--root "$LAB/host"` before the subcommand and omitting `--systemd`.

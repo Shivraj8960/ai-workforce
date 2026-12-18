@@ -64,5 +64,14 @@ printf '{"enabled": false}\n' | sudo install -m 0600 /dev/stdin /etc/nex-ai/noti
 sudo install -D -m 0644 "$release/deploy/cloud/notify.conf" \
     /run/systemd/system/nex-ai-alert@.service.d/notify.conf
 sudo systemctl daemon-reload
-sudo systemctl start nex-ai-alert@nex-ai-test.service.service
+alert=nex-ai-alert@nex-ai-test.service.service
+if ! sudo systemctl start "$alert"; then
+    sudo journalctl --no-pager -u "$alert"
+    exit 1
+fi
+echo "Dynamic alert service read the private, disabled test credential"
+sudo systemd-run --wait --pipe --collect --uid=nex-ai --unit=nex-offsite \
+    --property=LoadCredential=notify.json:/etc/nex-ai/notify.json \
+    "$python" -I -B "$release/deploy/operations.py" nex-ai-test.service \
+    --config /run/credentials/nex-offsite.service/notify.json
 sudo "$root/python3" -I -B deploy/release.py verify "$commit"
