@@ -1,8 +1,10 @@
 """Backup and healthcheck tooling is exercised only on synthetic local state."""
 
+import asyncio
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import sqlite3
@@ -16,6 +18,47 @@ from database import Database
 from database.maintenance import verify
 from deploy.backup_database import create_backup
 from deploy.healthcheck import check
+
+
+def test_idle_service_supports_readonly_wal_backup_without_pinning_reads(tmp_path, monkeypatch):
+    import main
+
+    state = tmp_path / "state"
+    backups = tmp_path / "backups"
+    state.mkdir(mode=0o700)
+    backups.mkdir(mode=0o700)
+    source = state / "synthetic.db"
+    monkeypatch.setattr(main, "DATABASE", str(source))
+    monkeypatch.setenv("NEX_ENV", "testing")
+    monkeypatch.setenv("NEX_JWT_SECRET", "testing-only-idle-wal-healthcheck-000000")
+    # No worker polling or request connection to keep the WAL open by accident.
+    monkeypatch.setattr(main.WorkflowWorker, "start", lambda self: None)
+
+    async def idle():
+        async with main.lifespan(main.app):
+            with main.database().transaction() as conn:
+                conn.execute("INSERT INTO customers(id,email,password_hash) VALUES('1','x@test.invalid','x')")
+            assert Path(str(source) + "-wal").stat().st_size > 0
+            state.chmod(0o500)
+            try:
+                for file in state.iterdir():
+                    file.chmod(0o400)
+                # A separate process must see the committed, uncheckpointed row.
+                subprocess.run([
+                    sys.executable, "-I", "-B", ROOT / "deploy/backup_database.py",
+                    "--source", source, "--directory", backups, "--minimum-free-mib", "64",
+                ], check=True, timeout=15)
+                with closing(sqlite3.connect(next(backups.glob("*.db")))) as copy:
+                    assert copy.execute("SELECT id FROM customers").fetchall() == [("1",)]
+            finally:
+                state.chmod(0o700)
+                for file in state.iterdir():
+                    file.chmod(0o600)
+            with closing(main.database().connect()) as conn:
+                assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+    asyncio.run(idle())
+    assert not Path(str(source) + "-shm").exists()
 
 
 def test_verified_backup_uses_private_unique_artifacts_and_refuses_unsafe_paths(tmp_path):
