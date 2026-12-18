@@ -43,6 +43,16 @@ async function renderBilling() {
                         <label>Organization name<input name="name" maxlength="120" required></label>
                         <button type="submit">Create organization</button>
                     </form>
+                </section>
+                <section class="card billing-section">
+                    <h2>Join a team</h2>
+                    <p class="task-meta">Sign in with the invited email address and enter the one-time token shared by the organization owner.</p>
+                    <form id="billingAcceptInvite" class="billing-form">
+                        <label>One-time invitation token<input name="token" type="password"
+                            maxlength="128" autocomplete="off" spellcheck="false" required></label>
+                        <button type="submit">Accept invitation</button>
+                    </form>
+                    <p id="billingAcceptInviteMessage" class="feedback" role="status"></p>
                 </section>`}
                 <section class="billing-summary">
                     <article class="card">
@@ -135,6 +145,7 @@ async function renderBilling() {
             bindPlanActions(overview, load);
             if (organization) await loadMembers();
             bindOnboarding();
+            bindAcceptInvite(load);
             bindInvites();
             bindAdmin();
         } catch (error) {
@@ -185,6 +196,31 @@ async function renderBilling() {
                 await load();
             } catch (error) {
                 message.textContent = error.message || "Organization setup failed.";
+                button.disabled = false;
+            }
+        });
+    }
+
+    function bindAcceptInvite(reload) {
+        const form = document.getElementById("billingAcceptInvite");
+        const output = document.getElementById("billingAcceptInviteMessage");
+        form?.addEventListener("submit", async event => {
+            event.preventDefault();
+            const token = form.elements.token.value;
+            const button = form.querySelector("button");
+            button.disabled = true;
+            output.textContent = "Accepting invitation…";
+            try {
+                await api("/billing/invites/accept", {
+                    method: "POST", body: { token },
+                });
+                form.reset();
+                await reload();
+                message.textContent = "Team invitation accepted.";
+            } catch (error) {
+                output.textContent = error.message || "Invitation could not be accepted.";
+            } finally {
+                form.elements.token.value = "";
                 button.disabled = false;
             }
         });

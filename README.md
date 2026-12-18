@@ -111,15 +111,18 @@ audit, and test evidence are described in
 
 Do not deploy directly from a developer checkout. Review
 [`deploy/README.md`](deploy/README.md), then follow
+[`docs/cloud-launch-package.md`](docs/cloud-launch-package.md) and
 [`docs/release-runbook.md`](docs/release-runbook.md) only after explicit
-operational approval. The runbook describes preflight, TLS/Nginx and systemd
-installation, backup, offline out-of-place schema migration, health checks, and
-recovery. Existing schema revisions require an approved migration; application
+operational approval. The cloud launch package documents immutable
+backend/frontend archives, hash-locked installation, atomic code switching and
+rollback, backups, preflight, TLS/Nginx and systemd setup. Existing database
+schema revisions still require an approved offline migration; application
 startup does not upgrade an existing database automatically.
 
-Deployment templates require Nginx 1.25.1 or newer and a single Uvicorn worker.
-An immutable backend release archive and atomic code rollback mechanism are not
-provided yet; production readiness remains a separate decision.
+The service uses one Uvicorn worker and deployment requires Nginx 1.25.1 or
+newer. Packaging and rollback tooling do not constitute production approval;
+provider, region, secrets, DNS, public exposure, and operational recovery remain
+separate launch decisions.
 
 ## Project documentation
 

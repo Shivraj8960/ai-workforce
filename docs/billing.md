@@ -63,7 +63,10 @@ responses and synthetic test keys.
 Billing onboarding creates a personal organization and its owner membership.
 Invitations are email-bound, expire after seven days, and persist only a
 SHA-256 token hash. The raw invite token is returned once to the authorized
-inviter to share securely; no invitation email is sent. Organizations have one
+inviter to share securely; no invitation email is sent. An invited customer
+signs in with the matching email address and enters the token in the Billing &
+Team “Join a team” form. The token is cleared from the form after submission
+and is not stored in browser storage or placed in a URL. Organizations have one
 billing owner and a seat limit from their active plan. Team members can see
 organization billing data; only the owner and billing admins can manage it.
 

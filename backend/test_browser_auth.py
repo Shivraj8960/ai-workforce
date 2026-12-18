@@ -144,6 +144,84 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         browser.close()
 
 
+def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin):
+    owner_password = secrets.token_urlsafe(18)
+    member_password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        Customers(conn).create(
+            "invite-owner", "invite-owner@test.invalid",
+            bcrypt.hashpw(owner_password.encode(), bcrypt.gensalt(4)).decode(),
+        )
+        Customers(conn).create(
+            "invite-member", "invite-member@test.invalid",
+            bcrypt.hashpw(member_password.encode(), bcrypt.gensalt(4)).decode(),
+        )
+        conn.execute("UPDATE billing_plans SET seat_limit=2 WHERE id='plan_free'")
+
+    with sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+
+        def sign_in(email, password):
+            page.locator("#loginEmail").fill(email)
+            page.locator("#loginPassword").fill(password)
+            page.locator("#loginButton").click()
+            expect(page.locator("#employeeCount")).to_have_text("6")
+
+        page.goto(browser_origin)
+        sign_in("invite-owner@test.invalid", owner_password)
+        page.locator('[data-view="Billing & Team"]').click()
+        onboarding = page.locator("#billingOnboarding")
+        expect(onboarding).to_be_visible()
+        onboarding.locator('[name="name"]').fill("Synthetic Invitation Team")
+        onboarding.locator("button").click()
+        invite_form = page.locator("#billingInvite")
+        expect(invite_form).to_be_visible()
+        invite_form.locator('[name="email"]').fill("invite-member@test.invalid")
+        with page.expect_response(
+            lambda response: response.url.endswith("/billing/organization/invites")
+            and response.request.method == "POST"
+        ) as invite_response:
+            invite_form.locator("button").click()
+        assert invite_response.value.status == 201
+        invite_token = invite_response.value.json()["invite_token"]
+
+        page.locator("#logoutButton").click()
+        expect(page.locator("#loginForm")).to_be_visible()
+        sign_in("invite-member@test.invalid", member_password)
+        page.locator('[data-view="Billing & Team"]').click()
+        accept_form = page.locator("#billingAcceptInvite")
+        expect(accept_form).to_be_visible()
+        assert accept_form.locator('[name="token"]').get_attribute("type") == "password"
+        token_input = accept_form.locator('[name="token"]')
+        token_element = token_input.evaluate_handle("element => element")
+        token_input.fill(invite_token)
+        assert invite_token not in page.url
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        with page.expect_response(
+            lambda response: response.url.endswith("/billing/invites/accept")
+            and response.request.method == "POST"
+        ) as accept_response:
+            accept_form.locator("button").click()
+        assert accept_response.value.status == 200
+        assert invite_token not in accept_response.value.url
+        expect(page.locator("#billingMessage")).to_have_text("Team invitation accepted.")
+        expect(page.locator("#billingMembers")).to_contain_text("invite-member@test.invalid")
+        assert token_element.evaluate("(element) => element.value") == ""
+        expect(page.locator("#billingAcceptInvite")).to_have_count(0)
+        with main.database().read() as conn:
+            membership = conn.execute("""
+                SELECT owner_id,member_id,role FROM organization_members
+                WHERE member_id='invite-member'
+            """).fetchone()
+            assert tuple(membership) == ("invite-owner", "invite-member", "member")
+        assert not errors
+        browser.close()
+
+
 @pytest.fixture
 def devices_page(browser_origin):
     password = secrets.token_urlsafe(18)
