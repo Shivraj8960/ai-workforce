@@ -69,6 +69,8 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
     with sync_playwright() as playwright:
         browser = _launch_chromium(playwright)
         page = browser.new_page()
+        # Install before the application creates any session or polling timers.
+        page.clock.install()
         page.set_default_timeout(6000)
         errors = []
         page.on("pageerror", lambda error: errors.append(error.name))
@@ -112,7 +114,6 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         page.locator("#resetPassword").fill(password)
         page.locator("#resetButton").click()
         expect(page.locator("#loginMessage")).to_contain_text("Password reset")
-        page.clock.install()
         sign_in()
         page.clock.fast_forward(20 * 60 * 1000)
         page.get_by_text("Tasks", exact=True).click()
@@ -152,6 +153,8 @@ def devices_page(browser_origin):
     with sync_playwright() as playwright:
         browser = _launch_chromium(playwright)
         page = browser.new_page()
+        # Pairing expiry and the existing login timer must share one clock.
+        page.clock.install()
         page.set_default_timeout(8000)
         errors = []
         page.on("pageerror", lambda error: errors.append(error.name))
@@ -198,7 +201,6 @@ def test_devices_navigation_ignores_late_dashboard_and_permission_responses(devi
 
 def test_devices_pairing_is_single_flight_retryable_and_expires(devices_page):
     page = devices_page
-    page.clock.install()
     page.locator('[data-view="Devices"]').click()
     expect(page.locator("#computer-devices")).to_contain_text("No paired devices")
     button = page.locator("#computer-pair")
