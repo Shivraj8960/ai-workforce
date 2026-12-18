@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import secrets
 import socket
 import threading
@@ -140,6 +141,149 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         page.get_by_text("Account", exact=True).click()
         page.locator("#logoutAll").click()
         expect(page.locator("#loginMessage")).to_contain_text("Signed out.")
+        assert not errors
+        browser.close()
+
+
+def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin, inbox):
+    owner_password = secrets.token_urlsafe(18)
+    member_password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        Customers(conn).create(
+            "invite-owner", "invite-owner@test.invalid",
+            bcrypt.hashpw(owner_password.encode(), bcrypt.gensalt(4)).decode(),
+        )
+        Customers(conn).create(
+            "invite-member", "invite-member@test.invalid",
+            bcrypt.hashpw(member_password.encode(), bcrypt.gensalt(4)).decode(),
+        )
+        conn.execute("UPDATE billing_plans SET seat_limit=2 WHERE id='plan_free'")
+
+    with sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors = []
+        request_urls = []
+        console_output = []
+        page.on("pageerror", lambda error: errors.append(error.name))
+        page.on("request", lambda request: request_urls.append(request.url))
+        page.on("console", lambda message: console_output.append(message.text))
+
+        def sign_in(email, password):
+            page.locator("#loginEmail").fill(email)
+            page.locator("#loginPassword").fill(password)
+            page.locator("#loginButton").click()
+            expect(page.locator("#employeeCount")).to_have_text("6")
+
+        def received_token():
+            mail, recipients = inbox.deliveries.get(timeout=5)
+            assert recipients == ("invite-member@test.invalid",)
+            assert mail["To"] == recipients[0]
+            plain = mail.get_body(preferencelist=("plain",)).get_content()
+            tokens = [line for line in plain.splitlines() if re.fullmatch(r"[\w-]{43}", line)]
+            assert len(tokens) == 1
+            assert tokens[0] not in mail["Subject"]
+            return tokens[0]
+
+        page.goto(browser_origin)
+        sign_in("invite-owner@test.invalid", owner_password)
+        page.locator('[data-view="Billing & Team"]').click()
+        onboarding = page.locator("#billingOnboarding")
+        expect(onboarding).to_be_visible()
+        onboarding.locator('[name="name"]').fill("Synthetic Invitation Team")
+        # The visible form must already intercept submits while members load.
+        held = []
+        page.route("**/billing/organization/members", lambda route: held.append(route), times=1)
+        onboarding.locator("button").click()
+        invite_form = page.locator("#billingInvite")
+        expect(invite_form).to_be_visible()
+        invite_form.locator('[name="email"]').fill("invite-member@test.invalid")
+        with page.expect_response(
+            lambda response: response.url.endswith("/billing/organization/invites")
+            and response.request.method == "POST"
+        ) as invite_response:
+            invite_form.locator("button").click()
+        held[0].continue_()
+        assert invite_response.value.status == 201
+        invite_result = invite_response.value.json()
+        assert invite_result["delivery_status"] == "sent"
+        assert "invite_token" not in invite_result
+        expect(page.locator("#billingInviteMessage")).to_contain_text(
+            "mail server accepted the invitation",
+        )
+        first_token = received_token()
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        expect(page.locator("#billingInvites")).to_contain_text("invite-member@test.invalid")
+        resend = page.locator("#billingInvites [data-resend-invite]")
+        inbox.smtp_handler.reject_delivery = True
+        resend.click()
+        expect(page.locator("#billingInviteMessage")).to_contain_text("could not be confirmed")
+        manual = page.locator("#billingManualInvite")
+        fallback = manual.locator("input")
+        expect(fallback).to_have_attribute("type", "password")
+        manual_token = fallback.input_value()
+        assert manual_token and manual_token != first_token
+        assert manual_token not in page.content()
+        assert inbox.deliveries.empty()
+        manual.get_by_role("button", name="Show token").click()
+        expect(fallback).to_have_attribute("type", "text")
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        inbox.smtp_handler.reject_delivery = False
+        with page.expect_response(
+            lambda response: response.url.endswith(
+                f"/billing/organization/invites/{invite_result['id']}/resend",
+            ) and response.request.method == "POST"
+        ) as resend_response:
+            resend.click()
+        assert resend_response.value.status == 200
+        assert resend_response.value.json()["delivery_status"] == "sent"
+        assert "invite_token" not in resend_response.value.json()
+        expect(page.locator("#billingInviteMessage")).to_contain_text(
+            "mail server accepted the updated invitation",
+        )
+        expect(manual).to_be_hidden()
+        assert not fallback.input_value()
+        invite_token = received_token()
+        assert invite_token not in (first_token, manual_token)
+
+        page.locator("#logoutButton").click()
+        expect(page.locator("#loginForm")).to_be_visible()
+        sign_in("invite-member@test.invalid", member_password)
+        page.locator('[data-view="Billing & Team"]').click()
+        accept_form = page.locator("#billingAcceptInvite")
+        expect(accept_form).to_be_visible()
+        token_input = accept_form.locator("#billingInviteToken")
+        expect(token_input).to_have_attribute("type", "password")
+        token_element = token_input.evaluate_handle("element => element")
+        token_input.fill(manual_token)
+        assert accept_form.evaluate("form => !Array.from(new FormData(form)).length")
+        accept_form.locator("button").click()
+        expect(page.locator("#billingAcceptInviteMessage")).to_contain_text("not found or expired")
+        assert not token_input.input_value()
+        token_input.fill(invite_token)
+        assert invite_token not in page.url
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        with page.expect_response(
+            lambda response: response.url.endswith("/billing/invites/accept")
+            and response.request.method == "POST"
+        ) as accept_response:
+            accept_form.locator("button").click()
+        assert accept_response.value.status == 200
+        assert accept_response.value.request.post_data_json == {"token": invite_token}
+        for token in (first_token, manual_token, invite_token):
+            assert all(token not in text for text in request_urls + console_output)
+        assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
+        expect(page.locator("#billingMessage")).to_have_text("Team invitation accepted.")
+        expect(page.locator("#billingMembers")).to_contain_text("invite-member@test.invalid")
+        assert token_element.evaluate("(element) => element.value") == ""
+        expect(page.locator("#billingAcceptInvite")).to_have_count(0)
+        with main.database().read() as conn:
+            membership = conn.execute("""
+                SELECT owner_id,member_id,role FROM organization_members
+                WHERE member_id='invite-member'
+            """).fetchone()
+            assert tuple(membership) == ("invite-owner", "invite-member", "member")
         assert not errors
         browser.close()
 

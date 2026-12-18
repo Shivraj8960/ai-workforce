@@ -108,7 +108,8 @@ const customerSession = (() => {
         if (customHeaders) throw new Error("Custom request headers are not permitted.");
         const url = new URL(buildApiUrl(path));
         if (offset !== undefined) {
-            if (path !== "/admin/customers" || !Number.isSafeInteger(offset) || offset < 0) {
+            if (method !== "GET" || !["/admin/customers", "/billing/organization/invites"].includes(path)
+                || !Number.isSafeInteger(offset) || offset < 0 || offset > 2147483647) {
                 throw new Error("Invalid page offset.");
             }
             url.searchParams.set("offset", offset);
