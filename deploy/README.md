@@ -1,5 +1,14 @@
 # NEX AI Deployment
 
+For a **new Ubuntu 24.04 amd64 host** use the
+[cloud launch package](../docs/cloud-launch-package.md) for sizing, firewall,
+SSH, HTTPS, installation, secret handling, monitoring, recovery and approvals.
+`deploy/release.py` builds one versioned backend/frontend archive from a Git
+commit. The cloud scripts render these templates for `/opt/nex-ai/current`
+and the non-login `nex-ai` account. The `/home/shiva` installation examples
+below are for the legacy layout. Provider and region selection is still
+required for exact pricing and cloud-specific provisioning.
+
 ## HTTPS edge, frontend, and API proxy
 
 `deploy/nginx/nex-ai.conf` is a same-origin HTTPS template. Before an approved
@@ -25,6 +34,11 @@ The frontend directory is public static content. Never copy backend files,
 environment files, credentials, private keys, or databases into it.
 
 ## Runtime configuration and integrations
+
+`backend/requirements.lock` is the hash-checked, fully pinned runtime
+dependency set for CPython 3.13 on x86_64 Linux. Install it with pip's
+`--require-hashes` option in a clean virtual environment; regenerate and verify
+a separate lock for other targets.
 
 `nex-ai.env.example` is a documentation template, not a deployable environment
 file. Fill the production values through the approved secret manager and
