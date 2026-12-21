@@ -27,10 +27,17 @@ APPLICATIONS = {
 CAPABILITIES = {
     "capture_screen": ("screen.capture", ActionCategory.READ, False),
     "get_active_window": ("screen.observe", ActionCategory.READ, False),
+    "list_windows": ("screen.observe", ActionCategory.READ, False),
     "mouse_move": ("desktop.pointer", ActionCategory.LOCAL, True),
     "mouse_click": ("desktop.pointer", ActionCategory.LOCAL, True),
+    "mouse_drag": ("desktop.pointer", ActionCategory.LOCAL, True),
     "scroll": ("desktop.pointer", ActionCategory.LOCAL, True),
     "keyboard_type": ("desktop.keyboard", ActionCategory.LOCAL, True),
+    "keyboard_shortcut": ("desktop.keyboard", ActionCategory.LOCAL, True),
+    "focus_window": ("desktop.window", ActionCategory.LOCAL, True),
+    "minimize_window": ("desktop.window", ActionCategory.LOCAL, True),
+    "maximize_window": ("desktop.window", ActionCategory.LOCAL, True),
+    "resize_window": ("desktop.window", ActionCategory.LOCAL, True),
     "open_app": ("desktop.launch", ActionCategory.LOCAL, True),
     "browser_open": ("browser.navigate", ActionCategory.EXTERNAL, True),
     "browser_read": ("browser.read", ActionCategory.READ, False),
@@ -67,6 +74,21 @@ _SECRET_PATH_PARTS = {
     ".ssh", ".gnupg", ".aws", ".azure", ".config", "credentials",
     "passwords", "keyrings", "browser", "profiles", "wallet",
 }
+_SENSITIVE_TEXT = re.compile(
+    r"(?:password|passphrase|secret|api[\s_-]*key|access[\s_-]*token|"
+    r"recovery[\s_-]*code|verification[\s_-]*code|one[\s_-]*time[\s_-]*code|"
+    r"\bpin\b|\botp\b)",
+    re.IGNORECASE,
+)
+_SHORTCUTS = {
+    ("CTRL", "L"), ("CTRL", "F"), ("CTRL", "T"), ("CTRL", "W"),
+    ("CTRL", "TAB"), ("CTRL", "SHIFT", "TAB"), ("ALT", "TAB"),
+    ("CTRL", "A"),
+    ("CTRL", "Z"), ("CTRL", "Y"), ("TAB",), ("SHIFT", "TAB"),
+    ("ENTER",), ("ESC",), ("LEFT",), ("RIGHT",), ("UP",), ("DOWN",),
+    ("HOME",), ("END",), ("PAGEUP",), ("PAGEDOWN",),
+}
+_WINDOW_ID = re.compile(r"0x[0-9a-fA-F]{1,16}\Z")
 
 
 def canonical(value: object) -> bytes:
@@ -152,10 +174,17 @@ def validate_parameters(action: str, parameters: dict) -> tuple[dict, str, bool]
     expected = {
         "capture_screen": set(),
         "get_active_window": set(),
+        "list_windows": set(),
         "mouse_move": {"x", "y"},
         "mouse_click": {"x", "y", "button", "clicks"},
+        "mouse_drag": {"from_x", "from_y", "to_x", "to_y", "duration_ms"},
         "scroll": {"delta_x", "delta_y"},
         "keyboard_type": {"text"},
+        "keyboard_shortcut": {"keys"},
+        "focus_window": {"window_id"},
+        "minimize_window": {"window_id"},
+        "maximize_window": {"window_id"},
+        "resize_window": {"window_id", "width", "height"},
         "open_app": {"app"},
         "browser_open": {"url", "session_id"},
         "browser_read": {"session_id", "mode"},
@@ -186,6 +215,10 @@ def validate_parameters(action: str, parameters: dict) -> tuple[dict, str, bool]
     if action in {"mouse_move", "mouse_click"}:
         p["x"] = _bounded_int(p["x"], 0, 10000)
         p["y"] = _bounded_int(p["y"], 0, 10000)
+    if action == "mouse_drag":
+        for key in ("from_x", "from_y", "to_x", "to_y"):
+            p[key] = _bounded_int(p[key], 0, 10000)
+        p["duration_ms"] = _bounded_int(p["duration_ms"], 0, 2500)
     if action == "mouse_click":
         if not isinstance(p["button"], str) or p["button"] not in {"left", "middle", "right"}:
             raise ValueError("Invalid mouse button")
@@ -195,8 +228,23 @@ def validate_parameters(action: str, parameters: dict) -> tuple[dict, str, bool]
         p["delta_y"] = _bounded_int(p["delta_y"], -2000, 2000)
     if action == "keyboard_type":
         if (not isinstance(p["text"], str) or not p["text"] or len(p["text"]) > 500
-                or any(ord(ch) < 32 and ch not in "\n\t" for ch in p["text"])):
+                or any(ord(ch) < 32 and ch not in "\n\t" for ch in p["text"])
+                or _SENSITIVE_TEXT.search(p["text"])):
             raise ValueError("Invalid keyboard input")
+    if action == "keyboard_shortcut" and (
+        not isinstance(p["keys"], list) or not 1 <= len(p["keys"]) <= 3
+        or not all(isinstance(key, str) for key in p["keys"])
+        or tuple(p["keys"]) not in _SHORTCUTS
+    ):
+        raise ValueError("Keyboard shortcut is not allowlisted")
+    if action in {
+        "focus_window", "minimize_window", "maximize_window", "resize_window",
+    }:
+        if not isinstance(p["window_id"], str) or not _WINDOW_ID.fullmatch(p["window_id"]):
+            raise ValueError("Invalid X11 window ID")
+    if action == "resize_window":
+        p["width"] = _bounded_int(p["width"], 1, 10000)
+        p["height"] = _bounded_int(p["height"], 1, 10000)
     if action == "open_app" and (
         not isinstance(p["app"], str) or p["app"] not in APPLICATIONS
     ):

@@ -18,7 +18,7 @@ def detect_capabilities() -> dict:
     display_server = "unknown"
 
     if system == "linux":
-        if os.getenv("WAYLAND_DISPLAY"):
+        if os.getenv("WAYLAND_DISPLAY") or os.getenv("XDG_SESSION_TYPE", "").lower() == "wayland":
             display_server = "wayland"
         elif os.getenv("DISPLAY"):
             display_server = "x11"
@@ -34,6 +34,11 @@ def detect_capabilities() -> dict:
             "screen_capture": False,
             "mouse_control": False,
             "keyboard_control": False,
+            "keyboard_text": False,
+            "scrolling": False,
+            "active_window": False,
+            "window_enumeration": False,
+            "window_management": False,
             "application_launch": False,
             "file_operations": False,
         },

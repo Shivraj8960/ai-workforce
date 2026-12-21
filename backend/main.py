@@ -27,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import jwt
 import os
 import secrets
+import time
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -1065,8 +1066,15 @@ class AgentConnectionManager:
         self._online = frozenset()
         self._send_locks = {}
         self._pending = {}
+        self._cancelled_before_send = {}
         self._owners = {}
         self._lock = asyncio.Lock()
+
+    def _prune_cancelled_commands(self):
+        now = time.monotonic()
+        for key, expires_at in tuple(self._cancelled_before_send.items()):
+            if expires_at <= now:
+                self._cancelled_before_send.pop(key, None)
 
     def connected(self, device_record_id):
         """Read-only presence snapshot for workers; command dispatch stays on the event loop."""
@@ -1182,7 +1190,7 @@ class AgentConnectionManager:
             self._send_locks.pop(websocket, None)
 
             for key, pending in list(self._pending.items()):
-                future, pending_websocket, _action = pending
+                future, pending_websocket, _action, _sent = pending
 
                 if (
                     key[0] == device_record_id
@@ -1228,6 +1236,10 @@ class AgentConnectionManager:
         key = (device_record_id, command["command_id"])
 
         async with self._lock:
+            self._prune_cancelled_commands()
+            if key in self._cancelled_before_send:
+                self._cancelled_before_send.pop(key, None)
+                raise ConnectionError("Computer command was cancelled before dispatch")
             connections = self._connections.get(device_record_id, set())
 
             if len(connections) != 1:
@@ -1249,17 +1261,33 @@ class AgentConnectionManager:
                 future,
                 websocket,
                 command["action"],
+                False,
             )
+
+        async def send_and_wait():
+            async with send_lock:
+                async with self._lock:
+                    self._prune_cancelled_commands()
+                    if key in self._cancelled_before_send:
+                        self._cancelled_before_send.pop(key, None)
+                        self._pending.pop(key, None)
+                        raise ConnectionError(
+                            "Computer command was cancelled before dispatch"
+                        )
+                    pending = self._pending.get(key)
+                    if pending is None or pending[0] is not future:
+                        raise ConnectionError("Computer command was cancelled")
+                    self._pending[key] = (
+                        future, websocket, command["action"], True,
+                    )
+                await websocket.send_json(command)
+            return await asyncio.shield(future)
 
         try:
-            async with send_lock:
-                await websocket.send_json(command)
-
             return await asyncio.wait_for(
-                asyncio.shield(future),
+                send_and_wait(),
                 timeout=timeout_seconds,
             )
-
         finally:
             async with self._lock:
                 pending = self._pending.get(key)
@@ -1328,7 +1356,7 @@ class AgentConnectionManager:
             if pending is None:
                 return False
 
-            future, assigned_websocket, action = pending
+            future, assigned_websocket, action, _sent = pending
 
             if future.done():
                 return False
@@ -1354,7 +1382,7 @@ class AgentConnectionManager:
                 if key[0] != device_record_id:
                     continue
 
-                future, _websocket, _action = pending
+                future, _websocket, _action, _sent = pending
                 self._pending.pop(key, None)
 
                 if not future.done():
@@ -1373,7 +1401,7 @@ class AgentConnectionManager:
 
             for key, pending in list(self._pending.items()):
                 if key[0] == device_record_id:
-                    future, _websocket, _action = pending
+                    future, _websocket, _action, _sent = pending
                     self._pending.pop(key, None)
 
                     if not future.done():
@@ -1401,10 +1429,15 @@ class AgentConnectionManager:
     async def cancel_command(self, device_record_id, command_id):
         key = (device_record_id, command_id)
         async with self._lock:
+            self._prune_cancelled_commands()
             pending = self._pending.get(key)
             if pending is None:
-                return False
-            _future, websocket, _action = pending
+                self._cancelled_before_send[key] = time.monotonic() + 130
+                return True
+            _future, websocket, _action, sent = pending
+            if not sent:
+                self._cancelled_before_send[key] = time.monotonic() + 130
+                return True
         await self.send_ws_json(websocket, {
             "type": "cancel_command", "command_id": command_id,
         })
