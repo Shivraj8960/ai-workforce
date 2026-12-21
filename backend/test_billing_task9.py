@@ -1044,6 +1044,12 @@ def test_synthetic_recurring_checkout_activates_only_after_paid_invoice_and_canc
     )
     assert subscription_event.status_code == 200, subscription_event.text
     assert workspace.raw("/billing/credits/ledger").json()["balance"] == 0
+    repeated_checkout = workspace("/billing/checkout", {
+        "plan_id": plan["id"],
+        "provider": "stripe",
+        "idempotency_key": "checkout-idempotency-stripe-monthly-0001",
+    })
+    assert repeated_checkout["payment_status"] == "pending"
     with main.database().read() as conn:
         subscription = conn.execute("""
             SELECT id,status FROM billing_subscriptions
@@ -1169,6 +1175,17 @@ def test_concurrent_synthetic_checkouts_reserve_one_pending_session(
             SELECT count(*) FROM billing_provider_operation_events
             WHERE owner_id='billing-owner' AND operation='checkout'
         """).fetchone()[0] == 2
+    from types import SimpleNamespace
+    future = int(time.time()) + 901
+    monkeypatch.setattr(billing, "time", SimpleNamespace(time=lambda: future))
+    history = workspace.raw("/billing/checkouts").json()["checkouts"]
+    assert history[0]["payment_status"] == "expired"
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT status FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND operation='checkout'
+            ORDER BY sequence DESC LIMIT 1
+        """).fetchone()[0] == "cancelled"
 
 
 def test_usage_metering_is_idempotent_and_reflected_in_owner_dashboard(billing_workspace):

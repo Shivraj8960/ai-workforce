@@ -82,6 +82,22 @@ def test_provider_intent_digest_binds_plan_and_interval():
     assert first["state"] == "not_submitted"
 
 
+@pytest.mark.parametrize("provider", ["stripe", "razorpay"])
+def test_equal_partial_refunds_have_distinct_ids_but_retries_are_stable(provider):
+    gateway = SyntheticPaymentOrchestrator()
+    first = gateway.create_refund(
+        provider, payment_id="pay_synthetic", amount_minor=500, idempotency_key="refund:first",
+    )
+    retry = gateway.create_refund(
+        provider, payment_id="pay_synthetic", amount_minor=500, idempotency_key="refund:first",
+    )
+    second = gateway.create_refund(
+        provider, payment_id="pay_synthetic", amount_minor=500, idempotency_key="refund:second",
+    )
+    assert first == retry
+    assert first["resource_id"] != second["resource_id"]
+
+
 def test_stripe_webhook_verification_normalizes_paid_one_time_checkout():
     secret = "synthetic-stripe-webhook-secret"
     now = int(time.time())

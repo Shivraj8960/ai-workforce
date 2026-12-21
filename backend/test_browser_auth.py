@@ -145,6 +145,131 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
         browser.close()
 
 
+def test_real_browser_synthetic_payment_lifecycle(browser_origin, monkeypatch):
+    import hashlib
+    import hmac
+    import http.client
+    import time
+    import billing
+
+    secret = "synthetic-browser-payment-webhook-never-live"
+    monkeypatch.setenv("NEX_ENV", "development")
+    monkeypatch.setenv("NEX_BILLING_PROVIDER", "mock")
+    monkeypatch.setenv("NEX_BILLING_ALLOW_MOCK", "true")
+    monkeypatch.setenv("NEX_BILLING_SYNTHETIC_STRIPE_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection",
+        lambda *args, **kwargs: pytest.fail("Synthetic payments must not open HTTPS connections"),
+    )
+    original = billing.SyntheticPaymentOrchestrator.create_checkout
+
+    def local_checkout(self, *args, **kwargs):
+        # The test serves HTML over loopback HTTP; no return URL is navigated.
+        kwargs["origin"] = "https://synthetic.test.invalid"
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(billing.SyntheticPaymentOrchestrator, "create_checkout", local_checkout)
+    password = secrets.token_urlsafe(18)
+    with main.database().transaction() as conn:
+        digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
+        for owner in ("payment-browser", "payment-reviewer"):
+            Customers(conn).create(owner, f"{owner}@test.invalid", digest)
+            conn.execute("UPDATE customers SET email_verified_at=unixepoch() WHERE id=?", (owner,))
+        conn.execute("UPDATE customers SET role='platform_admin' WHERE id='payment-reviewer'")
+        conn.execute("""
+            INSERT INTO billing_plans(
+                id,slug,name,amount_minor,currency,billing_interval,credits_per_period,seat_limit
+            ) VALUES('browser-paid','browser-paid','Browser Paid',2500,'USD','month',1000,4)
+        """)
+
+    with sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context()
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def login(target, owner):
+            target.goto(browser_origin)
+            target.locator("#loginEmail").fill(f"{owner}@test.invalid")
+            target.locator("#loginPassword").fill(password)
+            target.locator("#loginButton").click()
+            expect(target.locator("#employeeCount")).to_have_text("6")
+            target.get_by_role("button", name="Billing & Team").click()
+            expect(target.locator("#billingMessage")).to_have_text("")
+
+        def webhook(event_id, event_type, obj):
+            raw = json.dumps({"id": event_id, "type": event_type, "data": {"object": obj}})
+            timestamp = int(time.time())
+            signature = hmac.new(
+                secret.encode(), f"{timestamp}.{raw}".encode(), hashlib.sha256,
+            ).hexdigest()
+            response = context.request.post(
+                browser_origin + "/billing/webhooks/stripe", data=raw,
+                headers={"Content-Type": "application/json",
+                         "Stripe-Signature": f"t={timestamp},v1={signature}"},
+            )
+            assert response.status == 200, response.text()
+
+        login(page, "payment-browser")
+        expect(page.locator("#billingAdminPayments")).to_have_count(0)
+        page.locator("#billingPaymentProvider").select_option("stripe")
+        page.locator('[data-plan-id="browser-paid"]').click()
+        expect(page.locator("#checkoutMessage")).to_contain_text("No provider request or payment occurred")
+        with main.database().read() as conn:
+            operation = conn.execute("""
+                SELECT checkout_id,provider_resource_id FROM billing_provider_operation_events
+                WHERE owner_id='payment-browser' AND status='pending'
+            """).fetchone()
+        webhook("evt_browser_setup", "checkout.session.completed", {
+            "id": operation["provider_resource_id"], "client_reference_id": operation["checkout_id"],
+            "mode": "subscription", "payment_status": "unpaid", "subscription": "sub_browser",
+        })
+        webhook("evt_browser_payment_failed", "invoice.payment_failed", {
+            "id": "in_browser", "subscription": "sub_browser", "payment_intent": "pi_browser",
+            "amount_due": 2500, "currency": "usd",
+        })
+        webhook("evt_browser_paid", "invoice.paid", {
+            "id": "in_browser", "subscription": "sub_browser", "payment_intent": "pi_browser",
+            "amount_paid": 2500, "currency": "usd",
+        })
+        page.get_by_role("button", name="Billing & Team").click()
+        expect(page.locator(".billing-checkouts")).to_contain_text("succeeded")
+        page.get_by_role("button", name="Request refund", exact=True).click()
+        expect(page.locator(".billing-refund-status")).to_contain_text("requested")
+
+        reviewer_context = browser.new_context()
+        reviewer = reviewer_context.new_page()
+        login(reviewer, "payment-reviewer")
+        expect(reviewer.locator("#billingAdminRefunds")).to_contain_text("Refund review")
+        reviewer.locator('[data-refund-decision="approve"]').click()
+        expect(reviewer.locator("#billingAdminMessage")).to_contain_text("Refund approved")
+        with main.database().read() as conn:
+            refund = conn.execute("""
+                SELECT provider_resource_id FROM billing_provider_operation_events
+                WHERE owner_id='payment-browser' AND operation='refund' AND status='pending'
+            """).fetchone()[0]
+        webhook("evt_browser_refund", "refund.updated", {
+            "id": refund, "payment_intent": "pi_browser", "amount": 2500, "status": "succeeded",
+        })
+        page.get_by_role("button", name="Billing & Team").click()
+        expect(page.locator(".billing-refund-status")).to_contain_text("processed")
+        page.locator("#cancelSubscription").click()
+        expect(page.locator("#cancelSubscription")).to_have_text("Cancellation scheduled")
+        webhook("evt_browser_cancel", "customer.subscription.deleted", {"id": "sub_browser"})
+        reviewer.locator("#runBillingReconcile").click()
+        expect(reviewer.locator("#billingAdminMessage")).to_contain_text("healthy")
+        with main.database().read() as conn:
+            assert conn.execute("""
+                SELECT status FROM billing_subscriptions WHERE owner_id='payment-browser'
+            """).fetchone()[0] == "canceled"
+            assert conn.execute("""
+                SELECT count(*) FROM billing_provider_operation_events WHERE network_attempts<>0
+            """).fetchone()[0] == 0
+        assert not errors
+        browser.close()
+
+
 def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin, inbox):
     owner_password = secrets.token_urlsafe(18)
     member_password = secrets.token_urlsafe(18)

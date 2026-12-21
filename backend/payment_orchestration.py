@@ -86,7 +86,7 @@ class SyntheticTransport:
                 amount = fields.get("amount", [None])[0]
                 if not payment_id or not amount or not amount.isdecimal():
                     raise ValueError("Invalid synthetic refund request")
-                refund_id = self._id("re_test_nexai", payment_id + ":" + amount)
+                refund_id = self._id("re_test_nexai", headers["Idempotency-Key"])
                 return self._json(200, {
                     "id": refund_id,
                     "status": "pending",
@@ -139,7 +139,7 @@ class SyntheticTransport:
             if type(amount) is not int:
                 raise ValueError("Invalid synthetic refund request")
             return self._json(200, {
-                "id": self._id("rfnd_nexai", payment_id + ":" + str(amount)),
+                "id": self._id("rfnd_nexai", json.dumps(payload, sort_keys=True)),
                 "status": "pending",
                 "payment_id": payment_id,
                 "amount": amount,

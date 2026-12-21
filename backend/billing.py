@@ -872,13 +872,13 @@ def _handle_invoice_paid(conn, data, now, provider="mock"):
         conn.execute("""
             UPDATE billing_subscriptions
             SET status='active',current_period_start=?,current_period_end=?,updated_at=?
-            WHERE owner_id=? AND id=? AND status='past_due'
+            WHERE owner_id=? AND id=? AND status IN ('past_due','incomplete')
         """, (
             existing["period_start"], existing["period_end"], now,
             existing["owner_id"], existing["subscription_id"],
         ))
         activated_checkout = None
-        if existing["subscription_status"] == "past_due":
+        if existing["subscription_status"] in {"past_due", "incomplete"}:
             provider_subscription_id = (
                 existing["external_subscription_id"].split(":", 1)[1]
                 if isinstance(existing["external_subscription_id"], str)
@@ -1842,6 +1842,21 @@ def router(database, current_customer):
             "expired": "expired",
             "cancelled": "failed",
         }.get(existing_status, "pending")
+        if existing_status == "completed" and body.provider in {"stripe", "razorpay"}:
+            with database().read() as conn:
+                operation = conn.execute("""
+                    SELECT status FROM billing_provider_operation_events
+                    WHERE owner_id=? AND provider=? AND operation='checkout' AND checkout_id=?
+                    ORDER BY sequence DESC LIMIT 1
+                """, (owner_id, body.provider, checkout_id)).fetchone()
+            return {
+                "status": existing_status,
+                "payment_status": "succeeded" if operation and operation["status"] == "succeeded"
+                                  else "pending",
+                "provider": body.provider,
+                "checkout_id": checkout_id,
+                "checkout_url": None,
+            }
         if payment_status != "pending":
             return {
                 "status": existing_status,
@@ -1936,10 +1951,7 @@ def router(database, current_customer):
         with database().transaction() as conn:
             customer = accounts.recheck(conn, customer)
             owner_id = _billing_owner(conn, customer["id"])
-            conn.execute("""
-                UPDATE billing_checkout_sessions SET status='expired'
-                WHERE owner_id=? AND status='pending' AND expires_at<=?
-            """, (owner_id, now))
+            _expire_pending_checkouts(conn, owner_id, now)
             rows = conn.execute("""
                 SELECT c.id,c.plan_id,c.status,c.expires_at,c.created_at,
                        coalesce(op.provider,i.provider,c.payment_provider) AS provider,

@@ -56,10 +56,10 @@ prevent replay and event-ID conflicts. Checkout IDs, amounts, currency,
 subscription references, and refund amounts are matched against owner-scoped
 server records; browser-supplied payment claims and prices are not accepted.
 
-The test-mode HTTP adapters remain separate from the billing application and
-are exercised only with mocked transports. They are not called by synthetic
-checkout or webhook routes. No real provider request or production credential
-was used.
+Billing uses the provider request adapters with an explicitly injected
+in-process synthetic transport. Their default HTTPS transports are never used
+by billing routes. Standalone HTTP-adapter tests inject mocked transports.
+No real provider request or production credential was used.
 
 Revision 10's `billing_synthetic_provider_intents` table stores only a request
 digest and immutable `not_submitted` state. Revision 12 adds an owner-scoped,
