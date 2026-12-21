@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Added synthetic-only Stripe/Razorpay billing orchestration, verified webhook
+  normalization, idempotent checkout/refund/subscription lifecycle handling,
+  administrator refund review, and provider-operation state history. Live
+  payment processing remains disabled; synthetic transports make no network
+  requests.
+- Added SQLite schema revision 12, an append-only provider-operation event
+  ledger with tenant-scoped references and a zero-network-attempt constraint.
+- Expanded billing customer/admin surfaces and synthetic backend, concurrency,
+  security, migration, and browser regressions.
+
 ## v1.0.0-rc.1 — 2026-12-15
 
 Initial release-candidate preparation for the NEX AI 1.0 line. This candidate

@@ -303,7 +303,7 @@ def test_backup_with_uncheckpointed_wal_and_restore_cannot_replay(tmp_path):
     assert not (tmp_path / "invalid.db").exists()
 
 
-def test_schema11_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
+def test_schema12_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v7.db", tmp_path / "synthetic-v7.snapshot"
     with monkeypatch.context() as v7:
         v7.setattr(schema, "REVISIONS", schema.REVISIONS[:7])
@@ -322,11 +322,11 @@ def test_schema11_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert conn.execute("SELECT id FROM customers").fetchone()[0] == "synthetic-owner"
 
-    upgraded = tmp_path / "synthetic-v11.db"
+    upgraded = tmp_path / "synthetic-v12.db"
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 11
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 12
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -371,14 +371,14 @@ def test_schema11_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         """)
         schema.verify_integrity(conn)
 
-    snapshot11, restored11 = tmp_path / "synthetic-v11.snapshot", tmp_path / "restored-v11.db"
-    backup(upgraded, snapshot11)
-    verify(snapshot11)
+    snapshot12, restored12 = tmp_path / "synthetic-v12.snapshot", tmp_path / "restored-v12.db"
+    backup(upgraded, snapshot12)
+    verify(snapshot12)
     with pytest.raises(ValueError, match="restore"):
-        rollback(snapshot11, tmp_path / "unsafe-v11-rollback.db")
-    restore(snapshot11, restored11)
-    with Database(restored11).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        rollback(snapshot12, tmp_path / "unsafe-v12-rollback.db")
+    restore(snapshot12, restored12)
+    with Database(restored12).read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -406,11 +406,14 @@ def test_schema11_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
             FROM billing_synthetic_provider_intents
             WHERE owner_id='synthetic-owner'
         """).fetchone()) == ("stripe", "not_submitted", 0)
+        assert conn.execute("""
+            SELECT count(*) FROM billing_provider_operation_events
+        """).fetchone()[0] == 0
         schema.verify_integrity(conn)
-    verify(snapshot11)
+    verify(snapshot12)
 
 
-def test_schema8_snapshot_rolls_back_and_upgrades_to_schema11_in_isolation(tmp_path, monkeypatch):
+def test_schema8_snapshot_rolls_back_and_upgrades_to_schema12_in_isolation(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v8.db", tmp_path / "synthetic-v8.snapshot"
     with monkeypatch.context() as v8:
         v8.setattr(schema, "REVISIONS", schema.REVISIONS[:8])
@@ -435,10 +438,10 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema11_in_isolation(tmp_p
             WHERE type='table' AND name='billing_plans'
         """).fetchone()[0] == 0
 
-    upgraded = tmp_path / "synthetic-v11-from-v8.db"
+    upgraded = tmp_path / "synthetic-v12-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"

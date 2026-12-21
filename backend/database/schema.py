@@ -11,7 +11,7 @@ REVISIONS = (
     "004_workforce_engine.sql", "005_autonomous_workflows.sql",
     "006_knowledge_memory.sql", "007_computer_automation.sql", "008_ai_models.sql",
     "009_billing.sql", "010_synthetic_payment_intents.sql",
-    "011_phase4_agent.sql",
+    "011_phase4_agent.sql", "012_provider_operation_events.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -51,6 +51,7 @@ OWNED_TABLES = {
         "agent_browser_sessions", "computer_observations", "computer_action_proposals",
         "agent_commands", "agent_approvals", "agent_audit_log", "agent_execution_sessions",
     ),
+    12: ("billing_provider_operation_events",),
 }
 
 

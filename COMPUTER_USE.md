@@ -95,7 +95,7 @@ DNS-pinned HTTPS stream with a byte counter and a private temporary file;
 browser cookies and credentials are never forwarded to that downloader.
 Do not expose browser automation to untrusted callers.
 
-Application revision 11 incorporates Phase 4 migrations 1–8, including
+Application schema revision 11 incorporated Phase 4 migrations 1–8, including
 owner/device-scoped observations and the active-window identity binding.
 Use the [offline storage procedure](docs/backend-storage.md) for an existing
 database. No migration runs at server startup.

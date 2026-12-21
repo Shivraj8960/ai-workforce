@@ -1,11 +1,20 @@
 function billingMoney(amount, currency) {
-    const value = Number(amount || 0) / 100;
+    const exponents = {
+        AED: 2, AUD: 2, BHD: 3, BRL: 2, CAD: 2, CHF: 2, CNY: 2, CZK: 2,
+        DKK: 2, EUR: 2, GBP: 2, HKD: 2, IDR: 2, ILS: 2, INR: 2, JPY: 0,
+        KRW: 0, KWD: 3, MXN: 2, MYR: 2, NOK: 2, NZD: 2, PHP: 2, PLN: 2,
+        SEK: 2, SGD: 2, THB: 2, TRY: 2, USD: 2, ZAR: 2,
+    };
+    if (!Number.isSafeInteger(amount) || !Object.hasOwn(exponents, currency)) {
+        return "Price unavailable";
+    }
+    const value = amount / (10 ** exponents[currency]);
     try {
         return new Intl.NumberFormat(undefined, {
-            style: "currency", currency: currency || "USD",
+            style: "currency", currency,
         }).format(value);
     } catch {
-        return `${currency || "USD"} ${value.toFixed(2)}`;
+        return `${currency} ${value.toFixed(exponents[currency])}`;
     }
 }
 
@@ -25,14 +34,16 @@ async function renderBilling() {
     async function load() {
         message.textContent = "Loading billing details…";
         try {
-            const [overview, plansData, invoiceData] = await Promise.all([
+            const [overview, plansData, invoiceData, checkoutData] = await Promise.all([
                 api("/billing/overview"),
                 api("/billing/plans"),
                 api("/billing/invoices"),
+                api("/billing/checkouts"),
             ]);
             if (!content.isConnected) return;
             const plans = plansData.plans || [];
             const invoices = invoiceData.invoices || [];
+            const checkouts = checkoutData.checkouts || [];
             const organization = overview.organization;
             const currentPlan = overview.plan;
             content.innerHTML = `
@@ -58,10 +69,12 @@ async function renderBilling() {
                     <article class="card">
                         <div class="stat-label">Current plan</div>
                         <div class="stat-value">${escapeHtml(currentPlan?.name || "No plan")}</div>
-                        <div class="task-meta">${escapeHtml(overview.subscription?.status || "Choose an available plan")}</div>
+                        <div class="task-meta">${escapeHtml(overview.subscription?.cancel_at_period_end
+                            ? "Cancellation scheduled" : overview.subscription?.status || "Choose an available plan")}</div>
                         ${organization ? `<div class="task-meta billing-subline">${escapeHtml(organization.name)} · ${escapeHtml(overview.billing_role.replaceAll("_", " "))}</div>` : ""}
                         ${overview.subscription ? `<button id="cancelSubscription" class="wf-secondary billing-cancel"
-                            ${overview.can_manage_billing ? "" : "disabled"}>Cancel subscription</button>` : ""}
+                            ${overview.can_manage_billing || overview.subscription.cancel_at_period_end ? "" : "disabled"}>
+                            ${overview.subscription.cancel_at_period_end ? "Cancellation scheduled" : "Cancel subscription"}</button>` : ""}
                     </article>
                     <article class="card"><div class="stat-label">Available credits</div>
                         <div class="stat-value">${Number(overview.credits?.available || 0).toLocaleString()}</div>
@@ -74,9 +87,19 @@ async function renderBilling() {
                 <section class="card billing-section">
                     <div class="card-header"><div><h2>Available plans</h2>
                         <span class="task-meta">${overview.payment_provider_enabled
-                            ? "Synthetic payment mode is enabled in development."
+                            ? "Synthetic checkout simulation is enabled; no real payments are made."
                             : "Online payment processing is currently disabled."}</span></div>
                     </div>
+                    ${overview.payment_provider_enabled ? `<label class="task-meta">Synthetic provider
+                        <select id="billingPaymentProvider">
+                            ${(overview.payment_providers || ["stripe", "razorpay"]).map(provider =>
+                                `<option value="${escapeHtml(provider)}">${escapeHtml({
+                                    mock: "Local signed mock",
+                                    stripe: "Stripe (simulated)",
+                                    razorpay: "Razorpay (simulated)",
+                                }[provider] || provider)}</option>`
+                            ).join("")}
+                        </select></label>` : ""}
                     <div class="billing-plan-grid">${plans.length ? plans.map(plan => {
                         const paymentUnavailable = Number(plan.amount_minor) > 0
                             && !overview.payment_provider_enabled;
@@ -94,9 +117,11 @@ async function renderBilling() {
                                     `${key.replaceAll("_", " ")}: ${Number(value).toLocaleString()}`),
                             ].map(value => `<li>${escapeHtml(value)}</li>`).join("")}</ul>
                             <button type="button" data-plan-id="${escapeHtml(plan.id)}"
+                                data-plan-amount-minor="${Number(plan.amount_minor)}"
                                 ${!overview.can_manage_billing || isCurrentPlan || paymentUnavailable ? "disabled" : ""}
                                 ${paymentUnavailable ? 'title="Online payment processing is disabled"' : ""}>
-                                ${isCurrentPlan ? "Current plan" : paymentUnavailable ? "Unavailable" : "Select plan"}
+                                ${isCurrentPlan ? "Current plan" : paymentUnavailable ? "Unavailable"
+                                    : currentPlan ? "Change plan" : "Select plan"}
                             </button>
                         </article>`;
                     }).join("") : '<p class="task-meta">No plans are currently available.</p>'}</div>
@@ -112,7 +137,23 @@ async function renderBilling() {
                             ${["paid", "partially_refunded"].includes(invoice.status)
                                 ? `<button type="button" class="wf-secondary" data-refund-id="${escapeHtml(invoice.id)}">Request refund</button>`
                                 : ""}
+                            ${(invoice.refunds || []).length ? `<div class="task-meta billing-refund-status">${
+                                invoice.refunds.map(refund => `${escapeHtml(refund.status.replaceAll("_", " "))}` +
+                                    `${refund.approved && refund.status === "requested" ? " · approved, awaiting provider confirmation" : ""}`
+                                ).join(" · ")
+                            }</div>` : ""}
                         </article>`).join("") : '<p class="task-meta">No invoices yet.</p>'}</div>
+                </section>
+                <section class="card billing-section">
+                    <div class="card-header"><div><h2>Payment attempts</h2>
+                        <span class="task-meta">A checkout is not a payment; only a verified provider event updates your plan.</span></div></div>
+                    <div class="billing-checkouts">${checkouts.length ? checkouts.map(item => `
+                        <article class="billing-invoice"><div><strong>${escapeHtml(item.payment_status.replaceAll("_", " "))}</strong>
+                            <div class="task-meta">${escapeHtml(item.provider)} · ${new Date(item.created_at * 1000).toLocaleDateString()}</div></div>
+                            <div class="task-meta">${item.payment_status === "pending"
+                                ? `Expires ${new Date(item.expires_at * 1000).toLocaleString()}`
+                                : "No payment details are stored in the browser."}</div>
+                        </article>`).join("") : '<p class="task-meta">No checkout attempts.</p>'}</div>
                 </section>
                 ${organization ? `<section class="card billing-section">
                     <div class="card-header"><div><h2>Organization members</h2>
@@ -138,6 +179,8 @@ async function renderBilling() {
                     <div class="card-header"><div><h2>Platform billing controls</h2>
                         <span class="task-meta">Plan changes are operator-managed; reconciliation is read-only.</span></div>
                         <button type="button" class="wf-secondary" id="runBillingReconcile">Run reconciliation</button></div>
+                    <div id="billingAdminPayments"><p class="task-meta">Loading payment activity…</p></div>
+                    <div id="billingAdminRefunds"><p class="task-meta">Loading refund requests…</p></div>
                     <form id="billingCreatePlan" class="billing-admin-form">
                         <label>Plan slug<input name="slug" pattern="[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?" maxlength="64" required></label>
                         <label>Name<input name="name" maxlength="100" required></label>
@@ -150,7 +193,7 @@ async function renderBilling() {
                     </form><p id="billingAdminMessage" class="feedback" role="status"></p>
                 </section>` : ""}`;
             message.textContent = "";
-            bindPlanActions(overview, load);
+            bindPlanActions(overview, currentPlan, load);
             bindOnboarding();
             bindAcceptInvite(load);
             bindInvites();
@@ -346,20 +389,41 @@ async function renderBilling() {
         });
     }
 
-    function bindPlanActions(overview, reload) {
+    function bindPlanActions(overview, currentPlan, reload) {
+        const idempotencyKeys = new WeakMap();
         document.querySelectorAll("[data-plan-id]").forEach(button => {
             button.addEventListener("click", async () => {
                 const output = document.getElementById("checkoutMessage");
                 button.disabled = true;
-                output.textContent = "Preparing plan…";
+                output.textContent = currentPlan
+                    ? "Preparing plan change…" : "Preparing synthetic checkout…";
+                const provider = Number(button.dataset.planAmountMinor) === 0
+                    ? "mock"
+                    : content.querySelector("#billingPaymentProvider")?.value || "mock";
+                let idempotencyKey = idempotencyKeys.get(button);
+                if (!idempotencyKey) {
+                    idempotencyKey = globalThis.crypto?.randomUUID?.()
+                        || `checkout-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                    idempotencyKeys.set(button, idempotencyKey);
+                }
                 try {
-                    const result = await api("/billing/checkout", {
-                        method: "POST", body: { plan_id: button.dataset.planId },
+                    const result = await api(currentPlan
+                        ? "/billing/subscription/change" : "/billing/checkout", {
+                        method: "POST",
+                        body: {
+                            plan_id: button.dataset.planId,
+                            provider,
+                            idempotency_key: idempotencyKey,
+                        },
                     });
                     if (result.status === "requires_payment") {
-                        output.textContent = "A checkout session was prepared, but no payment was taken. Configure an approved provider to continue.";
+                        idempotencyKeys.delete(button);
+                        output.textContent = `Synthetic ${result.provider} checkout is pending. ` +
+                            "No provider request or payment occurred; a verified synthetic event is required to activate the plan.";
+                        await reload();
                     } else {
-                        output.textContent = "Plan activated.";
+                        idempotencyKeys.delete(button);
+                        output.textContent = currentPlan ? "Plan changed." : "Plan activated.";
                         await reload();
                     }
                 } catch (error) {
@@ -370,9 +434,13 @@ async function renderBilling() {
         });
         document.getElementById("cancelSubscription")?.addEventListener("click", async event => {
             const button = event.currentTarget;
+            if (overview.subscription?.cancel_at_period_end) return;
             button.disabled = true;
             try {
-                await api("/billing/subscription/cancel", { method: "POST" });
+                const result = await api("/billing/subscription/cancel", { method: "POST" });
+                message.textContent = result.status === "scheduled"
+                    ? "Cancellation is scheduled; access remains active until provider confirmation."
+                    : "Subscription canceled.";
                 await reload();
             } catch (error) {
                 message.textContent = error.message || "Cancellation failed.";
@@ -387,6 +455,7 @@ async function renderBilling() {
                         method: "POST", body: { reason: "Requested from billing dashboard" },
                     });
                     message.textContent = "Refund request submitted for review.";
+                    await reload();
                 } catch (error) {
                     message.textContent = error.message || "Refund request failed.";
                     button.disabled = false;
@@ -432,6 +501,70 @@ async function renderBilling() {
                 output.textContent = error.message || "Plan creation failed.";
             }
         });
+        loadAdminPaymentActivity();
+        async function loadAdminPaymentActivity() {
+            const paymentsHolder = document.getElementById("billingAdminPayments");
+            const refundsHolder = document.getElementById("billingAdminRefunds");
+            if (!paymentsHolder || !refundsHolder) return;
+            try {
+                const [payments, refunds] = await Promise.all([
+                    api("/billing/admin/payments"),
+                    api("/billing/admin/refunds"),
+                ]);
+                if (!paymentsHolder.isConnected || !refundsHolder.isConnected) return;
+                paymentsHolder.innerHTML = `
+                    <h3>Recent invoices</h3>
+                    ${(payments.invoices || []).length ? payments.invoices.map(invoice => `
+                        <article class="billing-invoice">
+                            <div><strong>${escapeHtml(invoice.status.replaceAll("_", " "))}</strong>
+                                <div class="task-meta">${escapeHtml(invoice.email)} · ${escapeHtml(invoice.plan_name)}</div></div>
+                            <div>${billingMoney(invoice.amount_minor, invoice.currency)}</div>
+                            <div class="task-meta">${Number(invoice.refund_count)} refund request(s)</div>
+                        </article>`).join("") : '<p class="task-meta">No invoices.</p>'}
+                    <h3>Provider operation states</h3>
+                    ${(payments.provider_operations || []).length ? payments.provider_operations.map(operation => `
+                        <article class="billing-invoice">
+                            <div><strong>${escapeHtml(operation.status.replaceAll("_", " "))}</strong>
+                                <div class="task-meta">${escapeHtml(operation.email)} · ${escapeHtml(operation.provider)} ${escapeHtml(operation.operation.replaceAll("_", " "))}</div></div>
+                            <div class="task-meta">${escapeHtml(operation.event_type)} · ${escapeHtml(operation.source)}</div>
+                            <div class="task-meta">Network attempts: ${Number(operation.network_attempts)}</div>
+                        </article>`).join("") : '<p class="task-meta">No synthetic provider operations.</p>'}`;
+                refundsHolder.innerHTML = `
+                    <h3>Refund review</h3>
+                    ${(refunds.refunds || []).length ? refunds.refunds.map(refund => `
+                        <article class="billing-invoice">
+                            <div><strong>${escapeHtml(refund.status.replaceAll("_", " "))}</strong>
+                                <div class="task-meta">${escapeHtml(refund.owner_email)} · ${escapeHtml(refund.requester_email)}</div>
+                                <div class="task-meta">${escapeHtml(refund.reason || "No reason provided")}</div></div>
+                            <div>${billingMoney(refund.amount_minor, refund.currency)}</div>
+                            ${refund.status === "requested" && !refund.approved ? `
+                                <button type="button" class="wf-secondary" data-refund-decision="approve"
+                                    data-refund-id="${escapeHtml(refund.id)}">Approve</button>
+                                <button type="button" class="wf-secondary" data-refund-decision="reject"
+                                    data-refund-id="${escapeHtml(refund.id)}">Reject</button>` :
+                                `<div class="task-meta">${refund.approved ? "Approved · awaiting provider confirmation" : "Reviewed"}</div>`}
+                        </article>`).join("") : '<p class="task-meta">No refund requests.</p>'}`;
+                refundsHolder.querySelectorAll("[data-refund-decision]").forEach(button => {
+                    button.addEventListener("click", async () => {
+                        button.disabled = true;
+                        try {
+                            const result = await api(
+                                `/billing/admin/refunds/${encodeURIComponent(button.dataset.refundId)}/decision`,
+                                { method: "POST", body: { decision: button.dataset.refundDecision } },
+                            );
+                            output.textContent = `Refund ${result.status}. Provider status: ${result.provider_status}.`;
+                            await loadAdminPaymentActivity();
+                        } catch (error) {
+                            output.textContent = error.message || "Refund review failed.";
+                            button.disabled = false;
+                        }
+                    });
+                });
+            } catch (error) {
+                paymentsHolder.textContent = error.message || "Payment activity is unavailable.";
+                refundsHolder.textContent = "Refund requests are unavailable.";
+            }
+        }
         document.getElementById("runBillingReconcile")?.addEventListener("click", async event => {
             const button = event.currentTarget;
             button.disabled = true;

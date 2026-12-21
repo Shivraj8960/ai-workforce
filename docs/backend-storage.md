@@ -8,7 +8,7 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **11**. Revision 3 adds identity, sessions,
+The application schema is at revision **12**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
 4 adds persistent workforce profiles, task controls and progress, workforce
 state projections, inter-agent messages, and provider-call metrics. Revision 5
@@ -26,7 +26,11 @@ evaluation records. Revision 9 adds plans, subscriptions, organization
 membership, invoices, refunds, credit journals, usage and notification records.
 Revision 10 adds an immutable, digest-only ledger for synthetic Stripe and
 Razorpay operation intents; its schema constraints record zero network attempts.
-Revision 11 incorporates the Phase 4 agent schema. An approved offline import
+Revision 11 incorporates the Phase 4 agent schema. Revision 12 adds an
+owner-scoped append-only provider-operation event ledger with bounded state
+transitions, request/idempotency/payload digests, owner-safe foreign keys and a
+zero-network-attempt constraint. It stores no credentials or request bodies.
+An approved offline import
 accepts a complete unversioned Phase 4 workforce store with migration ledger
 1–8. Its ledger and browser sessions become `agent_schema_migrations` and
 `agent_browser_sessions`, separate from release automation `browser_sessions`.
@@ -43,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 11 was rehearsed against temporary synthetic databases only;
+Schema revision 12 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact

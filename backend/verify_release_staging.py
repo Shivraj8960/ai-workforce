@@ -116,7 +116,11 @@ def _check_storage(run_dir, db_path, check):
     current = schema.VERSION
     # A version stamp alone is not proof of migration. Require a concrete
     # postcondition for each new revision before the release check can pass.
-    introduced = {10: "billing_synthetic_provider_intents", 11: "agent_devices"}
+    introduced = {
+        10: "billing_synthetic_provider_intents",
+        11: "agent_devices",
+        12: "billing_provider_operation_events",
+    }
     check(
         current == len(schema.REVISIONS)
         and set(introduced) == set(range(baseline + 1, current + 1)),
@@ -143,6 +147,10 @@ def _check_storage(run_dir, db_path, check):
             conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
             "payment intent ledger remains empty after disabled checkout",
         )
+        check(
+            conn.execute("SELECT count(*) FROM billing_provider_operation_events").fetchone()[0] == 0,
+            "provider operation event ledger remains empty after disabled checkout",
+        )
 
     for previous in range(baseline, current):
         source = run_dir / f"synthetic-revision-{previous}.db"
@@ -167,6 +175,10 @@ def _check_storage(run_dir, db_path, check):
             check(
                 conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
                 f"{upgrade}: empty payment intent ledger",
+            )
+            check(
+                conn.execute("SELECT count(*) FROM billing_provider_operation_events").fetchone()[0] == 0,
+                f"{upgrade}: empty provider operation event ledger",
             )
             conn.execute("""
                 INSERT INTO agent_devices(id,owner_id,name,credential_hash,status)
