@@ -1,6 +1,7 @@
 
 import asyncio
 import unittest
+import uuid
 from unittest.mock import AsyncMock
 
 import main
@@ -71,6 +72,60 @@ class AgentConnectionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.manager._connections[device_id],
             {ws2},
+        )
+
+    async def test_cancel_before_send_lock_is_acquired_prevents_late_dispatch(self):
+        device_id = "device-cancel-race"
+        command_id = str(uuid.uuid4())
+        websocket = AsyncMock()
+        send_lock = asyncio.Lock()
+        await send_lock.acquire()
+        self.manager._connections[device_id] = {websocket}
+        self.manager._send_locks[websocket] = send_lock
+        command = {
+            "type": "execute_command",
+            "command_id": command_id,
+            "action": "capture_screen",
+            "payload": {},
+        }
+
+        dispatch = asyncio.create_task(
+            self.manager.send_command(device_id, command),
+        )
+        await asyncio.sleep(0)
+        self.assertIn((device_id, command_id), self.manager._pending)
+
+        self.assertTrue(await self.manager.cancel_command(device_id, command_id))
+        send_lock.release()
+        with self.assertRaisesRegex(ConnectionError, "cancelled before dispatch"):
+            await dispatch
+
+        websocket.send_json.assert_not_awaited()
+        self.assertNotIn((device_id, command_id), self.manager._pending)
+        self.assertNotIn(
+            (device_id, command_id), self.manager._cancelled_before_send,
+        )
+
+    async def test_cancel_before_pending_registration_prevents_late_dispatch(self):
+        device_id = "device-cancel-before-registration"
+        command_id = str(uuid.uuid4())
+        websocket = AsyncMock()
+        self.manager._connections[device_id] = {websocket}
+        command = {
+            "type": "execute_command",
+            "command_id": command_id,
+            "action": "capture_screen",
+            "payload": {},
+        }
+
+        self.assertTrue(await self.manager.cancel_command(device_id, command_id))
+        with self.assertRaisesRegex(ConnectionError, "cancelled before dispatch"):
+            await self.manager.send_command(device_id, command)
+
+        websocket.send_json.assert_not_awaited()
+        self.assertNotIn((device_id, command_id), self.manager._pending)
+        self.assertNotIn(
+            (device_id, command_id), self.manager._cancelled_before_send,
         )
 
 

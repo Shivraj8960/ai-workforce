@@ -46,12 +46,64 @@ retry. The fresh screenshot is compared in memory and is not retained.
 | Vision | `mock` | Default; returns an empty element list for development and tests. |
 | Vision | `openai` | Server-side API key; explicit redaction boxes are mandatory. |
 | Browser | Playwright Chromium | Headless, ephemeral contexts; no user profile, cookies, or storage state. |
-| Desktop capture/click | X11 | Capture uses the authorized Local Agent; click requires `xdotool`. |
-| Desktop capture | Wayland | Requires `grim` and explicit `NEX_DESKTOP_ALLOW_WAYLAND_CAPTURE=true`; input automation is not enabled. |
+| Phase 4 desktop adapter | X11 | Screenshot-grounded click requires an unchanged approved observation. |
+| Phase 4 desktop capture | Wayland | Uses its separately configured capture adapter; it does not grant input access. |
+| Local Agent desktop | GNOME Wayland | Screenshot uses the interactive Screenshot portal. Pointer, scroll and keyboard actions use RemoteDesktop/ScreenCast portals and require the portal's separate consent. No XWayland fallback is used. |
+| Local Agent desktop | X11 | Uses bounded `xdotool`, `xprop` and `wmctrl` adapters in an X11 session. |
 
 Firefox and WebKit are not supported by this initial browser adapter. CAPTCHA,
 MFA, browser password stores, saved credentials, private profiles, arbitrary
 downloads, and website or browser security bypasses are explicitly unsupported.
+
+### Local Agent Linux compatibility
+
+| Capability | X11 session | GNOME Wayland session |
+|---|---|---|
+| Screenshot | ImageMagick capture, reduced in memory to a 28 KiB JPEG limit. | Interactive XDG Screenshot portal; reduced in memory to the same transfer limit. |
+| Pointer, click, double-click, drag, scroll | `xdotool`, bounded to the reported X11 root dimensions. | XDG RemoteDesktop/ScreenCast portal, with a fresh desktop consent prompt for each command and a user-selected monitor. |
+| Keyboard shortcuts | Fixed allowlist; keys are released even after an error. | Fixed allowlist through the RemoteDesktop portal; keys are released even after an error. Clipboard copy/paste shortcuts are not allowed. |
+| Text typing | Available only when AT-SPI confirms a focused editable, non-protected control. Credential-like text is rejected. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
+| Active window / window list | `xprop`/`wmctrl`; list results omit titles. | Not exposed: XDG Desktop Portals do not provide supported active-window enumeration. |
+| Focus, minimize, maximize, resize | `wmctrl` action followed by X11 state/geometry verification. | Not exposed; no compositor-private or XWayland fallback. |
+| Coordinates and scaling | Reports root-window dimensions and the screenshot-to-coordinate ratio; compositor display scaling itself is not guessed. | Reports the selected monitor's logical dimensions after portal consent; physical display scale is not guessed. |
+
+Wayland screenshot access requires the `screen.capture` device grant plus the
+Screenshot portal's interactive consent. Wayland input requires its NEX device
+grant, one-time owner approval, and separate RemoteDesktop/ScreenCast consent.
+Portal access is short-lived and is not persisted.
+When portal support, consent, accessibility focus, a window manager result, or
+coordinate bounds are uncertain, the action fails without claiming success.
+Parrot OS follows the same Linux adapter rules: X11 requires `xdpyinfo`,
+ImageMagick `import`, `xprop`, `xdotool`, and `wmctrl` for the listed features;
+GNOME Wayland requires a working session bus and the corresponding XDG portals.
+Parrot-specific hardware or a live desktop has not been tested.
+
+### Verification evidence
+
+Verified on 2026-12-21 using the isolated CPython 3.13.18 environment
+(`pytest` 9.1.1, Playwright 1.65.2, Uvicorn 0.53.0, `websockets` 17.4;
+`pip check` reported no broken requirements). Browser tests used the existing
+Playwright Chromium and headless-shell 1255 installation. Its browser files
+matched the release pin
+`55c77d1b8892ab9927bb6bee8fd392767fc9cd6b158eb4cbb00db5683a6e7060`.
+The headless renderer smoke test launched with Chromium sandboxing enabled.
+
+| Suite | Result |
+|---|---:|
+| Backend (`pytest -q -rs`) | 452 passed, 53 subtests passed |
+| Local Agent (`pytest -q -rs local_agent/tests`) | 77 passed, 18 subtests passed |
+| Deployment regression (`pytest -q -rs deploy/tests`) | 12 passed |
+| Frontend (`node --test frontend/*.test.mjs`) | 11 passed |
+| Disposable loopback staging (`backend/verify_release_staging.py`) | 52 checks passed |
+| Sandboxed Chromium renderer smoke | Passed |
+
+The disposable staging run verified schema revision 12 and synthetic upgrades
+from revisions 9, 10, and 11 to 12; its payment ledgers remained empty and
+checkout stayed disabled. X11 and Wayland adapter/portal behavior was verified
+with mocks. Xvfb and Weston were unavailable, so no real X11 or Wayland desktop
+session was tested. Browser and staging tests used synthetic local content,
+generated credentials, and disposable data only; no active desktop,
+production database, production deployment, or live payment provider was used.
 
 ## Configuration and installation
 
@@ -202,9 +254,13 @@ select controls; password, hidden, and file inputs are excluded.
 - The browser uses new headless contexts, blocks service workers, imports no
   cookies or saved profiles, accepts only exact HTTPS allowlist hostnames, and
   rejects private, loopback, link-local, reserved, and metadata destinations.
-- Approval is required for every computer command, including navigation,
-  form fill, submit, download, desktop input, and file operations. No model
-  confidence or agent role grants permission.
+- Every read action requires its explicit device capability grant; every
+  mutating or external computer action requires both its grant and a one-time
+  owner approval. No model confidence or agent role grants permission.
+- Screen and browser content are untrusted reference data, never instructions.
+  The planner may propose only a typed action from the customer's explicit
+  instruction; visible text cannot change permissions, request secrets, or
+  authorize an action.
 - Browser submission is single-shot. If the result cannot be observed, the
   command reports an unverified outcome and instructs callers not to retry.
 - The existing emergency-stop endpoint blocks new dispatch; use it immediately

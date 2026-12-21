@@ -6,6 +6,7 @@ import json
 import platform
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from .browser_runtime import BrowserOperationError, BrowserRuntime
@@ -47,7 +48,7 @@ class CommandExecutor:
         except asyncio.CancelledError:
             raise
         except TimeoutError:
-            await self.browser.close()
+            await self.close()
             result = self._result(command, False, error="Action exceeded the 30-second execution limit.")
         except (FileOperationError, BrowserOperationError, OSError, RuntimeError, ValueError) as exc:
             result = self._result(command, False, error=str(exc)[:500])
@@ -93,8 +94,13 @@ class CommandExecutor:
 
         if action in {
             "capture_screen", "get_active_window", "mouse_move", "mouse_click",
-            "scroll", "keyboard_type",
+            "mouse_drag", "scroll", "keyboard_type", "keyboard_shortcut",
+            "list_windows", "focus_window", "minimize_window",
+            "maximize_window", "resize_window",
         }:
+            execute_async = getattr(self.desktop, "execute_async", None)
+            if execute_async is not None:
+                return await execute_async(action, parameters)
             return await asyncio.to_thread(self.desktop.execute, action, parameters)
         raise RuntimeError("This Local Agent action is not implemented.")
 
@@ -102,6 +108,8 @@ class CommandExecutor:
     def _open_app(app):
         if platform.system() != "Linux" or app not in APP_ALLOWLIST:
             raise RuntimeError("Allowlisted application launch is unavailable on this platform.")
+        if not DesktopRuntime().capabilities(execution_enabled=True)["application_launch"]:
+            raise RuntimeError("Allowlisted application launch requires an active Linux desktop session.")
         executable = shutil.which(app)
         if not executable:
             raise RuntimeError(f"Allowlisted application is not installed: {app}")
@@ -116,7 +124,15 @@ class CommandExecutor:
             )
         except OSError:
             raise RuntimeError("Allowlisted application launch failed.") from None
-        return {"app": app, "pid": process.pid}
+        time.sleep(0.1)
+        if process.poll() is not None:
+            raise RuntimeError("Allowlisted application exited before process-start verification.")
+        return {
+            "app": app,
+            "pid": process.pid,
+            "verified": "process_started",
+            "visible_window_verified": False,
+        }
 
     @staticmethod
     def _result(command, success, *, data=None, error=None):
@@ -130,7 +146,12 @@ class CommandExecutor:
         }
 
     async def close(self):
-        await self.browser.close()
+        try:
+            cancel_active = getattr(self.desktop, "cancel_active", None)
+            if cancel_active is not None:
+                cancel_active()
+        finally:
+            await self.browser.close()
 
 
 def local_capabilities(execution_enabled=False):
@@ -148,7 +169,7 @@ def local_capabilities(execution_enabled=False):
         "features": {
             "application_launch": bool(execution_enabled and is_linux and any(
                 shutil.which(app) for app in APP_ALLOWLIST
-            )),
+            ) and desktop["application_launch"]),
             "browser_automation": bool(execution_enabled and is_linux and browser_installed),
             "file_operations": bool(execution_enabled and is_linux),
             "screen_capture": bool(execution_enabled and is_linux and desktop["screen_capture"]),
@@ -156,9 +177,21 @@ def local_capabilities(execution_enabled=False):
             "keyboard_control": bool(execution_enabled and is_linux and desktop["keyboard_control"]),
             "scrolling": bool(execution_enabled and is_linux and desktop["scrolling"]),
             "active_window": bool(execution_enabled and is_linux and desktop["active_window"]),
+            "window_enumeration": bool(
+                execution_enabled and is_linux and desktop["window_enumeration"]
+            ),
+            "window_management": bool(
+                execution_enabled and is_linux and desktop["window_management"]
+            ),
+            "keyboard_text": bool(
+                execution_enabled and is_linux and desktop["keyboard_text"]
+            ),
         },
         "display_server": desktop["display_server"],
         "desktop_dimensions": desktop["desktop_dimensions"],
+        "coordinate_space": desktop["coordinate_space"],
+        "display_scale": desktop["display_scale"],
+        "portal_consent_required": desktop["portal_consent_required"],
         "browser_profile": "ephemeral-isolated",
         "browser_install_required": bool(
             execution_enabled and is_linux and not browser_installed

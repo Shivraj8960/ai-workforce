@@ -2,3 +2,5 @@
 websockets>=17,<18
 keyring>=25,<26
 playwright>=1.65,<2
+dbus-next>=0.2.3,<0.3
+Pillow>=10,<14

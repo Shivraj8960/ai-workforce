@@ -8,8 +8,8 @@ from local_agent.security import parse_server_message, validate_execution_comman
 
 
 def v2_command(action="file_list", parameters=None, permissions=None, approval=None):
-    parameters = parameters or {"path": "."}
-    permissions = permissions or ["file.read"]
+    parameters = {"path": "."} if parameters is None else parameters
+    permissions = ["file.read"] if permissions is None else permissions
     envelope = {
         "type": "execute_command",
         "protocol_version": 2,
@@ -109,6 +109,65 @@ class Task6SecurityTests(unittest.TestCase):
             with self.subTest(action=command["action"]):
                 with self.assertRaises(ValueError):
                     validate_execution_command(command)
+
+    def test_linux_desktop_actions_keep_capability_binding_and_one_time_approval(self):
+        for action, parameters, permission in (
+            (
+                "mouse_drag",
+                {"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "duration_ms": 250},
+                "desktop.pointer",
+            ),
+            ("keyboard_shortcut", {"keys": ["CTRL", "L"]}, "desktop.keyboard"),
+            ("focus_window", {"window_id": "0x1234"}, "desktop.window"),
+            (
+                "resize_window",
+                {"window_id": "0x1234", "width": 1024, "height": 768},
+                "desktop.window",
+            ),
+        ):
+            with self.subTest(action=action):
+                command = v2_command(
+                    action, parameters, [permission], "synthetic-approval",
+                )
+                self.assertIs(validate_execution_command(command), command)
+                without_approval = dict(command, approval_reference=None)
+                unsigned = {
+                    key: value for key, value in without_approval.items()
+                    if key not in {"payload_sha256", "execution_status"}
+                }
+                packed = json.dumps(
+                    unsigned, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False, allow_nan=False,
+                )
+                without_approval["payload_sha256"] = hashlib.sha256(packed.encode()).hexdigest()
+                with self.assertRaises(ValueError):
+                    validate_execution_command(without_approval)
+
+    def test_linux_desktop_malformed_coordinates_keys_and_window_ids_fail_closed(self):
+        cases = (
+            ("mouse_drag", {
+                "from_x": True, "from_y": 2, "to_x": 3, "to_y": 4, "duration_ms": 250,
+            }, ["desktop.pointer"], "synthetic-approval"),
+            ("mouse_drag", {
+                "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "duration_ms": 2501,
+            }, ["desktop.pointer"], "synthetic-approval"),
+            ("keyboard_shortcut", {"keys": ["CTRL", "V"]},
+             ["desktop.keyboard"], "synthetic-approval"),
+            ("keyboard_type", {"text": "password: synthetic"},
+             ["desktop.keyboard"], "synthetic-approval"),
+            ("resize_window", {
+                "window_id": "0x1234;rm", "width": 1024, "height": 768,
+            }, ["desktop.window"], "synthetic-approval"),
+        )
+        for action, parameters, permissions, approval in cases:
+            with self.subTest(action=action, parameters=parameters):
+                with self.assertRaises(ValueError):
+                    validate_execution_command(v2_command(
+                        action, parameters, permissions, approval,
+                    ))
+
+        read_only = v2_command("list_windows", {}, ["screen.observe"])
+        self.assertIs(validate_execution_command(read_only), read_only)
 
     def test_json_duplicate_fields_are_rejected(self):
         with self.assertRaises(ValueError):

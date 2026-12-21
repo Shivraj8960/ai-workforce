@@ -74,8 +74,13 @@ def create_router(
             else "file_operations" if action.startswith("file_")
             else "screen_capture" if action == "capture_screen"
             else "active_window" if action == "get_active_window"
+            else "window_enumeration" if action == "list_windows"
+            else "window_management" if action in {
+                "focus_window", "minimize_window", "maximize_window", "resize_window",
+            }
             else "mouse_control" if action.startswith("mouse_")
-            else "keyboard_control" if action == "keyboard_type"
+            else "keyboard_text" if action == "keyboard_type"
+            else "keyboard_control" if action == "keyboard_shortcut"
             else "scrolling" if action == "scroll"
             else None
         )
@@ -278,14 +283,55 @@ def create_router(
         )
 
     @api.delete("/computer/agent/devices/{device_record_id}/permissions/{capability}")
-    def revoke_permission(
+    async def revoke_permission(
         device_record_id: str,
         capability: str,
         customer: dict = Depends(get_current_customer),
     ):
-        return get_automation_store().revoke(
-            customer["id"], device_record_id, capability,
+        owner = customer["id"]
+        result = get_automation_store().revoke(
+            owner, device_record_id, capability,
         )
+        affected_actions = {
+            action for action, definition in CAPABILITIES.items()
+            if definition[0] == capability
+        }
+        with database().read() as conn:
+            rows = conn.execute("""
+                SELECT id,state,approval_reference FROM computer_commands
+                WHERE owner_id=? AND device_record_id=?
+                  AND state IN (
+                    'awaiting_approval','approved','dispatched','acknowledged','executing'
+                  )
+            """, (owner, device_record_id)).fetchall()
+        store = get_automation_store()
+        service = get_computer_agent_service()
+        for row in rows:
+            command = store.get_command(owner, row["id"])
+            if command["action"] not in affected_actions:
+                continue
+            if row["approval_reference"] and row["state"] == "awaiting_approval":
+                try:
+                    service.deny_action(owner, row["approval_reference"])
+                except PolicyError:
+                    pass
+            try:
+                store.transition(
+                    owner, row["id"], "cancelled",
+                    detail="Required device permission was revoked",
+                )
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                continue
+            try:
+                # The connection manager also records cancellation when send
+                # registration is racing this revocation, so no late dispatch
+                # can arrive after permission removal.
+                await agent_connections.cancel_command(device_record_id, row["id"])
+            except (ConnectionError, OSError):
+                pass
+        return result
 
     @api.post("/computer/agent/devices/{device_record_id}/commands", status_code=201,
               responses={202: {"description": "Phase 4 command pending approval"}})
@@ -408,11 +454,10 @@ def create_router(
                 )
             except PolicyError:
                 pass
-        if command["state"] in {"dispatched", "acknowledged", "executing"}:
-            await agent_connections.cancel_command(
-                command["device_record_id"], command_id,
-            )
         store.transition(owner, command_id, "cancelled", detail="Cancelled by the customer")
+        await agent_connections.cancel_command(
+            command["device_record_id"], command_id,
+        )
         return store.get_command(owner, command_id)
 
     @api.get("/computer/agent/commands")
