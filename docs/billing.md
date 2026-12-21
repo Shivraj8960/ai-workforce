@@ -1,7 +1,7 @@
 # Billing and team workspace
 
-Billing is stored in the application's SQLite database at schema revision 10.
-An existing revision-9 database is not migrated automatically at startup; use
+Billing is stored in the application's SQLite database at schema revision 12.
+An existing revision-11 database is not migrated automatically at startup; use
 the existing approved offline backup/migration procedure before deploying this
 code. No live database migration is part of the implementation or test flow.
 
@@ -24,39 +24,53 @@ code. No live database migration is part of the implementation or test flow.
 
 ## Payment safety
 
-`NEX_BILLING_PROVIDER` defaults to `disabled`. No provider transport is wired
-to the billing routes. Paid checkout is unavailable unless the explicit
-development-only mock settings are present:
+`NEX_BILLING_PROVIDER` defaults to `disabled`. Paid checkout is unavailable
+unless the explicit development-only mock settings are present:
 
 - `NEX_ENV=development`
 - `NEX_BILLING_PROVIDER=mock`
 - `NEX_BILLING_ALLOW_MOCK=true`
-- `NEX_BILLING_WEBHOOK_SECRET` set to at least 32 characters
+- `NEX_BILLING_WEBHOOK_SECRET` set to at least 32 characters for the local
+  signed mock provider
+- `NEX_BILLING_SYNTHETIC_STRIPE_WEBHOOK_SECRET` and/or
+  `NEX_BILLING_SYNTHETIC_RAZORPAY_WEBHOOK_SECRET` set to at least 32 characters
+  before enabling each corresponding synthetic provider
 
 When the API reports payment processing disabled, the customer billing page
 keeps zero-price plan selection available but disables paid-plan actions and
 labels them unavailable. This does not constitute a checkout or payment flow.
 
-Mock checkout returns no external checkout URL and never charges money. The
-mock webhook accepts signed `checkout.completed`, `invoice.paid`, and
-`refund.processed` events. HMAC verification occurs before event parsing;
-provider event IDs and payload hashes prevent replay or event-ID conflicts.
-Stripe/Razorpay webhook helpers verify only locally generated synthetic
-fixtures. Test-mode transport clients also implement Stripe Checkout Session,
-refund and subscription-cancel calls, and Razorpay Order, refund and
-subscription-cancel calls. Their regression tests inject mocked responses;
-they never contact a provider. The transports accept test-mode key prefixes
-only and are not registered with billing routes. Explicitly invoking a transport
-with its default HTTPS transport can contact the provider's test-mode API, so
-do so only with separate authorization. Razorpay uses a deterministic receipt
-for reconciliation and never retries an ambiguous request automatically.
+Mock checkout returns no external checkout URL and never charges money. In
+development, customers may choose synthetic Stripe or Razorpay checkout; the
+application routes those requests only through an in-process deterministic
+transport. It constructs provider-shaped requests and fixed responses but
+opens no socket, returns no hosted checkout URL, and cannot complete a payment
+without a signed synthetic webhook. Recurring subscriptions remain incomplete
+until an initial paid-invoice event is verified. Subscription cancellation and
+refund requests likewise remain pending until a verified event confirms them.
 
-The revision-10 `billing_synthetic_provider_intents` table remains strictly
-synthetic: it stores only a request digest and immutable `not_submitted` state,
-and its constraints require `network_attempts=0`. `NEX_BILLING_LIVE_ENABLED=true`
-fails startup, and `NEX_BILLING_PROVIDER=stripe|razorpay` is rejected. No live
-payment credentials were configured or read; all transport tests use mocked
-responses and synthetic test keys.
+Mock webhooks accept signed internal events. Synthetic Stripe and Razorpay
+webhooks are verified against separate synthetic secrets before JSON parsing
+and normalized to the same internal lifecycle. Event IDs and payload hashes
+prevent replay and event-ID conflicts. Checkout IDs, amounts, currency,
+subscription references, and refund amounts are matched against owner-scoped
+server records; browser-supplied payment claims and prices are not accepted.
+
+Billing uses the provider request adapters with an explicitly injected
+in-process synthetic transport. Their default HTTPS transports are never used
+by billing routes. Standalone HTTP-adapter tests inject mocked transports.
+No real provider request or production credential was used.
+
+Revision 10's `billing_synthetic_provider_intents` table stores only a request
+digest and immutable `not_submitted` state. Revision 12 adds an owner-scoped,
+append-only provider-operation event ledger with constrained transitions,
+provider idempotency and payload digests, and foreign keys to checkout,
+subscription, and refund records. Both tables enforce `network_attempts=0`;
+neither stores credentials or request bodies. The additive migration does not
+rewrite billing rows. Startup still rejects an existing database at another
+revision; revision-11 databases require the separately approved offline
+backup, migration, and recovery workflow. `NEX_BILLING_LIVE_ENABLED=true`
+fails startup, and `NEX_BILLING_PROVIDER=stripe|razorpay` remains rejected.
 
 ## Teams, onboarding, and notifications
 
@@ -111,6 +125,6 @@ queries.
 
 ## Synthetic verification
 
-Billing tests use the autouse temporary database fixture, synthetic accounts,
-a loopback SMTP sink and signed local payloads. Migration/restore/rollback coverage uses only
-temporary synthetic databases and includes migration to revision 10.
+Billing tests use temporary databases, synthetic accounts, a loopback SMTP sink,
+and signed local payloads. Migration, restore, integrity, and rollback coverage
+uses temporary synthetic databases and includes migration to revision 12.

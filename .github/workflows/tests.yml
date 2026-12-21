@@ -115,7 +115,7 @@ jobs:
       - name: Local Agent regression and real Chromium integration
         run: python -m pytest -q -rs --junitxml="${RUNNER_TEMP}/local-agent-results.xml" local_agent/tests
       - name: Frontend API/session tests
-        run: node --test frontend/test_app_api.test.mjs
+        run: node --test frontend/*.test.mjs
       - name: Frontend JavaScript syntax
         run: |
           for file in frontend/*.js; do node --check "$file"; done

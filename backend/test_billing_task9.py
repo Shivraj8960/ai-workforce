@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from urllib.parse import urlsplit
@@ -83,6 +84,40 @@ def _signed_event(workspace, event_id, event_type, data, *, secret):
         "/billing/webhooks/mock",
         content=raw,
         headers={"Content-Type": "application/json", "X-NEX-Signature": signature},
+    )
+
+
+def _signed_stripe_event(workspace, event_id, event_type, data, *, secret):
+    raw = json.dumps({
+        "id": event_id, "type": event_type, "data": data,
+    }, separators=(",", ":")).encode()
+    timestamp = int(time.time())
+    signature = hmac.new(
+        secret.encode(), str(timestamp).encode() + b"." + raw, hashlib.sha256,
+    ).hexdigest()
+    return workspace.client.post(
+        "/billing/webhooks/stripe",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "Stripe-Signature": f"t={timestamp},v1={signature}",
+        },
+    )
+
+
+def _signed_razorpay_event(workspace, event_id, event_type, data, *, secret):
+    raw = json.dumps({
+        "event": event_type, "payload": data,
+    }, separators=(",", ":")).encode()
+    signature = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return workspace.client.post(
+        "/billing/webhooks/razorpay",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": signature,
+            "X-Razorpay-Event-Id": event_id,
+        },
     )
 
 
@@ -675,6 +710,31 @@ def test_signed_mock_checkout_ledger_replay_refund_and_reconciliation(
         {"reason": "Synthetic refund request"}, status=201,
     )
     assert requested["status"] == "requested"
+    unauthorized_approval = workspace.raw(
+        f"/billing/admin/refunds/{requested['id']}/decision",
+        owner="billing-owner", method="POST", body={"decision": "approve"},
+    )
+    assert unauthorized_approval.status_code == 403
+    unapproved_refund = _signed_event(
+        workspace, "synthetic-unapproved-refund", "refund.processed", {
+            "payment_id": "synthetic-payment-1",
+            "refund_id": "synthetic-refund-unapproved",
+            "amount_minor": 2500,
+        }, secret=secret,
+    )
+    assert unapproved_refund.status_code == 409
+    approval = workspace(
+        f"/billing/admin/refunds/{requested['id']}/decision",
+        {"decision": "approve"}, owner="billing-operator",
+    )
+    assert approval == {
+        "status": "approved", "provider_status": "not_submitted", "duplicate": False,
+    }
+    repeated_approval = workspace(
+        f"/billing/admin/refunds/{requested['id']}/decision",
+        {"decision": "approve"}, owner="billing-operator",
+    )
+    assert repeated_approval["duplicate"] is True
     mismatched_refund = _signed_event(
         workspace, "synthetic-refund-mismatch", "refund.processed", {
             "payment_id": "synthetic-payment-1",
@@ -730,6 +790,402 @@ def test_signed_mock_checkout_ledger_replay_refund_and_reconciliation(
     )
     assert replay.status_code == 200 and replay.json()["duplicate"] is True
     assert workspace.raw("/billing/credits/ledger").json()["balance"] == 950
+
+
+@pytest.mark.parametrize("provider", ["stripe", "razorpay"])
+def test_synthetic_provider_checkout_webhook_is_idempotent_and_never_opens_socket(
+    billing_workspace, monkeypatch, provider,
+):
+    import http.client
+
+    workspace = billing_workspace
+    secret = f"synthetic-{provider}-webhook-secret-never-live-32"
+    monkeypatch.setenv("NEX_ENV", "development")
+    monkeypatch.setenv("NEX_BILLING_PROVIDER", "mock")
+    monkeypatch.setenv("NEX_BILLING_ALLOW_MOCK", "true")
+    monkeypatch.setenv(
+        f"NEX_BILLING_SYNTHETIC_{provider.upper()}_WEBHOOK_SECRET", secret,
+    )
+
+    def no_https(*_args, **_kwargs):
+        pytest.fail("synthetic provider orchestration must not create an HTTPS connection")
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", no_https)
+    plan = workspace("/billing/admin/plans", {
+        "slug": f"synthetic-{provider}-once",
+        "name": f"Synthetic {provider} one-time",
+        "amount_minor": 2500,
+        "currency": "USD",
+        "billing_interval": "once",
+        "credits_per_period": 1000,
+        "seat_limit": 4,
+        "is_public": True,
+        "entitlements": {},
+    }, owner="billing-operator", status=201)["plan"]
+    request = {
+        "plan_id": plan["id"],
+        "provider": provider,
+        "idempotency_key": f"checkout-idempotency-{provider}-e2e-0001",
+    }
+    checkout = workspace("/billing/checkout", request)
+    repeated = workspace("/billing/checkout", request)
+    assert checkout["provider"] == provider
+    assert checkout["checkout_url"] is None
+    assert repeated["checkout_id"] == checkout["checkout_id"]
+    assert repeated["provider_session_id"] == checkout["provider_session_id"]
+    with main.database().read() as conn:
+        assert [row[0] for row in conn.execute("""
+            SELECT status FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND checkout_id=?
+            ORDER BY sequence
+        """, (checkout["checkout_id"],))] == ["prepared", "pending"]
+
+    if provider == "stripe":
+        wrong_session = _signed_stripe_event(
+            workspace, "evt_synthetic_stripe_wrong_session",
+            "checkout.session.completed", {
+                "object": {
+                    "id": "cs_test_wrong_session",
+                    "client_reference_id": checkout["checkout_id"],
+                    "metadata": {"checkout_id": checkout["checkout_id"]},
+                    "mode": "payment",
+                    "payment_status": "paid",
+                    "payment_intent": "pi_synthetic_wrong_session",
+                    "amount_total": 2500,
+                    "currency": "usd",
+                },
+            }, secret=secret,
+        )
+        assert wrong_session.status_code == 409
+        completed = _signed_stripe_event(
+            workspace, "evt_synthetic_stripe_once", "checkout.session.completed", {
+                "object": {
+                    "id": checkout["provider_session_id"],
+                    "client_reference_id": checkout["checkout_id"],
+                    "metadata": {"checkout_id": checkout["checkout_id"]},
+                    "mode": "payment",
+                    "payment_status": "paid",
+                    "payment_intent": "pi_synthetic_stripe_e2e",
+                    "amount_total": 2500,
+                    "currency": "usd",
+                },
+            }, secret=secret,
+        )
+    else:
+        wrong_session = _signed_razorpay_event(
+            workspace, "evt_synthetic_razorpay_wrong_session", "payment.captured", {
+                "payment": {"entity": {
+                    "id": "pay_synthetic_wrong_session",
+                    "order_id": "order_wrong_session",
+                    "amount": 2500,
+                    "currency": "USD",
+                    "notes": {"checkout_id": checkout["checkout_id"]},
+                }},
+            }, secret=secret,
+        )
+        assert wrong_session.status_code == 409
+        completed = _signed_razorpay_event(
+            workspace, "evt_synthetic_razorpay_once", "payment.captured", {
+                "payment": {"entity": {
+                    "id": "pay_synthetic_razorpay_e2e",
+                    "order_id": checkout["provider_session_id"],
+                    "amount": 2500,
+                    "currency": "USD",
+                    "notes": {"checkout_id": checkout["checkout_id"]},
+                }},
+            }, secret=secret,
+        )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "processed"
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1000
+    history = workspace.raw("/billing/checkouts").json()["checkouts"]
+    assert history[0]["payment_status"] == "succeeded"
+    with main.database().read() as conn:
+        operation = conn.execute("""
+            SELECT provider,status,network_attempts,provider_event_id
+            FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND checkout_id=?
+            ORDER BY sequence DESC LIMIT 1
+        """, (checkout["checkout_id"],)).fetchone()
+        assert tuple(operation)[:3] == (provider, "succeeded", 0)
+        if provider == "stripe":
+            assert operation["provider_event_id"] == "evt_synthetic_stripe_once"
+        else:
+            assert operation["provider_event_id"].startswith("sha256:")
+
+    replay = completed
+    if provider == "stripe":
+        replay = _signed_stripe_event(
+            workspace, "evt_synthetic_stripe_once", "checkout.session.completed", {
+                "object": {
+                    "id": checkout["provider_session_id"],
+                    "client_reference_id": checkout["checkout_id"],
+                    "metadata": {"checkout_id": checkout["checkout_id"]},
+                    "mode": "payment",
+                    "payment_status": "paid",
+                    "payment_intent": "pi_synthetic_stripe_e2e",
+                    "amount_total": 2500,
+                    "currency": "usd",
+                },
+            }, secret=secret,
+        )
+    else:
+        replay = _signed_razorpay_event(
+            workspace, "evt_synthetic_razorpay_once", "payment.captured", {
+                "payment": {"entity": {
+                    "id": "pay_synthetic_razorpay_e2e",
+                    "order_id": checkout["provider_session_id"],
+                    "amount": 2500,
+                    "currency": "USD",
+                    "notes": {"checkout_id": checkout["checkout_id"]},
+                }},
+            }, secret=secret,
+        )
+    assert replay.status_code == 200 and replay.json()["duplicate"] is True
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1000
+    completed_again = workspace("/billing/checkout", request)
+    assert completed_again["payment_status"] == "succeeded"
+
+    if provider == "stripe":
+        invoice_id = workspace.raw("/billing/invoices").json()["invoices"][0]["id"]
+        refund = workspace(
+            f"/billing/invoices/{invoice_id}/refund-requests",
+            {"amount_minor": 500, "reason": "synthetic partial refund"},
+            status=201,
+        )
+        approved = workspace(
+            f"/billing/admin/refunds/{refund['id']}/decision",
+            {"decision": "approve"},
+            owner="billing-operator",
+        )
+        assert approved["status"] == "approved"
+        assert approved["provider_status"] == "pending"
+        with main.database().read() as conn:
+            provider_refund_id = conn.execute("""
+                SELECT provider_resource_id
+                FROM billing_provider_operation_events
+                WHERE owner_id='billing-owner' AND refund_id=?
+                  AND status='pending'
+                ORDER BY sequence DESC LIMIT 1
+            """, (refund["id"],)).fetchone()[0]
+        wrong_refund = _signed_stripe_event(
+            workspace, "evt_synthetic_stripe_wrong_refund", "refund.updated", {
+                "object": {
+                    "id": "re_wrong_synthetic_refund",
+                    "status": "succeeded",
+                    "payment_intent": "pi_synthetic_stripe_e2e",
+                    "amount": 500,
+                },
+            }, secret=secret,
+        )
+        assert wrong_refund.status_code == 409
+        refunded = _signed_stripe_event(
+            workspace, "evt_synthetic_stripe_refund", "refund.updated", {
+                "object": {
+                    "id": provider_refund_id,
+                    "status": "succeeded",
+                    "payment_intent": "pi_synthetic_stripe_e2e",
+                    "amount": 500,
+                },
+            }, secret=secret,
+        )
+        assert refunded.status_code == 200, refunded.text
+        assert workspace.raw("/billing/credits/ledger").json()["balance"] == 800
+        with main.database().read() as conn:
+            assert [row[0] for row in conn.execute("""
+                SELECT status FROM billing_provider_operation_events
+                WHERE owner_id='billing-owner' AND refund_id=?
+                ORDER BY sequence
+            """, (refund["id"],))] == ["prepared", "pending", "succeeded"]
+
+
+def test_synthetic_recurring_checkout_activates_only_after_paid_invoice_and_cancels_by_event(
+    billing_workspace, monkeypatch,
+):
+    import http.client
+
+    workspace = billing_workspace
+    secret = "synthetic-stripe-webhook-secret-never-live-32"
+    monkeypatch.setenv("NEX_ENV", "development")
+    monkeypatch.setenv("NEX_BILLING_PROVIDER", "mock")
+    monkeypatch.setenv("NEX_BILLING_ALLOW_MOCK", "true")
+    monkeypatch.setenv("NEX_BILLING_SYNTHETIC_STRIPE_WEBHOOK_SECRET", secret)
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection",
+        lambda *_args, **_kwargs: pytest.fail("no provider socket is allowed"),
+    )
+    plan = workspace("/billing/admin/plans", {
+        "slug": "synthetic-stripe-monthly",
+        "name": "Synthetic Stripe Monthly",
+        "amount_minor": 2500,
+        "currency": "USD",
+        "billing_interval": "month",
+        "credits_per_period": 1000,
+        "seat_limit": 4,
+        "is_public": True,
+        "entitlements": {},
+    }, owner="billing-operator", status=201)["plan"]
+    checkout = workspace("/billing/checkout", {
+        "plan_id": plan["id"],
+        "provider": "stripe",
+        "idempotency_key": "checkout-idempotency-stripe-monthly-0001",
+    })
+    subscription_event = _signed_stripe_event(
+        workspace, "evt_synthetic_subscription_checkout", "checkout.session.completed", {
+            "object": {
+                "id": checkout["provider_session_id"],
+                "client_reference_id": checkout["checkout_id"],
+                "metadata": {"checkout_id": checkout["checkout_id"]},
+                "mode": "subscription",
+                "payment_status": "unpaid",
+                "subscription": "sub_synthetic_stripe_monthly",
+            },
+        }, secret=secret,
+    )
+    assert subscription_event.status_code == 200, subscription_event.text
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 0
+    repeated_checkout = workspace("/billing/checkout", {
+        "plan_id": plan["id"],
+        "provider": "stripe",
+        "idempotency_key": "checkout-idempotency-stripe-monthly-0001",
+    })
+    assert repeated_checkout["payment_status"] == "pending"
+    with main.database().read() as conn:
+        subscription = conn.execute("""
+            SELECT id,status FROM billing_subscriptions
+            WHERE owner_id='billing-owner' AND external_subscription_id=?
+        """, ("stripe:sub_synthetic_stripe_monthly",)).fetchone()
+        assert tuple(subscription) == (
+            subscription["id"], "incomplete",
+        )
+        local_subscription_id = subscription["id"]
+
+    paid_invoice = _signed_stripe_event(
+        workspace, "evt_synthetic_initial_invoice_paid", "invoice.paid", {
+            "object": {
+                "id": "in_synthetic_stripe_initial",
+                "subscription": "sub_synthetic_stripe_monthly",
+                "payment_intent": "pi_synthetic_stripe_monthly",
+                "amount_paid": 2500,
+                "currency": "usd",
+                "subscription_details": {
+                    "metadata": {"checkout_id": checkout["checkout_id"]},
+                },
+            },
+        }, secret=secret,
+    )
+    assert paid_invoice.status_code == 200, paid_invoice.text
+    assert workspace.raw("/billing/credits/ledger").json()["balance"] == 1000
+    assert workspace.raw("/billing/overview").json()["subscription"]["status"] == "active"
+    assert workspace.raw("/billing/checkouts").json()["checkouts"][0]["payment_status"] == "succeeded"
+
+    real_orchestrator = billing.SyntheticPaymentOrchestrator
+
+    class SyntheticCancellationFailure:
+        def cancel_subscription(self, *_args, **_kwargs):
+            raise ValueError("synthetic transient preparation failure")
+
+    monkeypatch.setattr(
+        billing, "SyntheticPaymentOrchestrator", SyntheticCancellationFailure,
+    )
+    failed_attempt = workspace.raw("/billing/subscription/cancel", method="POST")
+    assert failed_attempt.status_code == 503
+    monkeypatch.setattr(billing, "SyntheticPaymentOrchestrator", real_orchestrator)
+    cancellation = workspace("/billing/subscription/cancel")
+    repeated = workspace("/billing/subscription/cancel")
+    assert cancellation["status"] == "scheduled"
+    assert repeated["duplicate"] is True
+    canceled_event = _signed_stripe_event(
+        workspace, "evt_synthetic_subscription_canceled",
+        "customer.subscription.deleted",
+        {"object": {"id": "sub_synthetic_stripe_monthly"}},
+        secret=secret,
+    )
+    assert canceled_event.status_code == 200, canceled_event.text
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT status,cancel_at_period_end FROM billing_subscriptions
+            WHERE owner_id='billing-owner' AND id=?
+        """, (local_subscription_id,)).fetchone()[:] == ("canceled", 0)
+        assert [row[0] for row in conn.execute("""
+            SELECT status FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND subscription_id=?
+            ORDER BY sequence
+        """, (local_subscription_id,))] == ["prepared", "pending", "succeeded"]
+
+
+def test_concurrent_synthetic_checkouts_reserve_one_pending_session(
+    billing_workspace, monkeypatch,
+):
+    import http.client
+
+    workspace = billing_workspace
+    monkeypatch.setenv("NEX_ENV", "development")
+    monkeypatch.setenv("NEX_BILLING_PROVIDER", "mock")
+    monkeypatch.setenv("NEX_BILLING_ALLOW_MOCK", "true")
+    monkeypatch.setenv(
+        "NEX_BILLING_SYNTHETIC_STRIPE_WEBHOOK_SECRET",
+        "synthetic-stripe-webhook-secret-never-live-32",
+    )
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection",
+        lambda *_args, **_kwargs: pytest.fail("no provider socket is allowed"),
+    )
+    plan = workspace("/billing/admin/plans", {
+        "slug": "synthetic-stripe-concurrent",
+        "name": "Synthetic Stripe Concurrent",
+        "amount_minor": 2500,
+        "currency": "USD",
+        "billing_interval": "month",
+        "credits_per_period": 100,
+        "seat_limit": 2,
+        "is_public": True,
+        "entitlements": {},
+    }, owner="billing-operator", status=201)["plan"]
+    barrier = Barrier(2, timeout=5)
+
+    def start_checkout(key):
+        barrier.wait()
+        return workspace.raw(
+            "/billing/checkout",
+            method="POST",
+            body={
+                "plan_id": plan["id"],
+                "provider": "stripe",
+                "idempotency_key": key,
+            },
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(pool.map(start_checkout, (
+            "checkout-idempotency-race-one",
+            "checkout-idempotency-race-two",
+        )))
+    assert statuses == [200, 409]
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT count(*) FROM billing_checkout_sessions
+            WHERE owner_id='billing-owner' AND status='pending'
+        """).fetchone()[0] == 1
+        assert conn.execute("""
+            SELECT count(*) FROM billing_synthetic_provider_intents
+            WHERE owner_id='billing-owner' AND operation='checkout'
+        """).fetchone()[0] == 1
+        assert conn.execute("""
+            SELECT count(*) FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND operation='checkout'
+        """).fetchone()[0] == 2
+    from types import SimpleNamespace
+    future = int(time.time()) + 901
+    monkeypatch.setattr(billing, "time", SimpleNamespace(time=lambda: future))
+    history = workspace.raw("/billing/checkouts").json()["checkouts"]
+    assert history[0]["payment_status"] == "expired"
+    with main.database().read() as conn:
+        assert conn.execute("""
+            SELECT status FROM billing_provider_operation_events
+            WHERE owner_id='billing-owner' AND operation='checkout'
+            ORDER BY sequence DESC LIMIT 1
+        """).fetchone()[0] == "cancelled"
 
 
 def test_usage_metering_is_idempotent_and_reflected_in_owner_dashboard(billing_workspace):

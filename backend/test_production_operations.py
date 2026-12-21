@@ -121,7 +121,7 @@ def test_local_healthcheck_is_loopback_only_and_read_only(tmp_path):
         assert requests == ["/health"]
         with closing(db.connect()) as conn:
             assert conn.execute("SELECT count(*) FROM customers").fetchone()[0] == 0
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         for url in (
             f"https://127.0.0.1:{server.server_port}/health",
             "http://127.0.0.1:0/health",
