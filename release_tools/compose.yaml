@@ -1,0 +1,25 @@
+services:
+  backend:
+    image: ${NEX_BACKEND_IMAGE:?set NEX_BACKEND_IMAGE to the reviewed image tag}
+    env_file:
+      - ${NEX_RUNTIME_ENV_FILE:?set NEX_RUNTIME_ENV_FILE to an absolute private env file}
+    environment:
+      NEX_DATABASE_PATH: /var/lib/nex-ai/workforce.db
+    volumes:
+      - nex-data:/var/lib/nex-ai
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  frontend:
+    image: ${NEX_FRONTEND_IMAGE:?set NEX_FRONTEND_IMAGE to the reviewed image tag}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  nex-data:
