@@ -75,9 +75,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
+  release-security:
     if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag != ''
     needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Require a clean unfiltered release audit
+        run: |
+          python -m pip install pip-audit
+          python -m pip_audit --require-hashes -r backend/requirements.lock
+          python -m pip_audit -r local_agent/requirements.txt
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag != ''
+    needs: [verify, release-security]
     runs-on: ubuntu-24.04
     environment: nex-ai-release
     permissions:
