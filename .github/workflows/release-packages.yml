@@ -1,0 +1,133 @@
+name: NEX AI package verification
+
+'on':
+  pull_request:
+    paths:
+      - 'release_tools/**'
+      - '.github/workflows/release-packages.yml'
+      - 'deploy/release.py'
+      - 'backend/**'
+      - 'frontend/**'
+      - 'local_agent/**'
+  push:
+    branches: [master]
+    paths:
+      - 'release_tools/**'
+      - '.github/workflows/release-packages.yml'
+      - 'deploy/release.py'
+      - 'backend/**'
+      - 'frontend/**'
+      - 'local_agent/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag, e.g. v1.0.0-rc.1 (optional for validation)'
+        required: false
+        type: string
+      publish:
+        description: 'Publish verified images to GHCR after environment approval'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select source revision
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+            git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}" >/dev/null
+            git checkout --detach "refs/tags/$RELEASE_TAG"
+            git merge-base --is-ancestor HEAD origin/master
+          fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Test packaging tools
+        run: python -m unittest discover -s release_tools/tests -v
+      - name: Stage from Git commit
+        run: python release_tools/build.py --ref HEAD --output "$RUNNER_TEMP/release-kit"
+      - name: Verify staged checksums
+        run: cd "$RUNNER_TEMP/release-kit" && sha256sum -c SHA256SUMS
+      - name: Build and smoke-test images
+        run: |
+          set -euo pipefail
+          docker build -t nex-ai-backend:verify "$RUNNER_TEMP/release-kit/backend-context"
+          docker build -t nex-ai-frontend:verify "$RUNNER_TEMP/release-kit/frontend-context"
+          bash release_tools/smoke.sh nex-ai-backend:verify nex-ai-frontend:verify
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nex-ai-package-kit
+          path: ${{ runner.temp }}/release-kit/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag != ''
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: nex-ai-release
+    permissions:
+      contents: write
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nex-ai-package-kit
+          path: ${{ runner.temp }}/release-kit
+      - name: Require successful full regression on the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-kit"
+          sha256sum -c SHA256SUMS
+          sha=$(cat VERSION)
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow tests.yml \
+            --commit "$sha" --status success --limit 1 --json conclusion,headSha \
+            | python -c 'import json,sys; rows=json.load(sys.stdin); assert any(r["conclusion"]=="success" and r["headSha"]==sys.argv[1] for r in rows), "Full regression missing"' "$sha"
+      - name: Build verified contexts and publish versioned images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          cd "$RUNNER_TEMP/release-kit"
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          backend="ghcr.io/$owner/nex-ai-backend:$RELEASE_TAG"
+          frontend="ghcr.io/$owner/nex-ai-frontend:$RELEASE_TAG"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release already exists for this tag; inspect it before retrying." >&2
+            exit 1
+          fi
+          docker build -t "$backend" backend-context
+          docker build -t "$frontend" frontend-context
+          bash smoke.sh "$backend" "$frontend"
+          # No login or registry write happens until the approved publish job.
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$backend"
+          docker push "$frontend"
+          sha=$(cat VERSION)
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes "${flags[@]}" \
+            "nex-ai-${sha}.tar.gz" "nex-ai-${sha}.tar.gz.sha256" \
+            "nex-ai-local-agent-${sha}.zip" "nex-ai-local-agent-${sha}.zip.sha256" \
+            compose.yaml
