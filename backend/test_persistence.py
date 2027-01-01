@@ -304,7 +304,8 @@ def test_provider_exceptions_do_not_leak_or_strand_claims(store, monkeypatch):
         response = client.post("/tasks/io/execute", headers=headers("a"))
         assert response.status_code == 200
         assert response.json()["task"]["status"] == "failed"
-        assert json.loads(response.json()["result"])["result"] == "All AI providers failed."
+        assert "sensitive" not in response.text
+        assert json.loads(response.json()["result"])["result"].startswith("No enabled AI model")
 
         monkeypatch.setattr(agent_executor, "_execute_agent_once", unavailable)
         assert client.post("/tasks/io/execute", headers=headers("a")).status_code == 200

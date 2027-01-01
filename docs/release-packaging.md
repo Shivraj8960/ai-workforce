@@ -49,8 +49,8 @@ and `NEX_RUNTIME_ENV_FILE` to be set. Use a private environment file following
 the existing deployment documentation. The backend stores data in a named
 volume and the frontend binds to loopback port 8080. Use the existing TLS,
 backup and operational runbooks before any public deployment. Containers do
-not install Playwright browsers. Browser features require separate reviewed
-browser provisioning. Base image tags should be pinned to reviewed digests
+not install Playwright browsers. Browser features and PDF deliverables require
+separate reviewed browser provisioning. Base image tags should be pinned to reviewed digests
 before production use.
 
 The Local Agent ZIP contains source and its dependency constraints. Verify the

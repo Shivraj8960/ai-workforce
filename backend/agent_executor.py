@@ -1,3 +1,5 @@
+import re
+from functools import partial
 from typing import Dict
 
 import providers
@@ -237,7 +239,7 @@ def _execute_agent_once(
     )
 
     if options.pop("review", False):
-        prompt += ('\nFor this verification step omit all headings and handoff text. Return ONLY JSON: '
+        prompt += ('\nFor this verification step omit all headings, files and handoff text. Return ONLY JSON: '
                    '{"verdict":"accept" or "revise","feedback":"specific findings"}.')
         review = True
     else:
@@ -247,8 +249,8 @@ def _execute_agent_once(
         from model_gateway import generate as generate_model
 
         selected_provider = options.pop("provider", None)
-        result = generate_model(
-            gateway["db"], gateway["owner"],
+        call = partial(
+            generate_model, gateway["db"], gateway["owner"],
             {"name": "Computer Agent" if agent == "computer_agent" else agent,
              "provider": selected_provider},
             prompt,
@@ -261,15 +263,44 @@ def _execute_agent_once(
             observe=options.pop("observe", None),
             stopped=options.pop("stopped", lambda: False),
             authorize=options.pop("authorize", None),
-            response_format="json" if review else None,
             required_capabilities=("text_generation",),
-            selection=gateway.get("selection"),
         )
+        selection = gateway.get("selection")
+        if not review:
+            result = call(selection=selection)
+        elif selection is not None:
+            verified = "structured_output" in selection.route_reason["required_capabilities"]
+            result = call(selection=selection, response_format="json" if verified else None)
+        else:
+            try:
+                result = call(response_format="json")
+            except ModelRoutingError as exc:
+                if str(exc) != "no_eligible_model":
+                    raise
+                # No model is verified for JSON mode yet. Ask in plain text: the
+                # workforce manager parses the verdict strictly either way.
+                result = call()
     else:
         result = providers.generate(prompt, **options)
     return {"agent": agent, "task": task_title, "status": "completed", **result}
 
 
+
+
+# The handoff heading as models really write it: plain, numbered, bold or "##".
+_HANDOFF_HEADING = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\d{1,2}[.)][ \t]*)?[*_]{0,3}NEXT AGENT CONTEXT[*_]{0,3}"
+    r"[ \t]*(?:[:\u2013\u2014-].*)?\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def strip_handoff(result: str) -> str:
+    """Return the work itself, without the internal notes for the next agent."""
+    heading = _HANDOFF_HEADING.search(result)
+    if not heading:
+        return result
+    return re.sub(r"\n[ \t]*\r?\n[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", result[:heading.start()].rstrip())
 
 
 def extract_handoff_context(result: str) -> str:
@@ -289,6 +320,15 @@ def extract_handoff_context(result: str) -> str:
     return handoff
 
 
+_FAILURES = {
+    "no_eligible_model": (
+        "No enabled AI model can run this task. Enable a model under AI Models, or allow "
+        "external AI providers in the Knowledge settings if this workspace has no local model."
+    ),
+    "manual_model_required": "Manual model mode is on, but no model is selected under AI Models.",
+}
+
+
 def execute_agent(agent: str, task_title: str, task_description: str, previous_context: str = "", options=None) -> Dict:
     """One invocation. The workforce manager owns retry/deadline budgets."""
     try:
@@ -302,4 +342,4 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     return {"agent": agent, "status": "failed", "provider": None,
             "failure_analysis": {"failure_type": code},
             "retryable": code in {"temporary", "timeout", "network", "provider_error"},
-            "result": "All AI providers failed."}
+            "result": _FAILURES.get(code, "All AI providers failed.")}

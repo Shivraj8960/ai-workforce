@@ -100,6 +100,21 @@ def _add_attachment_tasks(plan, attachments, agent_names):
     })
 
 
+def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_names):
+    """A well-formed model plan may still break a workspace rule. Use the rules planner then."""
+    try:
+        return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
+    except HTTPException:
+        if analysis.get("planning_method") != "configured_provider":
+            raise
+    analysis["planning_method"] = "bounded_rules_fallback"
+    analysis["provider_plan_rejected"] = True
+    plan = _add_attachment_tasks(
+        planning.build_plan(workflow["objective"], analysis, agent_names), attachments, agent_names,
+    )
+    return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
+
+
 def router(repository, current_customer):
     api = APIRouter()
     current = Depends(current_customer)
@@ -126,16 +141,19 @@ def router(repository, current_customer):
         if body.planner_provider:
             plan = planning.generate_plan(
                 body.objective, analysis, selected_names, provider=body.planner_provider,
+                token_budget=body.token_budget,
             )
         else:
-            plan = planning.generate_plan(body.objective, analysis, selected_names)
+            plan = planning.generate_plan(
+                body.objective, analysis, selected_names, token_budget=body.token_budget,
+            )
         plan = _add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
             analysis["attachments"] = attachments
         with repository(Workforce, customer, write=True) as workforce:
-            planning.validate_plan(
-                workforce.conn, workforce.owner_id,
-                {"objective": body.objective, "token_budget": body.token_budget}, plan,
+            plan = _validated_plan(
+                workforce, {"objective": body.objective, "token_budget": body.token_budget},
+                analysis, plan, attachments, selected_names,
             )
             workflow = Workflows(workforce.conn, workforce.owner_id).create(
                 body.objective, analysis, plan, project_id=body.project_id,
@@ -171,15 +189,16 @@ def router(repository, current_customer):
                 workforce.conn, workforce.owner_id,
                 [item["id"] for item in prior["analysis"].get("attachments", [])],
             )
-        plan = planning.generate_plan(body.objective, analysis, names)
+        plan = planning.generate_plan(
+            body.objective, analysis, names, token_budget=prior["token_budget"],
+        )
         plan = _add_attachment_tasks(plan, attachments, names)
         if attachments:
             analysis["attachments"] = attachments
         with repository(Workforce, customer, write=True) as workforce:
             old = Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
-            planning.validate_plan(
-                workforce.conn, workforce.owner_id,
-                {**old, "objective": body.objective}, plan,
+            plan = _validated_plan(
+                workforce, {**old, "objective": body.objective}, analysis, plan, attachments, names,
             )
             return {"workflow": Workflows(workforce.conn, workforce.owner_id).update_objective(
                 workflow_id, body.objective, analysis, plan

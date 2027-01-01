@@ -2265,6 +2265,7 @@ async function renderDeliverables() {
         <dialog id="deliverablePreviewDialog" class="workspace-dialog" aria-labelledby="deliverablePreviewTitle">
             <form method="dialog" class="dialog-close-row"><button class="icon-button" aria-label="Close preview">×</button></form>
             <h2 id="deliverablePreviewTitle">Deliverable preview</h2><pre id="deliverablePreview" class="deliverable-preview"></pre>
+            <div class="wf-buttons"><button type="button" id="deliverableSave">Download</button></div>
         </dialog>`;
     const holder = document.getElementById("deliverablesWorkspace");
     try {
@@ -2292,6 +2293,14 @@ async function renderDeliverables() {
     } catch (error) {
         if (!signal.aborted) holder.textContent = error.message || "Deliverables are unavailable.";
     }
+    const save = (blob, name) => {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = name;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
     holder.addEventListener("click", async event => {
         const button = event.target.closest("[data-deliverable-preview]");
         if (!button) return;
@@ -2304,15 +2313,12 @@ async function renderDeliverables() {
                 const preview = document.getElementById("deliverablePreview");
                 const dialog = document.getElementById("deliverablePreviewDialog");
                 document.getElementById("deliverablePreviewTitle").textContent = safeName;
+                // Always text: generated HTML must never run inside the signed-in app.
                 preview.textContent = (await blob.text()).slice(0, 64000);
+                document.getElementById("deliverableSave").onclick = () => save(blob, safeName);
                 dialog.showModal();
             } else {
-                const url = URL.createObjectURL(blob);
-                const anchor = document.createElement("a");
-                anchor.href = url;
-                anchor.download = safeName;
-                anchor.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                save(blob, safeName);
             }
         } catch (error) {
             window.alert(error.message || "Download failed.");

@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 12 was rehearsed against temporary synthetic databases only;
+Schema revision 13 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -121,6 +121,24 @@ resume, cancel, account/project emergency stops, deadlines, task/workflow
 parallelism, token/output limits, cost reservations, tool-call limits and
 bounded retries are enforced server-side. Replanning is limited by the
 customer's configured maximum and requires a fresh plan approval.
+
+Agents return each file between `=== FILE: name ===` and `=== END FILE ===`
+markers. Only that content is published; the `NEXT AGENT CONTEXT` handoff stays
+in the task result for later agents. Supported formats are md, txt, pdf, csv,
+json, py, js, html and zip. The server renders PDF from Markdown with sandboxed
+Chromium (offline, JavaScript off) and builds ZIP archives from individual
+files; models never supply binary data. A file that fails its format check goes
+back to its author with the reason, within the same correction limit as a
+review. HTML is only ever served as a download and previewed as source text.
+A reused file name gets a number, so earlier work is not replaced.
+
+Each task's token limit is its share of the approved workflow budget. File
+output is also capped by the model's configured `max_output_tokens` (2,048 when
+unknown). Set it in `NEX_AI_MODEL_METADATA` for models that should write longer
+files.
+
+Reviews use JSON mode when a model has passed the structured-output evaluation,
+and plain text otherwise. Both are parsed with the same strict verdict check.
 
 Workflow events are available as authenticated reads and a resumable
 `text/event-stream`. Reviewed artifacts are stored in the customer's file

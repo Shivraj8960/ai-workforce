@@ -274,6 +274,13 @@ class Workflows(Owned):
             for item in plan.tasks
         }
         total_task_tokens = max(1, sum(item.estimated_tokens for item in plan.tasks))
+        # Estimates are minimums. Share the whole approved budget between tasks, so
+        # drafting, review and corrections fit without exceeding what was approved.
+        task_tokens = {
+            item.key: min(200000, max(
+                item.estimated_tokens, row["token_budget"] * item.estimated_tokens // total_task_tokens,
+            )) for item in plan.tasks
+        }
         remaining_task_cost = row["cost_budget_micros"]
         task_costs = {}
         if remaining_task_cost is not None:
@@ -323,7 +330,7 @@ class Workflows(Owned):
                 """, (item.title,item.description,item.assigned_to,item.priority,
                       json.dumps([key_to_id[key] for key in item.dependencies]),item.review,item.tool,
                       json.dumps(args, ensure_ascii=False, allow_nan=False),approval,PRIORITY[item.priority],
-                      row["deadline_at"],item.estimated_tokens,item.retry_limit,task_costs.get(item.key),
+                      row["deadline_at"],task_tokens[item.key],item.retry_limit,task_costs.get(item.key),
                       json.dumps(item.completion_criteria, ensure_ascii=False),
                       json.dumps([d.model_dump() for d in item.deliverables], ensure_ascii=False),
                       self.owner_id,prior["id"],workflow_id))
@@ -332,7 +339,7 @@ class Workflows(Owned):
                 Tasks(self.conn, self.owner_id).create(
                     task, arguments=args, workflow_id=workflow_id,
                     priority_rank=PRIORITY[item.priority], deadline_at=row["deadline_at"],
-                    token_budget=item.estimated_tokens, cost_budget_micros=task_costs.get(item.key),
+                    token_budget=task_tokens[item.key], cost_budget_micros=task_costs.get(item.key),
                     retry_limit=item.retry_limit,
                     completion_criteria=item.completion_criteria,
                     deliverables=[d.model_dump() for d in item.deliverables],

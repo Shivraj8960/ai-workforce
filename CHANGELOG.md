@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Workflow files now contain only the deliverable; internal agent handoff notes
+  stay in the task record.
+- PDF, JSON and ZIP deliverables work. PDFs are rendered from reviewed Markdown
+  and archives are built on the server. Format faults return to the author with
+  the reason.
+- Added HTML deliverables and SQLite schema revision 13, which allows the
+  format. Existing databases need the documented offline migration.
+- Final review works before a model has passed the structured-output evaluation,
+  and a missing model is explained instead of reported as a provider failure.
+- Tasks share the approved token budget, so long drafts can still be reviewed.
+- Model-written plans that break a workspace rule fall back to the rules planner.
+- Added `markdown-it-py` (with `mdurl`) to the locked runtime.
 - Added synthetic-only Stripe/Razorpay billing orchestration, verified webhook
   normalization, idempotent checkout/refund/subscription lifecycle handling,
   administrator refund review, and provider-operation state history. Live

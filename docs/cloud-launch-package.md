@@ -151,7 +151,7 @@ sudo bash deploy/cloud/prepare.sh "$MODE" "$REV"
 sudo "$PY" -I -B deploy/release.py verify "$REV"
 ```
 
-`backend/requirements.lock` pins the 33-package runtime closure and wheel
+`backend/requirements.lock` pins the 35-package runtime closure and wheel
 hashes for this target. It was installed in a fresh Python 3.13 environment
 with `--require-hashes`; `pip check` reported no broken requirements. For a
 different Python version, OS, or architecture, regenerate and verify a

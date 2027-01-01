@@ -117,9 +117,10 @@ def _check_storage(run_dir, db_path, check):
     # A version stamp alone is not proof of migration. Require a concrete
     # postcondition for each new revision before the release check can pass.
     introduced = {
-        10: "billing_synthetic_provider_intents",
-        11: "agent_devices",
-        12: "billing_provider_operation_events",
+        10: "name='billing_synthetic_provider_intents'",
+        11: "name='agent_devices'",
+        12: "name='billing_provider_operation_events'",
+        13: "name='workflow_deliverables' AND instr(sql,'html')>0",
     }
     check(
         current == len(schema.REVISIONS)
@@ -130,14 +131,16 @@ def _check_storage(run_dir, db_path, check):
     def check_revision(path, version, step):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             schema.verify_integrity(conn)
-            tables = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table'"
-            )}
+            present = {
+                revision: conn.execute(
+                    f"SELECT 1 FROM sqlite_schema WHERE type='table' AND {condition}"
+                ).fetchone() is not None
+                for revision, condition in introduced.items()
+            }
             check(
                 conn.execute("PRAGMA application_id").fetchone()[0] == schema.APP_ID
                 and conn.execute("PRAGMA user_version").fetchone()[0] == version
-                and all((table in tables) == (revision <= version)
-                        for revision, table in introduced.items()),
+                and all(found == (revision <= version) for revision, found in present.items()),
                 step,
             )
 

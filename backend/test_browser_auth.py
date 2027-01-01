@@ -763,6 +763,10 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             page.locator("[data-deliverable-preview]").first.click()
             expect(page.locator("#deliverablePreviewDialog")).to_be_visible()
             expect(page.locator("#deliverablePreview")).to_contain_text("Reviewed synthetic deliverable")
+            expect(page.locator("#deliverablePreview")).not_to_contain_text("NEXT AGENT CONTEXT")
+            with page.expect_download() as saved:
+                page.locator("#deliverableSave").click()
+            assert "Reviewed synthetic deliverable" in Path(saved.value.path()).read_text()
             page.keyboard.press("Escape")
             expect(page.locator("#deliverablePreviewDialog")).to_be_hidden()
 

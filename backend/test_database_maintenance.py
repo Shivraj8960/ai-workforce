@@ -303,7 +303,7 @@ def test_backup_with_uncheckpointed_wal_and_restore_cannot_replay(tmp_path):
     assert not (tmp_path / "invalid.db").exists()
 
 
-def test_schema12_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
+def test_schema13_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v7.db", tmp_path / "synthetic-v7.snapshot"
     with monkeypatch.context() as v7:
         v7.setattr(schema, "REVISIONS", schema.REVISIONS[:7])
@@ -322,11 +322,11 @@ def test_schema12_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert conn.execute("SELECT id FROM customers").fetchone()[0] == "synthetic-owner"
 
-    upgraded = tmp_path / "synthetic-v12.db"
+    upgraded = tmp_path / "synthetic-v13.db"
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 13
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -371,14 +371,14 @@ def test_schema12_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         """)
         schema.verify_integrity(conn)
 
-    snapshot12, restored12 = tmp_path / "synthetic-v12.snapshot", tmp_path / "restored-v12.db"
-    backup(upgraded, snapshot12)
-    verify(snapshot12)
+    snapshot13, restored13 = tmp_path / "synthetic-v13.snapshot", tmp_path / "restored-v13.db"
+    backup(upgraded, snapshot13)
+    verify(snapshot13)
     with pytest.raises(ValueError, match="restore"):
-        rollback(snapshot12, tmp_path / "unsafe-v12-rollback.db")
-    restore(snapshot12, restored12)
-    with Database(restored12).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        rollback(snapshot13, tmp_path / "unsafe-v13-rollback.db")
+    restore(snapshot13, restored13)
+    with Database(restored13).read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -410,10 +410,10 @@ def test_schema12_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
             SELECT count(*) FROM billing_provider_operation_events
         """).fetchone()[0] == 0
         schema.verify_integrity(conn)
-    verify(snapshot12)
+    verify(snapshot13)
 
 
-def test_schema8_snapshot_rolls_back_and_upgrades_to_schema12_in_isolation(tmp_path, monkeypatch):
+def test_schema8_snapshot_rolls_back_and_upgrades_to_schema13_in_isolation(tmp_path, monkeypatch):
     source, snapshot = tmp_path / "synthetic-v8.db", tmp_path / "synthetic-v8.snapshot"
     with monkeypatch.context() as v8:
         v8.setattr(schema, "REVISIONS", schema.REVISIONS[:8])
@@ -438,10 +438,10 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema12_in_isolation(tmp_p
             WHERE type='table' AND name='billing_plans'
         """).fetchone()[0] == 0
 
-    upgraded = tmp_path / "synthetic-v12-from-v8.db"
+    upgraded = tmp_path / "synthetic-v13-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -449,3 +449,44 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema12_in_isolation(tmp_p
             SELECT id FROM customers WHERE id='synthetic-v8-owner'
         """).fetchone()[0] == "synthetic-v8-owner"
         schema.verify_integrity(conn)
+
+
+def test_revision13_keeps_existing_deliverables_and_their_guards(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v12.db", tmp_path / "v12.snapshot"
+    guards = """SELECT type,name,replace(sql,'"','') FROM sqlite_schema
+        WHERE tbl_name='workflow_deliverables' AND type IN ('index','trigger') AND sql IS NOT NULL
+        ORDER BY name"""
+    insert = """INSERT INTO workflow_deliverables(
+            id,owner_id,workflow_id,task_id,file_id,agent,format,content_type,size,sha256,criteria_json,accepted
+        ) VALUES (?,?,'w','t','f','Writer',?,'text/plain',4,?,'["Clear"]',1)"""
+    with monkeypatch.context() as v12:
+        v12.setattr(schema, "REVISIONS", schema.REVISIONS[:12])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            for owner in ("a", "b"):
+                Customers(conn).create(owner, f"{owner}@test.invalid", "unused")
+            conn.execute("""INSERT INTO workflows(id,owner_id,objective,analysis_json,plan_json,deadline_at)
+                VALUES ('w','a','Objective','{}','{}',unixepoch()+60)""")
+            Tasks(conn, "a").create(Task(id="t", title="T", owner_id="a", assigned_to="Writer"), workflow_id="w")
+            conn.execute("INSERT INTO customer_files(id,owner_id,name,content) VALUES ('f','a','a.md',?)", (b"text",))
+            conn.execute(insert, ("d", "a", "md", "0" * 64))
+            before = conn.execute("SELECT * FROM workflow_deliverables").fetchall()
+            rules = conn.execute(guards).fetchall()
+    backup(source, snapshot)
+    upgraded = tmp_path / "v13.db"
+    migrate(snapshot, upgraded, approved=True)
+    db = Database(upgraded)
+    with db.transaction() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM workflow_deliverables")] == before
+        assert [tuple(row) for row in conn.execute(guards)] == rules
+        assert len(rules) == 3
+        conn.execute("UPDATE workflow_deliverables SET format='html'")
+    with pytest.raises(sqlite3.IntegrityError, match="Owner cannot change"), db.transaction() as conn:
+        conn.execute("UPDATE workflow_deliverables SET owner_id='b'")
+    with pytest.raises(sqlite3.IntegrityError, match="Invalid deliverable owner"), db.transaction() as conn:
+        conn.execute(insert, ("x", "b", "md", "0" * 64))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"), db.transaction() as conn:
+        conn.execute("UPDATE workflow_deliverables SET format='exe'")
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM customer_files WHERE id='f'")
+        assert conn.execute("SELECT count(*) FROM workflow_deliverables").fetchone()[0] == 0

@@ -13,6 +13,7 @@ from pydantic import Field, StringConstraints, model_validator
 from accounts import Input
 
 from . import tools
+from .artifacts import unfence
 
 
 MAX_TASKS = 50
@@ -27,6 +28,7 @@ DELIVERABLE_TYPES = {
     "json": ("json", "application/json"),
     "python": ("py", "text/x-python"),
     "javascript": ("js", "text/javascript"),
+    "html": ("html", "text/html"),
     "archive": ("zip", "application/zip"),
 }
 BoundedText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -68,7 +70,7 @@ class Objective(Input):
 
 class Deliverable(Input):
     name: str = Field(min_length=1, max_length=150)
-    format: str = Field(pattern=r"^(md|txt|pdf|csv|json|py|js|zip)$")
+    format: str = Field(pattern=r"^(md|txt|pdf|csv|json|py|js|html|zip)$")
     criteria: list[BoundedText] = Field(default_factory=list, max_length=12)
 
 
@@ -134,6 +136,7 @@ def analyze_objective(objective):
         ("json", r"\bjson\b"),
         ("python", r"\bpython|\.py\b"),
         ("javascript", r"\bjavascript|\.js\b"),
+        ("html", r"\b(?:html|web ?sites?|web ?pages?|landing pages?|home ?pages?)\b"),
         ("archive", r"\barchive|zip\b"),
         ("markdown", r"\bmarkdown|\.md\b"),
     )
@@ -283,7 +286,7 @@ def build_plan(objective, analysis, agent_names):
     )
 
 
-def generate_plan(objective, analysis, agent_names, *, provider=None):
+def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000):
     """Use a server-opted-in model planner, with schema validation and safe fallback."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         analysis["planning_method"] = "bounded_rules"
@@ -303,19 +306,23 @@ def generate_plan(objective, analysis, agent_names, *, provider=None):
         "estimated_seconds,retry_limit. Top-level fields: objective,requirements,"
         "constraints,tasks,expected_deliverables,completion_criteria,estimated_tokens,"
         "estimated_seconds,estimated_cost_micros. Deliverable objects have name,format,"
-        "criteria. Formats: md,txt,pdf,csv,json,py,js,zip.\\n"
-        f"Available agents: {json.dumps(agent_names)}\\n"
-        f"Deterministic analysis: {json.dumps(analysis, ensure_ascii=False)}\\n"
-        f"Objective data follows between markers.\\n<OBJECTIVE>\\n{objective}\\n</OBJECTIVE>"
+        "criteria. Formats: md,txt,pdf,csv,json,py,js,html,zip. Use zip for a project of "
+        "several files. Name files with letters, digits, spaces, _ or - plus the format as "
+        "extension. Every expected deliverable is produced by exactly one task, and a task "
+        "with deliverables has review=true and tool=null. Keys are lowercase identifiers. "
+        "Priorities: low,medium,high,urgent. retry_limit is at most 3. The estimated_tokens "
+        f"of all tasks together stay at or below {token_budget}.\n"
+        f"Available agents: {json.dumps(agent_names, ensure_ascii=False)}\n"
+        f"Deterministic analysis: {json.dumps(analysis, ensure_ascii=False)}\n"
+        f"Objective data follows between markers.\n<OBJECTIVE>\n{objective}\n</OBJECTIVE>"
     )
     try:
-        options = {"stream": False, "token_limit": 2048}
+        options = {"stream": False, "token_limit": 4096}
         if provider is not None:
             options["provider"] = provider
         raw = providers.generate(prompt, **options)["result"]
-        candidate = Plan.model_validate(json.loads(raw))
-        if candidate.objective.strip() != objective:
-            raise ValueError("objective mismatch")
+        # The customer's own wording is authoritative, whatever the model echoed.
+        candidate = Plan.model_validate({**json.loads(unfence(raw)), "objective": objective})
         # Provider estimates may not lower the deterministic reserve.
         candidate.estimated_tokens = max(
             analysis["estimated_tokens"], candidate.estimated_tokens,
@@ -373,9 +380,9 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
     task_formats = {item.format for task in plan.tasks for item in task.deliverables}
     if not expected_formats.issubset(task_formats):
         raise HTTPException(422, "Every expected deliverable must have a producing task")
-    names = [item.name.casefold() for item in plan.expected_deliverables]
-    names.extend(item.name.casefold() for task in plan.tasks for item in task.deliverables)
-    if len(names) != len(set(names)):
+    expected = [item.name.casefold() for item in plan.expected_deliverables]
+    produced = [item.name.casefold() for task in plan.tasks for item in task.deliverables]
+    if len(expected) != len(set(expected)) or len(produced) != len(set(produced)):
         raise HTTPException(422, "Deliverable filenames must be unique within a workflow")
     for deliverable in plan.expected_deliverables:
         if not re.fullmatch(r"[\w -]{1,120}\." + re.escape(deliverable.format), deliverable.name):
