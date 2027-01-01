@@ -164,7 +164,7 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
 def test_command_center_agent_and_planner_provider_selection_is_scoped(team, monkeypatch):
     calls = []
 
-    def generate(objective, analysis, names, *, provider=None, token_budget=None):
+    def generate(objective, analysis, names, *, provider=None, token_budget=None, grants=None):
         calls.append((names, provider))
         return planning.build_plan(objective, analysis, names)
 

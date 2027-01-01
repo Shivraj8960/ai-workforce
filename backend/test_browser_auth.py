@@ -616,10 +616,11 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             expect(page.locator("#wfAvailable")).to_have_text("7")
 
             objective = page.locator("#wfObjectiveForm")
-            objective.locator("[name=objective]").fill("Write a concise market report for investors")
+            objective.locator("[name=objective]").fill("Analyze figures and write a concise market report for investors")
             objective.locator("#wfAnalyzeObjective").click()
             detail = page.locator("#wfAutonomousDetail")
             expect(detail).to_contain_text("Plan review · draft")
+            expect(detail).to_contain_text("May use on its own, read only: calculate, statistics")
             detail.locator('[data-wf-workflow-action="approve"]').click()
             expect(detail).to_contain_text("Plan review · approved")
             detail.locator('[data-wf-workflow-action="start"]').click()

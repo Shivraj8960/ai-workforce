@@ -132,8 +132,35 @@ back to its author with the reason, within the same correction limit as a
 review. HTML is only ever served as a download and previewed as source text.
 A reused file name gets a number, so earlier work is not replaced.
 
+### Tools an agent uses by itself
+
+A plan task may list `allowed_tools`. Approving the plan grants exactly those
+tools to that task, and a replan can only remove them. They are read-only:
+`web_search` and `open_page` for researchers, `calculate` for analysts and
+executors, `statistics` for analysts. Tools with side effects are not available
+here; they remain separate typed tasks with exact approval.
+
+The agent asks in plain text (`=== TOOL: name ===`, JSON, `=== END TOOL ===`),
+so no provider-specific tool support is needed. Only the model's own reply is
+read as a request. Results are returned to it as quoted, untrusted data. One
+task run makes at most 8 requests. Each executed call uses one unit of the
+workflow's `tool_budget`, and no tools are offered once half of the task's
+tokens are spent, so the final answer still fits. Every request, including a
+refused one, is recorded as a `tool.called` workflow event.
+
+Web tools run only while external sharing is allowed in the Knowledge settings;
+this is checked again before every call. `open_page` fetches only an exact
+address that a search returned or the objective contains, through the same
+pinned public-address checks as source validation, with a 20 second and 1 MiB
+limit. Addresses that were opened are marked accessible in
+`source_validation`; the claims on them are never marked verified.
+
+Search needs `NEX_SEARCH_PROVIDER` (`tavily` or `brave`) and
+`NEX_SEARCH_API_KEY`. Startup refuses a half-set pair. Without them, plans do
+not offer search and agents are told that they cannot search.
+
 Each task's token limit is its share of the approved workflow budget. File
-output is also capped by the model's configured `max_output_tokens` (2,048 when
+output is also capped by the model's configured `max_output_tokens` (4,096 when
 unknown). Set it in `NEX_AI_MODEL_METADATA` for models that should write longer
 files.
 
@@ -156,7 +183,7 @@ Workforce settings are server-side only. Choose an authorized provider with
 allowlist (at most three fallback providers). Agent profiles may select only
 providers in that authorization list. Fallback stops after partial streamed
 output and does not splice responses. `NEX_AI_TIMEOUT` bounds each provider
-request, `NEX_AI_STREAM=true` enables streaming, and provider-specific model
+request (90 seconds by default, 120 at most), `NEX_AI_STREAM=true` enables streaming, and provider-specific model
 overrides use `<PROVIDER>_MODEL`.
 
 | Provider | Credential setting | Default model |

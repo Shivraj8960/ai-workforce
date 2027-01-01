@@ -194,7 +194,9 @@ function renderWorkforce(agentOnly = false) {
                     <div class="workflow-step-body"><strong>${escapeHtml(task.title)}</strong>
                         <p>${escapeHtml(task.assigned_to)} · ${escapeHtml(task.key)} · ${task.estimated_tokens} estimated tokens</p>
                         <p>${task.dependencies?.length ? `Depends on ${task.dependencies.map(escapeHtml).join(", ")}` : "Ready to begin"}
-                            ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p></div></div>`).join("");
+                            ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p>
+                        ${task.allowed_tools?.length ? `<p>May use on its own, read only: ${
+                            task.allowed_tools.map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} · SHA-256 ${escapeHtml(file.sha256)}

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Agents can use read-only tools while they work: web search, page reading,
+  arithmetic and statistics. The plan lists them, and approving it grants them.
+  Calls are budgeted, recorded, and limited to addresses the agent was shown.
+- Added optional web search through Tavily or Brave (`NEX_SEARCH_PROVIDER`,
+  `NEX_SEARCH_API_KEY`).
+- Tasks that write files or use tools get up to five agent timeouts in total,
+  and a provider request may take 90 seconds by default instead of 30.
+- A reply cut off at the model's output limit is explained as such.
+- A slow website can no longer hold a worker: page requests have a total limit.
 - Workflow files now contain only the deliverable; internal agent handoff notes
   stay in the task record.
 - PDF, JSON and ZIP deliverables work. PDFs are rendered from reviewed Markdown

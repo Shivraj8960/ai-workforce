@@ -11,8 +11,9 @@ from fastapi import HTTPException
 from pydantic import Field, StringConstraints, model_validator
 
 from accounts import Input
+from source_validator import extract_urls
 
-from . import tools
+from . import agent_tools, tools
 from .artifacts import unfence
 
 
@@ -83,12 +84,21 @@ class PlanTask(Input):
     priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     tool: str | None = Field(default=None, min_length=1, max_length=40)
     arguments: dict = Field(default_factory=dict)
+    # Read-only tools the agent may call for itself. Approving the plan grants them.
+    allowed_tools: list[str] = Field(default_factory=list, max_length=8)
     review: bool = True
     completion_criteria: list[BoundedText] = Field(min_length=1, max_length=12)
     deliverables: list[Deliverable] = Field(default_factory=list, max_length=8)
     estimated_tokens: int = Field(ge=1, le=200000)
     estimated_seconds: int = Field(ge=1, le=MAX_WORKFLOW_SECONDS)
     retry_limit: int = Field(default=1, ge=0, le=3)
+
+    @model_validator(mode="after")
+    def one_kind_of_tool(self):
+        # A typed tool task runs no model, so there is nobody to hold a grant.
+        if self.tool:
+            self.allowed_tools = []
+        return self
 
 
 class Plan(Input):
@@ -201,7 +211,14 @@ def _specialties(text):
     return selected
 
 
-def build_plan(objective, analysis, agent_names):
+def _default_grants(objective, agent, grants):
+    names = (grants or {}).get(agent, [])
+    if "web_search" not in names and not extract_urls(objective):
+        names = [name for name in names if name != "open_page"]
+    return list(names)
+
+
+def build_plan(objective, analysis, agent_names, grants=None):
     """Build a conservative, editable DAG; AI output is never directly trusted."""
     names = {name.casefold(): name for name in agent_names}
     specs = []
@@ -247,6 +264,11 @@ def build_plan(objective, analysis, agent_names):
                         "format": fmt,
                         "criteria": ["The artifact is non-empty and matches its declared format."],
                     })
+        allowed_tools = _default_grants(objective, agent, grants)
+        estimate = min(200000, max(2048, analysis["estimated_tokens"] // len(specs)))
+        if any(agent_tools.TOOLS[name].web for name in allowed_tools):
+            # Reading pages costs input tokens on every later turn.
+            estimate = min(200000, estimate * 2)
         tasks.append({
             "key": key,
             "title": title,
@@ -256,13 +278,14 @@ def build_plan(objective, analysis, agent_names):
             "priority": "high" if index == 0 else "medium",
             "tool": None,
             "arguments": {},
+            "allowed_tools": allowed_tools,
             "review": key == "deliverable",
             "completion_criteria": [
                 "Address the assigned task focus.",
                 "Identify assumptions, blockers, and unsupported claims.",
             ],
             "deliverables": task_deliverables,
-            "estimated_tokens": min(200000, max(2048, analysis["estimated_tokens"] // len(specs))),
+            "estimated_tokens": estimate,
             "estimated_seconds": max(30, analysis["estimated_seconds"] // len(specs)),
             "retry_limit": 1,
         })
@@ -280,17 +303,21 @@ def build_plan(objective, analysis, agent_names):
             for item in analysis["expected_deliverables"]
         ],
         completion_criteria=["All required tasks completed.", "Reviewer accepts the final deliverable."],
-        estimated_tokens=analysis["estimated_tokens"],
+        estimated_tokens=max(
+            analysis["estimated_tokens"],
+            sum(task["estimated_tokens"] for task in tasks) if any(
+                task["allowed_tools"] for task in tasks) else 0,
+        ),
         estimated_seconds=analysis["estimated_seconds"],
         estimated_cost_micros=analysis["estimated_cost_micros"],
     )
 
 
-def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000):
+def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000, grants=None):
     """Use a server-opted-in model planner, with schema validation and safe fallback."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         analysis["planning_method"] = "bounded_rules"
-        return build_plan(objective, analysis, agent_names)
+        return build_plan(objective, analysis, agent_names, grants)
 
     import providers
 
@@ -302,7 +329,7 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
         "the listed agent names. Include a dependency DAG, concrete completion "
         "criteria, bounded token/time estimates, and the requested deliverables. "
         "Every task has: key,title,description,assigned_to,dependencies,priority,"
-        "tool,arguments,review,completion_criteria,deliverables,estimated_tokens,"
+        "tool,arguments,allowed_tools,review,completion_criteria,deliverables,estimated_tokens,"
         "estimated_seconds,retry_limit. Top-level fields: objective,requirements,"
         "constraints,tasks,expected_deliverables,completion_criteria,estimated_tokens,"
         "estimated_seconds,estimated_cost_micros. Deliverable objects have name,format,"
@@ -311,7 +338,10 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
         "extension. Every expected deliverable is produced by exactly one task, and a task "
         "with deliverables has review=true and tool=null. Keys are lowercase identifiers. "
         "Priorities: low,medium,high,urgent. retry_limit is at most 3. The estimated_tokens "
-        f"of all tasks together stay at or below {token_budget}.\n"
+        f"of all tasks together stay at or below {token_budget}. allowed_tools lists the "
+        "read-only tools an agent may use for itself during a task; choose only from that "
+        "agent's own list below, only where the task needs them, else [].\n"
+        f"Agent tools: {json.dumps(grants or {}, ensure_ascii=False)}\n"
         f"Available agents: {json.dumps(agent_names, ensure_ascii=False)}\n"
         f"Deterministic analysis: {json.dumps(analysis, ensure_ascii=False)}\n"
         f"Objective data follows between markers.\n<OBJECTIVE>\n{objective}\n</OBJECTIVE>"
@@ -338,7 +368,7 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
     except Exception:
         analysis["planning_method"] = "bounded_rules_fallback"
         analysis["provider_plan_rejected"] = True
-        return build_plan(objective, analysis, agent_names)
+        return build_plan(objective, analysis, agent_names, grants)
 
 
 def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
@@ -387,10 +417,20 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
     for deliverable in plan.expected_deliverables:
         if not re.fullmatch(r"[\w -]{1,120}\." + re.escape(deliverable.format), deliverable.name):
             raise HTTPException(422, "Unsafe deliverable filename")
+    external_allowed = agent_tools.external_allowed(conn, owner)
     for task in plan.tasks:
         specialty = agents.get(task.assigned_to.casefold())
         if specialty is None:
             raise HTTPException(422, "Plan references an unavailable agent")
+        if task.allowed_tools:
+            if len(task.allowed_tools) != len(set(task.allowed_tools)):
+                raise HTTPException(422, "Agent tools must be unique")
+            for name in task.allowed_tools:
+                if name not in agent_tools.TOOLS or specialty not in agent_tools.TOOLS[name].specialists:
+                    raise HTTPException(403, "Plan contains an unauthorized tool")
+                reason = agent_tools.unavailable(name, external_allowed)
+                if reason:
+                    raise HTTPException(422, f"{reason} Remove {name} from the plan or change the setting.")
         if task.tool:
             if task.tool not in tools.REGISTRY or task.tool not in tools.permissions(specialty):
                 raise HTTPException(403, "Plan contains an unauthorized tool")
@@ -417,5 +457,9 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
 
 
 def plan_json(plan):
-    value = plan if isinstance(plan, Plan) else Plan.model_validate(plan)
-    return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    value = (plan if isinstance(plan, Plan) else Plan.model_validate(plan)).model_dump(mode="json")
+    for task in value["tasks"]:
+        # Plans approved before agent tools existed must keep their digest.
+        if not task["allowed_tools"]:
+            del task["allowed_tools"]
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

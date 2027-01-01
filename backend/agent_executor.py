@@ -325,6 +325,10 @@ _FAILURES = {
         "No enabled AI model can run this task. Enable a model under AI Models, or allow "
         "external AI providers in the Knowledge settings if this workspace has no local model."
     ),
+    "incomplete": (
+        "The AI model reached its output limit before it finished. Use a model with a larger "
+        "output limit, or split the work into smaller files."
+    ),
     "manual_model_required": "Manual model mode is on, but no model is selected under AI Models.",
 }
 

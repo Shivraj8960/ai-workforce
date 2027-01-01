@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from providers import ENDPOINTS
+from workforce.web_search import PROVIDERS as SEARCH_PROVIDERS
 
 
 ENVIRONMENTS = {"development", "testing", "staging", "production"}
@@ -171,6 +172,19 @@ def _validate_ai_provider(env, mode):
             raise ConfigurationError(f"{model_name} must be configured")
 
 
+def _validate_search(env):
+    """Search is optional, but half a configuration would fail silently later."""
+    provider = env.get("NEX_SEARCH_PROVIDER", "").strip().lower()
+    key = env.get("NEX_SEARCH_API_KEY", "").strip()
+    if not provider and not key:
+        return
+    if provider not in SEARCH_PROVIDERS:
+        raise ConfigurationError("NEX_SEARCH_PROVIDER must be tavily or brave when search is configured")
+    key = _required(env, "NEX_SEARCH_API_KEY", minimum=16).strip()
+    if any(not character.isprintable() or character.isspace() for character in key):
+        raise ConfigurationError("NEX_SEARCH_API_KEY contains invalid characters")
+
+
 def validate_startup_config(env=None, *, database_path=None):
     """Validate settings before startup touches a database or starts a worker."""
     env = os.environ if env is None else env
@@ -255,6 +269,7 @@ def validate_startup_config(env=None, *, database_path=None):
     worker_concurrency = _integer(env, "NEX_WORKFLOW_CONCURRENCY", 4, 1, 12)
     max_concurrent_workflows = _integer(env, "NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
     max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
+    _validate_search(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:
         raise ConfigurationError("NEX_BILLING_PROVIDER is unsupported")

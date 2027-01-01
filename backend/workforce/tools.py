@@ -109,6 +109,11 @@ def arithmetic(code, *, validate_only=False):
     return str(number(tree.body[-1].value))
 
 
+def describe(values):
+    return json.dumps({"count": len(values), "min": min(values), "max": max(values),
+                       "mean": statistics.mean(values), "median": statistics.median(values)})
+
+
 def target_url(name, args):
     if name == "api_get":
         configured = json.loads(os.getenv("NEX_API_INTEGRATIONS", "{}"))
@@ -230,9 +235,7 @@ def execute(db, owner, claim, arguments, authorize, connected):
     if name == "code":
         return arithmetic(arguments["code"])
     if name == "analyze":
-        values = arguments["values"]
-        return json.dumps({"count": len(values), "min": min(values), "max": max(values),
-                           "mean": statistics.mean(values), "median": statistics.median(values)})
+        return describe(arguments["values"])
     if name == "document":
         # The actual file insert is committed atomically with task completion.
         return "Generated " + arguments["name"]

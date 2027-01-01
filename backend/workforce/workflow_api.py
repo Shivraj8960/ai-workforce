@@ -16,7 +16,7 @@ import accounts
 from accounts import Input
 from billing import consume_entitlement
 from database import identity
-from . import planning
+from . import agent_tools, planning
 import providers
 from .store import Workforce
 from .workflows import Workflows
@@ -110,7 +110,10 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
     analysis["planning_method"] = "bounded_rules_fallback"
     analysis["provider_plan_rejected"] = True
     plan = _add_attachment_tasks(
-        planning.build_plan(workflow["objective"], analysis, agent_names), attachments, agent_names,
+        planning.build_plan(
+            workflow["objective"], analysis, agent_names,
+            agent_tools.grantable(workforce.conn, workforce.owner_id),
+        ), attachments, agent_names,
     )
     return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
 
@@ -131,6 +134,7 @@ def router(repository, current_customer):
                 "SELECT name FROM agents WHERE owner_id=? ORDER BY name", (workforce.owner_id,)
             )]
             attachments = _attachment_files(workforce.conn, workforce.owner_id, body.attachment_ids)
+            grants = agent_tools.grantable(workforce.conn, workforce.owner_id)
         selected_names = names
         if body.agent_names is not None:
             available = {name.casefold(): name for name in names}
@@ -141,11 +145,11 @@ def router(repository, current_customer):
         if body.planner_provider:
             plan = planning.generate_plan(
                 body.objective, analysis, selected_names, provider=body.planner_provider,
-                token_budget=body.token_budget,
+                token_budget=body.token_budget, grants=grants,
             )
         else:
             plan = planning.generate_plan(
-                body.objective, analysis, selected_names, token_budget=body.token_budget,
+                body.objective, analysis, selected_names, token_budget=body.token_budget, grants=grants,
             )
         plan = _add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
@@ -189,8 +193,9 @@ def router(repository, current_customer):
                 workforce.conn, workforce.owner_id,
                 [item["id"] for item in prior["analysis"].get("attachments", [])],
             )
+            grants = agent_tools.grantable(workforce.conn, workforce.owner_id)
         plan = planning.generate_plan(
-            body.objective, analysis, names, token_budget=prior["token_budget"],
+            body.objective, analysis, names, token_budget=prior["token_budget"], grants=grants,
         )
         plan = _add_attachment_tasks(plan, attachments, names)
         if attachments:

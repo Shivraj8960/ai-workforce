@@ -33,6 +33,7 @@ PROVIDER_LABELS = {
 }
 _CONFIG_VERSION = "nex-model-gateway-v1"
 PROVIDER_RETRY_BUDGET = 1
+DEFAULT_OUTPUT_TOKENS = 4096  # For models whose real limit is not recorded.
 
 
 class ModelRoutingError(Exception):
@@ -56,7 +57,7 @@ class Selection:
     customer_providers: list[str] = field(default_factory=list)
     execution_mode: str = "auto"
     route_reason: dict = field(default_factory=dict)
-    max_output_tokens: int = 2048
+    max_output_tokens: int = DEFAULT_OUTPUT_TOKENS
     input_price_micros_per_million: int | None = None
     output_price_micros_per_million: int | None = None
     prices_by_provider: dict = field(default_factory=dict)
@@ -639,7 +640,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         },
         max_output_tokens=min(
             32768, chosen["metadata"].get("max_output_tokens")
-            if type(chosen["metadata"].get("max_output_tokens")) is int else 2048,
+            if type(chosen["metadata"].get("max_output_tokens")) is int else DEFAULT_OUTPUT_TOKENS,
         ),
         input_price_micros_per_million=chosen["metadata"].get(
             "input_price_micros_per_million"

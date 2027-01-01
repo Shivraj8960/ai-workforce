@@ -138,6 +138,7 @@ class Workflows(Owned):
         existing = {r["idempotency_key"]: r for r in prior}
         if existing:
             updated = {item.key: item for item in plan.tasks}
+            granted = {item["key"]: set(item.get("allowed_tools", [])) for item in row["plan"]["tasks"]}
             if set(updated) != set(existing):
                 raise HTTPException(422, "A replan cannot add or remove tasks")
             for key, old in existing.items():
@@ -157,7 +158,7 @@ class Workflows(Owned):
                                 )
                             """, (self.owner_id, self.owner_id, self.owner_id, workflow_id, key))
                 }
-                if (item.tool != old["tool"] or item.estimated_tokens > old["token_budget"]
+                if (item.tool != old["tool"] or set(item.allowed_tools) - granted.get(key, set()) or item.estimated_tokens > old["token_budget"]
                         or item.assigned_to.casefold() not in allowed_agents):
                     raise HTTPException(422, "A replan may not expand task permissions or resource budgets")
                 if item.tool:

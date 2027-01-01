@@ -4,10 +4,12 @@ import re
 import socket
 import subprocess
 import ssl
+import threading
 from urllib.parse import quote, urljoin, urlsplit
 
 
 TIMEOUT = 5
+TOTAL_TIMEOUT = 20
 MAX_REDIRECTS = 5
 USER_AGENT = "NEX-AI-Source-Validator/1.0"
 
@@ -86,7 +88,21 @@ def _request_once(parsed, address, port, *, read_body=False, return_metadata=Fal
     family, socktype, proto, _, sockaddr = address
     connection = socket.socket(family, socktype, proto)
 
+    expired = threading.Event()
+
+    def expire():
+        # Each read has its own timeout, so a site could drip bytes for hours
+        # and hold a worker. This bounds the whole exchange.
+        expired.set()
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    timer = threading.Timer(TOTAL_TIMEOUT, expire)
+    timer.daemon = True
     try:
+        timer.start()
         connection.settimeout(TIMEOUT)
         connection.connect(sockaddr)
 
@@ -135,12 +151,15 @@ def _request_once(parsed, address, port, *, read_body=False, return_metadata=Fal
             if type(max_body) is not int or not 1 <= max_body <= 1048576:
                 raise ValueError("Invalid body limit")
             raw = response.read(max_body + 1)
+            if expired.is_set():
+                raise ValueError("Source too slow")
             if len(raw) > max_body:
                 raise ValueError("Source too large")
             text = raw.decode("utf-8", errors="replace")
             return (response.status, location, content_type, text) if return_metadata else text
         return response.status, response.getheader("Location")
     finally:
+        timer.cancel()
         connection.close()
 
 
