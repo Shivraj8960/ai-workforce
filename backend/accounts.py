@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import account_data
 import spending
+import work_updates
 from auth import hash_password, verify_password
 from database import identity
 from database.repositories import Customers, audit
@@ -89,6 +90,10 @@ class ChangeStatus(Reauthenticate):
 
 class ChangeSpendingLimit(Reauthenticate):
     limit_micros: int | None = Field(ge=0, le=spending.MAX_LIMIT)
+
+
+class EmailSettings(Input):
+    work_updates: bool
 
 
 def new_hash(password):
@@ -193,6 +198,18 @@ def router(database, current_customer, disconnect):
         return {"id": customer["id"], "email": customer["email"], "role": customer["role"],
                 "email_verified": customer["email_verified_at"] is not None,
                 "session_expires_at": customer["expires_at"]}
+
+    @api.get("/auth/emails")
+    def emails(customer=current):
+        with database().read() as conn:
+            return work_updates.status(conn, customer["id"])
+
+    @api.put("/auth/emails")
+    def change_emails(body: EmailSettings, customer=current):
+        with database().transaction() as conn:
+            recheck(conn, customer)
+            work_updates.choose(conn, customer["id"], body.work_updates)
+            return work_updates.status(conn, customer["id"])
 
     @api.get("/auth/sessions")
     def sessions(customer=current):

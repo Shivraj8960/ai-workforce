@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import Field, StringConstraints, ValidationError, model_serializer, model_validator
 
+import work_updates
 from accounts import Input
 from agent_executor import strip_handoff
 from computer_agent.automation import _SENSITIVE_TEXT, CAPABILITIES, _valid_host, validate_parameters
@@ -641,6 +642,7 @@ class Work:
             UPDATE workflow_queue SET state='pending',lease_token=NULL,lease_until=NULL,heartbeat_at=NULL,attempts=0,
                 available_at=unixepoch(),updated_at=unixepoch() WHERE owner_id=? AND task_id=?
         """, (self.owner, self.task_id))
+        work_updates.add(conn, self.owner, "workflow", self.ex.workflow_id, delay=work_updates.PATIENCE)
 
     # Running approved steps.
 

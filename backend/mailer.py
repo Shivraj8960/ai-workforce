@@ -111,6 +111,20 @@ def send_organization_invitation(db, owner, recipient, organization, role, token
     return outcome
 
 
+def send_work_update(recipient, subject, text):
+    try:
+        message = EmailMessage()
+        message["From"] = os.environ["NEX_SMTP_FROM"]
+        message["To"] = recipient
+        message["Subject"] = subject
+        message["Auto-Submitted"] = "auto-generated"
+        message.set_content(text)
+        return _send_message(message, recipient)
+    except (OSError, ValueError, KeyError, smtplib.SMTPException):
+        # Exception strings can include the server response or recipient.
+        return "failed"
+
+
 def send_link(db, owner, recipient, purpose, token):
     try:
         origin = trusted_origin(os.environ["NEX_PUBLIC_ORIGIN"])

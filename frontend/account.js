@@ -7,6 +7,15 @@ const accountPages = {
     verify: ["Verify email", "Confirm this email for your NEX AI account.", "verify-email"]
 };
 
+// Where the link in an email leads, after signing in if that is needed.
+const linkedPages = { work: "Workforce", approvals: "Approvals", automations: "Automations" };
+let linkedPage = null;
+
+function openLinkedPage() {
+    openNavigation(linkedPage || "Dashboard");
+    linkedPage = null;
+}
+
 function startAccountFlow() {
     const params = new URLSearchParams(location.hash.slice(1));
     if (location.hash) history.replaceState(null, "", location.pathname + location.search);
@@ -17,7 +26,9 @@ function startAccountFlow() {
             return;
         }
     }
+    if (Object.hasOwn(linkedPages, params.get("open"))) linkedPage = linkedPages[params.get("open")];
     if (!customerSession.active()) showLoginScreen();
+    else if (linkedPage) openLinkedPage();
 }
 
 function showLoginScreen(message = "") {
@@ -77,7 +88,7 @@ function renderAuth(page, notice = "", token = "") {
             const result = await customerSession.submit("/auth/" + route, body);
             if (customerSession.active()) {
                 document.querySelector(".app").classList.remove("auth-logged-out");
-                document.querySelector(".nav-item").click();
+                openLinkedPage();
             } else if (result === "verified") {
                 showLoginScreen("Email verified. Sign in to continue.");
             } else if (result === "password_reset") {
@@ -109,6 +120,11 @@ async function renderAccount() {
             <section class="card"><h2>Sessions</h2>
                 <div id="sessions"></div>
                 <button id="logoutAll">Sign out everywhere</button>
+            </section>
+            <section class="card"><h2>Emails about your work</h2>
+                <label class="account-check"><input type="checkbox" id="workUpdates" disabled>
+                    Email me when work is finished or has waited for my approval for a few minutes</label>
+                <p id="workUpdatesNote" class="task-meta"></p>
             </section>
             <section class="card"><h2>Change password</h2>
                 <form class="account-form" id="changePassword" method="post">
@@ -204,9 +220,32 @@ async function renderAccount() {
             button.disabled = false;
         }
     };
+    const updates = document.getElementById("workUpdates");
+    const showEmails = (emails, verified) => {
+        updates.checked = emails.work_updates;
+        updates.disabled = false;
+        document.getElementById("workUpdatesNote").textContent = emails.available
+            ? "The emails name the work. They never contain results."
+            : verified ? "This server has no email delivery yet, so nothing is sent."
+                : "Verify your email address first. Until then nothing is sent.";
+    };
     try {
-        const [me, data] = await Promise.all([api("/auth/me"), api("/auth/sessions")]);
+        const [me, data, emails] = await Promise.all([
+            api("/auth/me"), api("/auth/sessions"), api("/auth/emails")]);
         if (!container.isConnected) return;
+        showEmails(emails, me.email_verified);
+        updates.onchange = async () => {
+            const wanted = updates.checked;
+            updates.disabled = true;
+            try {
+                showEmails(await api("/auth/emails", { method: "PUT", body: { work_updates: wanted } }), me.email_verified);
+                feedback.textContent = wanted ? "Emails about your work are on." : "Emails about your work are off.";
+            } catch (error) {
+                updates.checked = !wanted;
+                updates.disabled = false;
+                report(error);
+            }
+        };
         document.getElementById("profile").textContent =
             `${me.email} · ${me.role.replaceAll("_", " ")} · ${me.email_verified ? "Verified" : "Unverified"}`;
         document.getElementById("accountId").textContent = `Account ID: ${me.id}`;

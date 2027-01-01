@@ -129,6 +129,7 @@ def _check_storage(run_dir, db_path, check):
         19: "name='computer_rules'",
         20: "name='customers' AND instr(sql,'deleted_at')>0",
         21: "name='ai_spending'",
+        22: "name='email_updates'",
     }
     check(
         current == len(schema.REVISIONS)

@@ -73,7 +73,7 @@ Keep that log at least as long as the backups.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 21 was rehearsed against temporary synthetic databases only;
+Schema revision 22 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -326,6 +326,25 @@ authorization. The separate schema-10 intent ledger remains synthetic,
 digest-only, and structurally constrained to `not_submitted` with zero network
 attempts. `NEX_BILLING_LIVE_ENABLED=true` and
 `NEX_BILLING_PROVIDER=stripe|razorpay` are rejected at startup.
+
+### Emails about work
+
+With a mail server configured, customers get an email when a workflow is finished or has
+failed, when a plan of an automation, steps for their computer or a request to a connected
+app wait for their approval, and when NEX AI pauses an automation. A single task outside a
+workflow is reported only when it ran for two minutes or longer. Computer steps and app
+requests get two minutes to be decided in the app first.
+
+Only confirmed addresses of active accounts get these emails. Customers turn them off under
+Account. An email names the work and links to the app. It never contains results, files or
+the content of a request.
+
+The note is stored in `email_updates` together with the change of the work, and the text is
+written when it is sent, so news that is out of date is dropped. One customer gets at most
+one email in five minutes and 20 in 24 hours; further news share the next email. A failed
+delivery is repeated five times over about ten hours and then recorded as
+`work_update.delivery_failed`. If the server stops while it sends, the email may arrive
+twice.
 
 ### Monthly spending limit
 

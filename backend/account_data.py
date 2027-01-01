@@ -21,7 +21,7 @@ NOT_EXPORTED = frozenset({
     "account_tokens", "refresh_tokens", "pairing_codes", "app_sign_ins", "agent_approvals",
     "workflow_queue", "knowledge_jobs", "memory_index_jobs", "agent_rate_events",
     "knowledge_chunks", "knowledge_embeddings", "memory_embeddings", "ai_response_cache",
-    "billing_synthetic_provider_intents",
+    "billing_synthetic_provider_intents", "email_updates",
 })
 # Credentials are stored under names with these endings, as digests or encrypted.
 _PRIVATE = re.compile(r"(?:^|_)(?:hash|sha256|digest|ciphertext|key_version|fingerprint|access_id|lease_token)$")

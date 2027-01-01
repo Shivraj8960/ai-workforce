@@ -46,8 +46,11 @@
   (`NEX_AI_MONTHLY_LIMIT_USD`, or for one customer under Account). Every AI call counts,
   the billing contacts are warned at 80 percent, and work stops before a call would pass
   the limit. Without a limit nothing changes.
-- Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion) and 21
-  (AI spending). They need the documented offline migration.
+- Customers get an email when their work is finished, has failed or waits for their
+  approval. They can turn these emails off under Account. This starts with the upgrade for
+  every confirmed address when a mail server is configured.
+- Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion), 21
+  (AI spending) and 22 (emails about work). They need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.

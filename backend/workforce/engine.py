@@ -14,6 +14,7 @@ from functools import partial
 from fastapi import HTTPException
 
 import spending
+import work_updates
 from agent_executor import _FAILURES, strip_handoff
 from database import identity
 from database.repositories import Conflict, Customers
@@ -718,7 +719,7 @@ class Execution:
                     file_id = store_file(conn, self.owner, args["name"], args["text"].encode())
                     output.update(file_id=file_id, result=f"Generated {args['name']} · file {file_id}")
             workflow_id = conn.execute(
-                "SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?",
+                "SELECT workflow_id,started_at FROM tasks WHERE owner_id=? AND id=?",
                 (self.owner, self.task.id),
             ).fetchone()
             published = []
@@ -812,6 +813,8 @@ class Execution:
                     "deliverables": output.get("deliverables", []),
                 }, self.task.id)
                 workflows.reconcile(workflow_id["workflow_id"], self.task.id)
+            elif workflow_id and time.time() - (workflow_id["started_at"] or time.time()) >= work_updates.LONG_TASK:
+                work_updates.add(conn, self.owner, "task", self.task.id)
         return task, active
 
     def hydrate_knowledge(self):
