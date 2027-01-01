@@ -803,6 +803,9 @@ label { color: var(--text-soft); }
 .connection-tool .task-meta { display: block; }
 .connection-tool select { min-height: 34px; border: 1px solid var(--line-strong); border-radius: 9px; padding: 6px 9px; background: #0b131d; color: var(--text); font-size: 11px; }
 #appWorkspace { display: grid; gap: 16px; }
+#automationKey code,#automationWorkspace code { overflow-wrap: anywhere; user-select: all; }
+#automationWorkspace { display: grid; gap: 16px; }
+#automationKey { margin-bottom: 16px; }
 #appMessage a { color: var(--accent); font-weight: 600; }
 .model-message { display: block; min-height: 1.25em; color: var(--text-muted); font-size: 10px; overflow-wrap: anywhere; }
 .model-agent-card { margin: 12px 0; border: 1px solid var(--line); border-radius: 16px; padding: 18px; background: var(--surface); }

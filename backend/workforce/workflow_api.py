@@ -56,13 +56,13 @@ def _readable(files):
     return [{"id": row["id"], "name": row["name"]} for row in files]
 
 
-def _add_attachment_tasks(plan, attachments, agent_names):
+def add_attachment_tasks(plan, attachments, agent_names, prefix="attachment"):
     if not attachments:
         return plan
     if len(plan.tasks) + len(attachments) > planning.MAX_TASKS:
         raise HTTPException(422, "Attachments exceed the workflow task limit")
     agent = agent_names[0]
-    attachment_keys = [f"attachment_{index}" for index in range(len(attachments))]
+    attachment_keys = [f"{prefix}_{index}" for index in range(len(attachments))]
     roots = [
         task.model_copy(update={
             "dependencies": task.dependencies or attachment_keys,
@@ -113,7 +113,7 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
             raise
     analysis["planning_method"] = "bounded_rules_fallback"
     analysis["provider_plan_rejected"] = True
-    plan = _add_attachment_tasks(
+    plan = add_attachment_tasks(
         planning.build_plan(
             workflow["objective"], analysis, agent_names,
             agent_tools.roster(workforce.conn, workforce.owner_id),
@@ -156,7 +156,7 @@ def router(repository, current_customer):
             plan = planning.generate_plan(
                 body.objective, analysis, selected_names, token_budget=body.token_budget, roster=roster,
             )
-        plan = _add_attachment_tasks(plan, attachments, selected_names)
+        plan = add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
             analysis["attachments"] = attachments
         with repository(Workforce, customer, write=True) as workforce:
@@ -203,7 +203,7 @@ def router(repository, current_customer):
         plan = planning.generate_plan(
             body.objective, analysis, names, token_budget=prior["token_budget"], roster=roster,
         )
-        plan = _add_attachment_tasks(plan, attachments, names)
+        plan = add_attachment_tasks(plan, attachments, names)
         if attachments:
             analysis["attachments"] = attachments
         with repository(Workforce, customer, write=True) as workforce:

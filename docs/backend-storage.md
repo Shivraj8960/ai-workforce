@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 16 was rehearsed against temporary synthetic databases only;
+Schema revision 17 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -189,6 +189,24 @@ to an `approve` tool is not sent: `app_actions` records the exact request, which
 a trigger keeps unchanged. Approving it in the approval center sends that request
 once. Requests expire after seven days. If the connection breaks after sending,
 the outcome is recorded as unknown and nothing is repeated.
+
+`automations` holds the exact plan, objective and budgets of a workflow that
+completed, and starts it on a schedule or when another system calls. A trigger
+keeps that content unchanged, and its digest is checked before every run. In mode
+`ask` each run waits for approval as a draft. In mode `run` the customer approved
+this one plan for every run. Typed tools and app changes that need an exact
+approval still wait for one. Schedules follow the customer's time zone. A schedule
+skips a run while the previous one is open, or when the service was down for more
+than six hours, and three failures in a row pause it. Each run is recorded in
+`automation_runs` before its workflow exists, so a restart neither loses nor
+repeats it.
+
+`POST /hooks/{automation}` accepts only the header `X-NEX-Hook-Key`, whose hash is
+stored. The key opens nothing else, and a customer session is refused there. JSON
+up to 64 KB becomes a workspace file that the employees read as untrusted data; it
+cannot change the objective or the plan. `Idempotency-Key` makes a repeated
+delivery harmless. At most five runs of one address may be unfinished. Event files
+of finished runs are deleted after the next twenty.
 
 A replan keeps completed tasks. A failed task that was too large for one attempt
 (time, output or tool limit, or repeated corrections) gets a preparatory task,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added automations: a workflow that completed once can be repeated on a schedule
+  or started by another system, such as n8n, with a key of its own. Each run asks
+  for approval, unless the customer approved that exact plan for every run.
+- Added SQLite schema revision 17 for automations. It needs the documented
+  offline migration.
 - Added connected apps (`NEX_APP_CONNECTIONS`, off by default) through the Model
   Context Protocol, with entries for Gmail, Google Calendar, Sheets, Drive, Docs
   and GitHub. Customers sign in with the browser or a token and decide for each

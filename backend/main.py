@@ -9,6 +9,8 @@ from knowledge import router as knowledge_router
 from workforce import api as workforce_api
 from model_api import router as model_router
 from workforce.app_sign_in import CLIENT_PATH
+from workforce.automation_api import HOOKS
+from workforce.automation_api import router as automation_router
 from workforce.connection_api import router as connection_router
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
@@ -154,6 +156,12 @@ async def api_key_auth(request: Request, call_next):
         if limited is not None:
             return limited
 
+    if path.startswith(HOOKS):
+        # Other systems hold a key for one automation and no customer or service credential.
+        if request.method != "POST" or any(name in request.headers for name in (
+                "authorization", "x-api-key", "x-device-credential", "origin")):
+            return JSONResponse({"detail": "Only the key of this automation is accepted"}, 401)
+        return await call_next(request)
     if mode == "development" or path in accounts.PUBLIC_AUTH or path == CLIENT_PATH:
         return await call_next(request)
     if path not in {"/", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
@@ -1473,6 +1481,7 @@ app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
 app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(connection_router(database, get_current_customer, repository))
+app.include_router(automation_router(database, get_current_customer, repository))
 app.include_router(knowledge_router(database, get_current_customer))
 app.include_router(phase4_agent.router)
 app.include_router(computer_agent_router(

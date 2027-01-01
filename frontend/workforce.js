@@ -192,6 +192,8 @@ function renderWorkforce(agentOnly = false) {
                 controls.push('<button class="wf-secondary" data-wf-workflow-action="cancel">Cancel</button>');
             if (["failed", "paused"].includes(status) && item.replans < item.max_replans)
                 controls.push('<button class="wf-secondary" data-wf-workflow-action="replan">Prepare bounded replan</button>');
+            if (status === "completed" && !item.analysis.automation)
+                controls.push('<button class="wf-secondary" data-wf-automate>Repeat this workflow</button>');
             const planText = escapeHtml(JSON.stringify(item.plan, null, 2));
             const missing = (item.analysis.missing_information || []).map(text => `<li>${escapeHtml(text)}</li>`).join("");
             const attachmentRows = (item.analysis.attachments || []).map(file => `
@@ -579,6 +581,11 @@ function renderWorkforce(agentOnly = false) {
         const link = event.target.closest("[data-wf-download]");
         const action = event.target.closest("[data-wf-workflow-action]")?.dataset.wfWorkflowAction;
         try {
+            if (event.target.closest("[data-wf-automate]")) {
+                window.nexAutomateWorkflowId = selectedWorkflow;
+                openNavigation("Automations");
+                return;
+            }
             if (link) {
                 event.preventDefault();
                 const blob = await customerSession.download(link.dataset.wfDownload);

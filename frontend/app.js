@@ -334,6 +334,15 @@ function setupWorkspaceChrome() {
                     detail: `${item.action} · ${item.device_name || "paired device"}`,
                     when: item.created_at,
                 }));
+            const automationData = await api("/automations", options).catch(() => ({ automations: [] }));
+            const paused = (automationData?.automations || []).filter(item => item.paused_reason).map(item => ({
+                key: `automation:${item.id}:${item.runs[0]?.id || ""}`,
+                id: item.id,
+                view: "Automations",
+                title: "An automation was paused",
+                detail: `${item.name} · ${item.paused_reason}`,
+                when: item.runs[0] ? new Date(item.runs[0].created_at * 1000).toLocaleString() : "",
+            }));
             const billingData = await api("/billing/notifications", options)
                 .catch(() => ({ notifications: [] }));
             const billing = (billingData.notifications || []).map(item => ({
@@ -346,7 +355,7 @@ function setupWorkspaceChrome() {
                 billing: true,
                 read: Boolean(item.read_at),
             }));
-            notificationItems = [...approvals, ...deviceApprovals, ...workflows, ...billing].slice(0, 50);
+            notificationItems = [...approvals, ...deviceApprovals, ...paused, ...workflows, ...billing].slice(0, 50);
             renderNotifications();
         } catch (error) {
             if (error.name !== "AbortError" && notificationList?.isConnected) {
@@ -737,6 +746,8 @@ function formatExecutionResult(value) {
 
                 if (item.textContent.trim() === "Workforce") {
                     renderWorkforce();
+                } else if (item.textContent.trim() === "Automations") {
+                    renderAutomations();
                 } else if (item.textContent.trim() === "Tasks") {
                     renderAllTasks();
                 } else if (item.textContent.trim() === "Agents") {

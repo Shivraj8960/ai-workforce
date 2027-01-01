@@ -1,11 +1,13 @@
 """Single-process dispatcher for the durable SQLite workflow queue."""
 
+import logging
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from database.tasks import Tasks
+from . import automations
 from .engine import Execution
 from .store import Workforce
 from .workflows import Workflows
@@ -16,6 +18,9 @@ from knowledge import (
     process_knowledge_job,
     process_memory_job,
 )
+
+
+log = logging.getLogger("nex.automations")
 
 
 def _bounded_setting(name, default, minimum, maximum):
@@ -161,7 +166,7 @@ class WorkflowWorker:
         futures = set()
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
         prefer_knowledge = False
-        last_expiry_sweep = 0
+        last_expiry_sweep = last_automation_tick = 0
         try:
             while not self.stop_event.is_set():
                 futures = {future for future in futures if not future.done()}
@@ -171,6 +176,12 @@ class WorkflowWorker:
                     except Exception:
                         pass
                     last_expiry_sweep = time.monotonic()
+                if time.monotonic() - last_automation_tick >= 5:
+                    try:
+                        automations.tick(self.db_factory())
+                    except Exception:
+                        log.exception("Automations could not be checked")
+                    last_automation_tick = time.monotonic()
                 dispatched = False
                 while len(futures) < self.concurrency and not self.stop_event.is_set():
                     knowledge_job = None
