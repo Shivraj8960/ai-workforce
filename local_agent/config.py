@@ -1,13 +1,13 @@
 import os
 import re
 import hashlib
-import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from .identity import state_directory
+from .private_files import is_private, make_folder
 
 
 def _has_safe_agent_path(path):
@@ -74,9 +74,9 @@ class AgentConfig:
         )).expanduser()
         if not workspace.is_absolute():
             raise ValueError("Local Agent workspace must be an absolute path")
-        workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        make_folder(workspace)
         if (workspace.is_symlink() or not workspace.is_dir()
-                or stat.S_IMODE(workspace.stat().st_mode) & 0o077):
+                or not is_private(workspace)):
             raise PermissionError("Local Agent workspace base must be a private directory")
 
         customer_id = credentials.get("customer_id")
@@ -99,16 +99,16 @@ class AgentConfig:
                 raise ValueError("Paired Local Agent device identity is invalid")
             owner_partition = hashlib.sha256(customer_id.encode("utf-8")).hexdigest()[:32]
             workspace = workspace / owner_partition
-            workspace.mkdir(mode=0o700, exist_ok=True)
+            make_folder(workspace)
             if (workspace.is_symlink() or not workspace.is_dir()
-                    or stat.S_IMODE(workspace.stat().st_mode) & 0o077):
+                    or not is_private(workspace)):
                 raise PermissionError("Local Agent owner workspace is not private")
             workspace = workspace / device_record_id
         else:
             workspace = workspace / "unpaired"
-        workspace.mkdir(mode=0o700, exist_ok=True)
+        make_folder(workspace)
         if (workspace.is_symlink() or not workspace.is_dir()
-                or stat.S_IMODE(workspace.stat().st_mode) & 0o077):
+                or not is_private(workspace)):
             raise PermissionError("Local Agent device workspace is not private")
 
         enabled = os.getenv("NEX_AGENT_EXECUTION_ENABLED", "0")

@@ -2,7 +2,7 @@
 
 The Local Agent is paired to one NEX AI customer account with a one-time code.
 Its dedicated device credential is stored in the OS keyring when a supported
-keyring is available, otherwise in a private `0600` state file. It never uses a
+keyring is available, otherwise in a state file that only you can open. It never uses a
 customer JWT or the NEX service API key.
 
 ## Pair and connect
@@ -13,7 +13,24 @@ Install the Local Agent dependencies in a virtual environment:
 python -m venv .venv
 . .venv/bin/activate
 pip install -r local_agent/requirements.txt
+python -m playwright install chromium
 ```
+
+In Windows PowerShell the second line is `.venv\Scripts\Activate.ps1`.
+
+## Supported systems
+
+| | Linux | Windows 10 and 11 | macOS |
+|---|---|---|---|
+| Browser work and saved sign-ins | yes | yes | yes |
+| Files in the private workspace | yes | yes | yes |
+| Opening a program | ten known programs | Firefox, Chrome, LibreOffice | Firefox, Chrome, LibreOffice |
+| Screen, mouse, keyboard, windows | yes, see below | yes, see below | not yet |
+
+What was tested: Linux on real desktops, as described at the end. The Windows
+version in Wine, which behaves like Windows in most ways but is not Windows, and
+there without the browser. The macOS version has not run on a Mac yet. The
+`windows-and-mac` job of the GitHub workflow runs the same tests on both systems.
 
 Create a pairing code in **Devices** in the NEX AI dashboard. On the device,
 run:
@@ -96,6 +113,14 @@ and `gir1.2-atspi-2.0` on Debian and Ubuntu), so a virtual environment needs
 bindings are available to the Local Agent; each action also verifies the live
 focused control. Without the bindings or a safe focus result, keyboard shortcuts
 remain available but typing fails closed.
+
+On Windows nothing else has to be installed. The limits and checks are the same:
+known shortcuts only, window changes are verified, and text is typed only if UI
+Automation confirms that the focused field can be edited, is no password field and
+has no name such as "access code". Only the main screen is used. Nothing happens
+while the screen is locked, while Windows asks for an administrator, or in windows
+of programs that have more rights than the Local Agent. Do not start the Local Agent
+as administrator: it would then reach those programs too.
 
 GNOME Wayland does not use its XWayland compatibility display. Screen capture
 uses the interactive XDG Screenshot portal. Pointer, scroll, and keyboard input

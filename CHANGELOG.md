@@ -27,6 +27,10 @@
 - Claude can read screenshots for the Computer Agent, as a second provider beside
   OpenAI (`NEX_VISION_PROVIDER=anthropic`). Redaction boxes are required as before.
   Analysis may now take up to 50 seconds instead of 20. Update Local Agents as well.
+- The Local Agent supports Windows: browser work, saved sign-ins, files, opening Firefox,
+  Chrome or LibreOffice, and desktop control. On macOS the same works except desktop
+  control. Windows was tested in Wine and macOS not at all so far; a new workflow job
+  runs the tests on both.
 - Fixed: the Local Agent never told NEX AI that it can control a browser, so no job could
   use one on a real computer. Update the Local Agent to get this.
 - Fixed: an error or a strange answer from a vision provider could end in an internal

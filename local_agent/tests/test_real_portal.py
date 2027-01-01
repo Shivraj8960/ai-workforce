@@ -24,7 +24,7 @@ from local_agent.desktop_runtime import DesktopRuntime
 
 MISSING = not shutil.which("dbus-daemon") or not any(
     Path(folder, "xdg-desktop-portal").exists() for folder in ("/usr/libexec", "/usr/lib", "/usr/lib/xdg-desktop-portal"))
-if MISSING and os.environ.get("NEX_REQUIRE_REAL_DESKTOP"):
+if MISSING and sys.platform == "linux" and os.environ.get("NEX_REQUIRE_REAL_DESKTOP"):
     raise RuntimeError("The real portal tests need xdg-desktop-portal and dbus-daemon")
 
 

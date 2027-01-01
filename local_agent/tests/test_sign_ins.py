@@ -15,8 +15,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from local_agent import browser_runtime, main
 from local_agent.connection import AgentConnection
+from local_agent.private_files import is_private, make_private
 from local_agent.security import _validate_v2_parameters
 from local_agent.sign_ins import SignIns, sign_in
+from local_agent.tests.test_private_files import let_everyone_read
 
 SITE = "shop.example.com"
 
@@ -72,8 +74,8 @@ class SignInStoreTests(Folder):
         self.assertEqual([item["name"] for item in state["cookies"]], ["own", "sub", "shared"])
         self.assertEqual([item["origin"] for item in state["origins"]], ["http://shop.example.com"])
         self.assertNotIn("login.example.org", self.file().read_text())
-        self.assertEqual(self.file().stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.store.directory.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(is_private(self.file()))
+        self.assertTrue(is_private(self.store.directory))
         self.assertEqual([path.name for path in self.store.directory.iterdir()], [SITE + ".json"])
 
     def test_with_a_keyring_the_file_is_encrypted_and_useless_without_its_key(self):
@@ -98,11 +100,11 @@ class SignInStoreTests(Folder):
         self.store.save(SITE, STATE)
         self.assertEqual([item["site"] for item in self.store.list()], [SITE])
         self.assertGreater(self.store.list()[0]["expires_at"], time.time() + 29 * 86400)
-        os.chmod(self.file(), 0o644)
+        let_everyone_read(self.file())
         self.assertEqual(self.store.list(), [])
         with self.assertRaises(PermissionError):
             self.store.load(SITE)
-        os.chmod(self.file(), 0o600)
+        make_private(self.file())
         with patch("local_agent.sign_ins.time.time", return_value=time.time() + 31 * 86400):
             with self.assertRaisesRegex(LookupError, "too old"):
                 self.store.load(SITE)

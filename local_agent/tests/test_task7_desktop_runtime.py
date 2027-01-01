@@ -2,6 +2,7 @@ import asyncio
 import base64
 from io import BytesIO
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -112,6 +113,7 @@ class FakeDesktop:
         return self.runtime_instance
 
 
+@unittest.skipUnless(sys.platform == "linux", "the X11 and Wayland runtime is only for Linux")
 class DesktopRuntimeTests(unittest.TestCase):
     def test_capabilities_require_live_x11_tools_and_report_dimensions(self):
         fake = FakeDesktop()

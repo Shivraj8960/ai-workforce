@@ -45,7 +45,7 @@ def missing():
 
 
 MISSING = missing()
-if MISSING and os.environ.get("NEX_REQUIRE_REAL_DESKTOP"):
+if MISSING and sys.platform == "linux" and os.environ.get("NEX_REQUIRE_REAL_DESKTOP"):
     raise RuntimeError("The real desktop tests need: " + MISSING)
 
 

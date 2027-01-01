@@ -176,7 +176,7 @@
                 </label>
                 <label>Existing workflow ID (optional)<input name="workflow_id" maxlength="80" autocomplete="off"></label>
                 <label>Existing task ID (optional)<input name="task_id" maxlength="69" autocomplete="off"></label>
-                <div class="computer-note">Actions run only while the paired agent is enabled. Input and window changes require one-time approval. Wayland input uses the system portal and needs its separate consent; unsupported native-window operations stay disabled. Typing is blocked unless accessibility confirms a non-sensitive editable field. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
+                <div class="computer-note">Actions run only while the paired agent is enabled. Input and window changes require one-time approval. Wayland input uses the system portal and needs its separate consent; unsupported native-window operations stay disabled. Typing is blocked unless accessibility confirms a non-sensitive editable field. Macs have no desktop control yet. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
                 <button class="computer-button" type="submit">Request action</button>
                 <div class="computer-error" data-command-error></div>
             </form>` : '<div class="computer-note">This Local Agent has execution disabled or has not reported a supported feature. Presence remains available.</div>'}

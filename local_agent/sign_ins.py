@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from .credentials import SERVICE_NAME, _keyring
+from .private_files import is_private, make_private
 
 KEPT_SECONDS = 30 * 24 * 3600
 MAX_SAVED = 20
@@ -69,7 +70,7 @@ class SignIns:
     @staticmethod
     def _read(path):
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 2 * MAX_BYTES:
+        if not stat.S_ISREG(info.st_mode) or not is_private(path) or info.st_size > 2 * MAX_BYTES:
             raise PermissionError("A saved sign-in has unsafe file permissions")
         value = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(value, dict) or not isinstance(value.get("id"), str)
@@ -154,7 +155,7 @@ class SignIns:
             record["state"] = state
         for directory in (self.directory.parent.parent, self.directory.parent, self.directory):
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(directory, 0o700)
+            make_private(directory)
         temporary = path.with_name(f".{secrets.token_hex(8)}.tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
@@ -162,6 +163,7 @@ class SignIns:
                 json.dump(record, stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
+            make_private(temporary)
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)

@@ -1,4 +1,4 @@
-"""Permission-bound Linux desktop access for the Local Agent.
+"""Permission-bound Linux desktop access for the Local Agent. Windows: windows_desktop.py.
 
 Wayland is handled only through XDG Desktop Portals. X11 commands are used
 only in an X11 session, never against the compatibility display of a
@@ -128,7 +128,8 @@ class DesktopRuntime:
     def capabilities(self, execution_enabled=False):
         if platform.system() != "Linux" or not execution_enabled:
             display_server = (
-                "wayland" if self._is_wayland()
+                "macos" if platform.system() == "Darwin"
+                else "wayland" if self._is_wayland()
                 else "x11" if self.environ.get("DISPLAY")
                 else "unknown"
             )
@@ -232,7 +233,7 @@ class DesktopRuntime:
         previous = getattr(self._action_generation, "value", None)
         self._action_generation.value = generation
         try:
-            return self._execute_x11(action, parameters)
+            return self._execute_here(action, parameters)
         finally:
             if previous is None:
                 del self._action_generation.value
@@ -294,7 +295,7 @@ class DesktopRuntime:
             return "mouse_control"
         return "unknown"
 
-    def _execute_x11(self, action, parameters):
+    def _execute_here(self, action, parameters):
         available = self.capabilities(execution_enabled=True)
         feature = self._feature_for(action)
         if not available.get(feature, False):
@@ -636,43 +637,7 @@ class DesktopRuntime:
             }
 
         if action == "keyboard_type":
-            text = parameters["text"]
-            if not isinstance(text, str) or not 1 <= len(text) <= 500:
-                raise RuntimeError("Keyboard text is outside its permitted range.")
-            if _SENSITIVE_CONTROL.search(text):
-                raise RuntimeError("Text resembling credentials or recovery codes is blocked.")
-            field = self._focused_field()
-            allowed = self._typing_gate(field)
-            if field is None:
-                raise RuntimeError(
-                    "Typing is blocked because the focused control could not be "
-                    "verified as a non-sensitive editable field."
-                )
-            # A letter that the keyboard layout lacks is mapped to a spare key first. Programs
-            # need a moment for that, or they lose letters.
-            delay = 12 if text.isascii() else 25
-            typed = 0
-            for part in typing_parts(text):
-                # The person, or a click that arrives late, can move the focus at any time.
-                if typed:
-                    time.sleep(0.05)
-                    if not allowed():
-                        raise RuntimeError(
-                            f"Typing stopped after {typed} characters because the focus moved to another control."
-                        )
-                result = self._run([
-                    executable, "type", "--clearmodifiers", "--delay", str(delay),
-                    "--", part,
-                ], timeout=5)
-                if not result or result.returncode != 0:
-                    raise RuntimeError("X11 keyboard input failed.")
-                typed += len(part)
-            return {
-                "characters_typed": len(text), "capture_source": "x11",
-                "verification": "typed_into_verified_editable_control",
-                # None: the program does not say what the field holds.
-                "text_arrived": self._text_arrived(field, text),
-            }
+            return self._type(parameters["text"], "x11")
 
         if action == "keyboard_shortcut":
             keys = parameters["keys"]
@@ -726,11 +691,52 @@ class DesktopRuntime:
             }
         raise RuntimeError("This X11 input action is not implemented.")
 
+    def _type(self, text, capture_source):
+        if not isinstance(text, str) or not 1 <= len(text) <= 500:
+            raise RuntimeError("Keyboard text is outside its permitted range.")
+        if _SENSITIVE_CONTROL.search(text):
+            raise RuntimeError("Text resembling credentials or recovery codes is blocked.")
+        field = self._focused_field()
+        allowed = self._typing_gate(field)
+        if field is None:
+            raise RuntimeError(
+                "Typing is blocked because the focused control could not be "
+                "verified as a non-sensitive editable field."
+            )
+        # A letter that the keyboard layout lacks is mapped to a spare key first. Programs
+        # need a moment for that, or they lose letters.
+        delay = 12 if text.isascii() else 25
+        typed = 0
+        for part in typing_parts(text):
+            # The person, or a click that arrives late, can move the focus at any time.
+            if typed:
+                time.sleep(0.05)
+                if not allowed():
+                    raise RuntimeError(
+                        f"Typing stopped after {typed} characters because the focus moved to another control."
+                    )
+            self._type_part(part, delay)
+            typed += len(part)
+        return {
+            "characters_typed": len(text), "capture_source": capture_source,
+            "verification": "typed_into_verified_editable_control",
+            # None: the program does not say what the field holds.
+            "text_arrived": self._text_arrived(field, text),
+        }
+
+    def _type_part(self, part, delay):
+        result = self._run([
+            self.which("xdotool"), "type", "--clearmodifiers", "--delay", str(delay),
+            "--", part,
+        ], timeout=5)
+        if not result or result.returncode != 0:
+            raise RuntimeError("X11 keyboard input failed.")
+
     @staticmethod
     def _check_bounds(x, y, width, height):
         if (type(x) is not int or type(y) is not int or x < 0 or y < 0
                 or width is None or height is None or x >= width or y >= height):
-            raise RuntimeError("Pointer coordinates are outside the reported X11 display bounds.")
+            raise RuntimeError("Pointer coordinates are outside the reported display bounds.")
 
     def _move_pointer(self, executable, x, y):
         moved = self._run([executable, "mousemove", str(x), str(y)], timeout=4)
@@ -782,7 +788,7 @@ class DesktopRuntime:
     def _text_arrived(self, field, text):
         """Compare the field with the typed text. What the field holds never leaves this method."""
         def holds():
-            content = self._atspi().Text.get_text(field, 0, -1)
+            content = self._field_text(field)
             return " ".join(text.split()) in " ".join(content.split())
 
         try:
@@ -790,6 +796,9 @@ class DesktopRuntime:
         except Exception:
             self._require_generation()
             return None
+
+    def _field_text(self, field):
+        return self._atspi().Text.get_text(field, 0, -1)
 
     def _typing_gate(self, field=None):
         """A check that holds while the same safe field has the focus."""

@@ -1,5 +1,6 @@
 import asyncio
 from io import BytesIO
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -161,6 +162,7 @@ class FakePortalBus:
         )
 
 
+@unittest.skipUnless(sys.platform == "linux", "portals are only for Linux")
 class WaylandPortalTests(unittest.IsolatedAsyncioTestCase):
     async def test_pointer_drag_uses_screen_cast_portal_and_releases_button(self):
         bus = FakePortalBus()

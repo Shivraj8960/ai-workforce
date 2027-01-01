@@ -5,24 +5,25 @@ import importlib.util
 import json
 import logging
 import platform
-import shutil
-import subprocess
-import time
 from pathlib import Path
 
+from .apps import APP_ALLOWLIST, any_app_installed, start_app
 from .browser_runtime import BrowserOperationError, BrowserRuntime
 from .desktop_runtime import DesktopRuntime
 from .file_store import FileOperationError, WorkspaceFiles
 from .sign_ins import SignIns
 
 
-APP_ALLOWLIST = {
-    "firefox", "firefox-esr", "chromium", "chromium-browser", "google-chrome",
-    "libreoffice", "gnome-calculator", "nautilus", "mousepad", "thunar",
-}
 MAX_RESULT_BYTES = 48 * 1024
 MAX_COMMAND_SECONDS = 30
 logger = logging.getLogger("nex.local_agent")
+
+
+def desktop_for_this_system():
+    if platform.system() == "Windows":
+        from .windows_desktop import WindowsDesktop
+        return WindowsDesktop()
+    return DesktopRuntime()
 
 
 class CommandExecutor:
@@ -33,7 +34,7 @@ class CommandExecutor:
             root = Path.home() / ".local" / "state" / "nex-ai-agent" / "workspaces" / "unpaired"
         self.workspace_files = workspace_files or WorkspaceFiles(Path(root))
         self.browser = browser or BrowserRuntime(self.workspace_files, SignIns.for_workspace(root))
-        self.desktop = desktop or DesktopRuntime()
+        self.desktop = desktop or desktop_for_this_system()
 
     async def execute(self, command):
         if not getattr(self.config, "execution_enabled", False):
@@ -109,33 +110,11 @@ class CommandExecutor:
 
     @staticmethod
     def _open_app(app):
-        if platform.system() != "Linux" or app not in APP_ALLOWLIST:
+        if app not in APP_ALLOWLIST:
             raise RuntimeError("Allowlisted application launch is unavailable on this platform.")
-        if not DesktopRuntime().capabilities(execution_enabled=True)["application_launch"]:
-            raise RuntimeError("Allowlisted application launch requires an active Linux desktop session.")
-        executable = shutil.which(app)
-        if not executable:
-            raise RuntimeError(f"Allowlisted application is not installed: {app}")
-        try:
-            process = subprocess.Popen(
-                [executable],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                start_new_session=True,
-            )
-        except OSError:
-            raise RuntimeError("Allowlisted application launch failed.") from None
-        time.sleep(0.1)
-        if process.poll() is not None:
-            raise RuntimeError("Allowlisted application exited before process-start verification.")
-        return {
-            "app": app,
-            "pid": process.pid,
-            "verified": "process_started",
-            "visible_window_verified": False,
-        }
+        if not _can_show_apps(desktop_for_this_system().capabilities(execution_enabled=True)):
+            raise RuntimeError("Allowlisted application launch requires an active desktop session.")
+        return start_app(app)
 
     @staticmethod
     def _result(command, success, *, data=None, error=None):
@@ -157,11 +136,16 @@ class CommandExecutor:
             await self.browser.close()
 
 
+def _can_show_apps(desktop):
+    # macOS opens programs itself and reports it when nobody is signed in to the desktop.
+    return platform.system() == "Darwin" or desktop["application_launch"]
+
+
 def local_capabilities(execution_enabled=False):
-    is_linux = platform.system() == "Linux"
-    desktop = DesktopRuntime().capabilities(execution_enabled=execution_enabled and is_linux)
+    enabled = bool(execution_enabled) and platform.system() in {"Linux", "Windows", "Darwin"}
+    desktop = desktop_for_this_system().capabilities(execution_enabled=enabled)
     browser_installed = False
-    if execution_enabled and is_linux and importlib.util.find_spec("playwright") is not None:
+    if enabled and importlib.util.find_spec("playwright") is not None:
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as runtime:
@@ -170,26 +154,14 @@ def local_capabilities(execution_enabled=False):
             logger.warning("The browser could not be looked up: %s", type(exc).__name__)
     return {
         "features": {
-            "application_launch": bool(execution_enabled and is_linux and any(
-                shutil.which(app) for app in APP_ALLOWLIST
-            ) and desktop["application_launch"]),
-            "browser_automation": bool(execution_enabled and is_linux and browser_installed),
-            "browser_sign_ins": bool(execution_enabled and is_linux and browser_installed),
-            "file_operations": bool(execution_enabled and is_linux),
-            "screen_capture": bool(execution_enabled and is_linux and desktop["screen_capture"]),
-            "mouse_control": bool(execution_enabled and is_linux and desktop["mouse_control"]),
-            "keyboard_control": bool(execution_enabled and is_linux and desktop["keyboard_control"]),
-            "scrolling": bool(execution_enabled and is_linux and desktop["scrolling"]),
-            "active_window": bool(execution_enabled and is_linux and desktop["active_window"]),
-            "window_enumeration": bool(
-                execution_enabled and is_linux and desktop["window_enumeration"]
-            ),
-            "window_management": bool(
-                execution_enabled and is_linux and desktop["window_management"]
-            ),
-            "keyboard_text": bool(
-                execution_enabled and is_linux and desktop["keyboard_text"]
-            ),
+            "application_launch": bool(enabled and _can_show_apps(desktop) and any_app_installed()),
+            "browser_automation": enabled and browser_installed,
+            "browser_sign_ins": enabled and browser_installed,
+            "file_operations": enabled,
+            **{feature: bool(enabled and desktop[feature]) for feature in (
+                "screen_capture", "mouse_control", "keyboard_control", "scrolling", "active_window",
+                "window_enumeration", "window_management", "keyboard_text",
+            )},
         },
         "display_server": desktop["display_server"],
         "desktop_dimensions": desktop["desktop_dimensions"],
@@ -197,8 +169,6 @@ def local_capabilities(execution_enabled=False):
         "display_scale": desktop["display_scale"],
         "portal_consent_required": desktop["portal_consent_required"],
         "browser_profile": "ephemeral-isolated",
-        "browser_install_required": bool(
-            execution_enabled and is_linux and not browser_installed
-        ),
+        "browser_install_required": enabled and not browser_installed,
         "execution_enabled": bool(execution_enabled),
     }

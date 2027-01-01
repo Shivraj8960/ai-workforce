@@ -50,6 +50,8 @@ retry. The fresh screenshot is compared in memory and is not retained.
 | Phase 4 desktop adapter | X11 | Screenshot-grounded click requires an unchanged approved observation. |
 | Phase 4 desktop capture | Wayland | Uses its separately configured capture adapter; it does not grant input access. |
 | Local Agent desktop | GNOME Wayland | Screenshot uses the interactive Screenshot portal. Pointer, scroll and keyboard actions use RemoteDesktop/ScreenCast portals and require the portal's separate consent. No XWayland fallback is used. |
+| Local Agent desktop | Windows | Uses the input, window and UI Automation functions of Windows, on the main screen. Tested in Wine, not yet on a real Windows computer. |
+| Local Agent desktop | macOS | Not available. Browser work, files and opening a program are; they have not run on a Mac yet. |
 | Local Agent desktop | X11 | Uses bounded `xdotool`, `xprop` and `wmctrl` adapters in an X11 session. |
 
 Firefox and WebKit are not supported by this initial browser adapter. CAPTCHA,
