@@ -264,7 +264,10 @@ async function renderAccount() {
         for (const card of container.querySelectorAll(".closing")) card.hidden = me.role === "platform_admin";
         if (me.email_verified && ["platform_admin", "workspace_admin"].includes(me.role)) {
             addWorkspaceAudit(container);
-            if (me.role === "platform_admin") addCustomerAdmin(container);
+            if (me.role === "platform_admin") {
+                addServerErrors(container);
+                addCustomerAdmin(container);
+            }
         }
         const verify = document.getElementById("verifyAgain");
         verify.hidden = me.email_verified;
@@ -423,6 +426,48 @@ function addWorkspaceAudit(container) {
             button.disabled = false;
         }
     };
+}
+
+// What failed inside the server. The list has places in the code and never a customer's texts.
+function addServerErrors(container) {
+    const card = document.createElement("section");
+    card.className = "card server-errors";
+    card.innerHTML = `<h2>Server errors</h2><div aria-live="polite">Loading…</div>
+        <p class="feedback" role="status"></p>`;
+    container.append(card);
+    const list = card.querySelector("div"), notice = card.querySelector(".feedback");
+    const when = seconds => escapeHtml(new Date(seconds * 1000).toLocaleString());
+
+    async function load() {
+        const { errors, alerts } = await api("/admin/errors");
+        const open = errors.filter(item => !item.solved_at).length;
+        list.innerHTML = `<p>${open ? `${open} ${open === 1 ? "error needs" : "errors need"} a look.` : "Nothing needs a look."}
+            ${alerts ? "You get an email about new ones." : "Set NEX_ALERT_EMAIL on the server to get an email about new ones."}</p>
+            ${errors.map(item => `<details class="server-error"><summary><strong>${escapeHtml(item.message)}</strong>
+                <span class="task-meta">${item.solved_at ? "Solved · " : ""}${item.count} ${item.count === 1 ? "time" : "times"}
+                    · last ${when(item.last_seen)}</span></summary>
+                <p class="task-meta">${escapeHtml(item.type)} in ${escapeHtml(item.place)}<br>
+                    ${item.route ? `Request: ${escapeHtml(item.route)}<br>` : ""}
+                    ${item.reference ? `Last reference: ${escapeHtml(item.reference)}<br>` : ""}First ${when(item.first_seen)}</p>
+                ${item.detail.length ? `<pre>${escapeHtml(item.detail.map(part =>
+                    `${part.type}\n${part.at.map(place => `  ${place}`).join("\n")}`).join("\ncaused by "))}</pre>` : ""}
+                ${item.solved_at ? "" : `<button type="button" class="wf-secondary" data-error="${escapeHtml(item.id)}">Mark as solved</button>`}
+                </details>`).join("")}`;
+    }
+    list.onclick = async event => {
+        const button = event.target.closest("[data-error]");
+        if (!button) return;
+        button.disabled = true;
+        try {
+            await api(`/admin/errors/${encodeURIComponent(button.dataset.error)}/solved`, { method: "POST" });
+            await load();
+            notice.textContent = "Marked as solved. It comes back if it happens again.";
+        } catch (error) {
+            notice.textContent = error.message;
+            button.disabled = false;
+        }
+    };
+    load().catch(error => { list.textContent = error.message; });
 }
 
 function addCustomerAdmin(container) {

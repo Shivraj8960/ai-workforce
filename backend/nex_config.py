@@ -268,6 +268,9 @@ def validate_startup_config(env=None, *, database_path=None):
             )
         ):
             raise ConfigurationError("NEX_SMTP_FROM must be a valid sender address")
+        alert_email = env.get("NEX_ALERT_EMAIL", "").strip()
+        if alert_email and (alert_email.count("@") != 1 or not alert_email.isprintable() or " " in alert_email):
+            raise ConfigurationError("NEX_ALERT_EMAIL must be one email address")
         smtp_security = env.get("NEX_SMTP_SECURITY", "starttls").lower()
         if smtp_security not in {"starttls", "tls"}:
             raise ConfigurationError("Production SMTP security must be starttls or tls")

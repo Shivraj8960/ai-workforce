@@ -3,7 +3,6 @@
 import io
 import json
 import re
-import sqlite3
 import time
 import zipfile
 from contextlib import closing
@@ -368,8 +367,8 @@ def test_a_failure_leaves_the_account_as_it_was(client, monkeypatch):
         before = count(conn, owner)
     order = account_data._erase_order
     monkeypatch.setattr(account_data, "_erase_order", lambda conn: [*order(conn), "no_such_table"])
-    with pytest.raises(sqlite3.OperationalError):
-        delete(client, session, body)
+    response = delete(client, session, body)
+    assert response.status_code == 500 and "no_such_table" not in response.text
     with main.database().read() as conn:
         after = count(conn, owner)
     assert {table for table in OWNED if after[table] < before[table]} == set()

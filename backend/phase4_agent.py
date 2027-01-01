@@ -39,8 +39,11 @@ from typing import Optional, List, Dict, Any, Literal
 import sqlite3
 import uuid
 import json
+import logging
 import re
 from datetime import datetime, timedelta, timezone
+
+log = logging.getLogger("nex.computer")
 
 
 DESKTOP_EXECUTION_ENABLED = desktop_execution_enabled()
@@ -2317,6 +2320,7 @@ async def approve_agent_command(
             try:
                 await websocket.send_json(command)
             except Exception:
+                log.warning("A command could not be sent to a computer", exc_info=True)
                 _fail_agent_command(
                     approval["command_id"],
                     customer["id"],
@@ -2360,6 +2364,7 @@ async def approve_agent_command(
     except HTTPException:
         raise
     except Exception:
+        log.exception("A command to a computer failed inside the server")
         _fail_agent_command(approval["command_id"], customer["id"], "Local Agent dispatch failed")
         result = {
             "command_id": approval["command_id"],

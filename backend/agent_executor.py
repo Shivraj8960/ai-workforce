@@ -1,3 +1,4 @@
+import logging
 import re
 from functools import partial
 from typing import Dict
@@ -5,6 +6,8 @@ from typing import Dict
 import providers
 import spending
 from model_gateway import ModelRoutingError
+
+log = logging.getLogger("nex.agents")
 
 
 AGENT_CONFIG = {
@@ -432,6 +435,7 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     except ModelRoutingError as exc:
         code = str(exc)
     except Exception:
+        log.exception("An employee's AI call failed inside the server")
         code = "internal"
     return {"agent": agent, "status": "failed", "provider": None,
             "failure_analysis": {"failure_type": code},

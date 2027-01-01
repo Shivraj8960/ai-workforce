@@ -891,3 +891,7 @@ label { color: var(--text-soft); }
 .first-task-steps .current .first-task-mark { border-color: var(--accent); color: var(--text); }
 .first-task-steps .done .first-task-mark { border-color: transparent; background: var(--surface-muted); color: var(--good); }
 .first-task .card-header .wf-secondary { min-height: 32px; padding: 6px 11px; font-size: 11px; white-space: nowrap; }
+.server-error { border-bottom: 1px solid var(--line); padding: 11px 0; }
+.server-error > summary { cursor: pointer; font-size: 12px; }
+.server-error > summary .task-meta { display: block; margin-top: 4px; }
+.server-error pre { max-height: 260px; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }

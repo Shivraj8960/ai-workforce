@@ -54,6 +54,7 @@ def test_staging_requires_explicit_origins_and_secrets(tmp_path):
     ("NEX_SMTP_SECURITY", "plain"),
     ("NEX_SMTP_HOST", "localhost"),
     ("NEX_SMTP_USER", "synthetic-user"),
+    ("NEX_ALERT_EMAIL", "a@test.invalid, b@test.invalid"),
 ])
 def test_staging_rejects_unsafe_or_incomplete_configuration(tmp_path, name, value):
     env = staging_environment(tmp_path)

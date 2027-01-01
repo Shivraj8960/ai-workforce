@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -25,6 +26,8 @@ from . import agent_tools, artifacts, code_runner, computer_work, connections, t
 from .attachments import AttachmentError
 from .store import Workforce, text_result
 from .workflows import Workflows
+
+log = logging.getLogger("nex.work")
 
 
 MAX_CORRECTIONS = 2
@@ -202,6 +205,8 @@ class Execution:
                     except AttachmentError as exc:
                         return {"status": "failed", "result": str(exc)}
                     except Exception:
+                        # Often a site that does not answer, so not an error of the server.
+                        log.warning("A tool failed: %s", tool, exc_info=True)
                         return {"status": "failed", "result": "Tool failed or unavailable."}
                     return {"status": "completed", "provider": "tool:" + tool, "result": result}
                 # A colleague's provider may differ from the one that was cleared for this task.
@@ -776,6 +781,7 @@ class Execution:
                             )
                         conn.execute("RELEASE publish_workflow_artifacts")
                     except Exception:
+                        log.warning("A finished file could not be stored", exc_info=True)
                         conn.execute("ROLLBACK TO publish_workflow_artifacts")
                         conn.execute("RELEASE publish_workflow_artifacts")
                         published.clear()
@@ -851,6 +857,7 @@ class Execution:
                     query_embedding=vector,
                 )
             except Exception:
+                log.exception("Knowledge could not be searched")
                 knowledge = {
                     "sources": [],
                     "context": "Knowledge context was unavailable. "
@@ -960,6 +967,8 @@ class Execution:
         except Conflict:
             raise HTTPException(409, "Execution stopped or superseded") from None
         except Exception as exc:
+            if not isinstance(exc, HTTPException):
+                log.exception("A task failed inside the server")
             try:
                 self.finish({"status": "failed", "result": "Task execution failed due to an internal error."})
             except Conflict:
@@ -1041,7 +1050,7 @@ def schedule(db, customer, execute, *, parallelism=3, project_id=None):
                     if exc.status_code != 500:
                         continue
                 except Exception:
-                    pass
+                    log.exception("A task could not be run")
                 else:
                     continue
                 with db.transaction() as conn:

@@ -7,6 +7,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -28,6 +29,8 @@ import providers
 from accounts import Input, recheck
 from database.repositories import audit
 from workspace import store_file
+
+log = logging.getLogger("nex.knowledge")
 
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -1068,6 +1071,7 @@ def process_memory_job(db_factory, job):
             """, (job["id"], job["lease_token"]))
         return True
     except Exception:
+        log.warning("A memory could not be indexed", exc_info=True)
         now = int(time.time())
         with db_factory().transaction() as conn:
             row = conn.execute("""
@@ -1268,6 +1272,8 @@ def process_knowledge_job(db_factory, job):
             "empty_document", "invalid_pdf", "invalid_docx", "document_unavailable",
             "pdf_parser_unavailable", "embedding_dimensions",
         } else "processing_failed"
+        if error_code == "processing_failed":
+            log.warning("A document could not be indexed", exc_info=True)
         now = int(time.time())
         with db_factory().transaction() as conn:
             current = conn.execute("""

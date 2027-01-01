@@ -194,13 +194,24 @@ class WorkflowWorker:
             self.thread.join(timeout=5)
 
     def _execute(self, owner, work):
-        Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected, self.link).execute()
+        try:
+            Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected, self.link).execute()
+        except HTTPException:
+            pass  # Stopped or taken over, or already logged where it failed.
+        except Exception:
+            log.exception("A task of a workflow failed inside the server")
 
     def _index_knowledge(self, job):
-        process_knowledge_job(self.db_factory, job)
+        self._index(process_knowledge_job, job)
 
     def _index_memory(self, job):
-        process_memory_job(self.db_factory, job)
+        self._index(process_memory_job, job)
+
+    def _index(self, process, job):
+        try:
+            process(self.db_factory, job)
+        except Exception:
+            log.exception("The search index could not be updated")
 
     def _send_updates(self):
         try:
@@ -223,7 +234,7 @@ class WorkflowWorker:
                     try:
                         expire_knowledge(self.db_factory)
                     except Exception:
-                        pass
+                        log.exception("Expired knowledge could not be removed")
                     last_expiry_sweep = time.monotonic()
                 if time.monotonic() - last_automation_tick >= 5:
                     try:
@@ -253,6 +264,7 @@ class WorkflowWorker:
                             if not knowledge_job and not memory_job:
                                 memory_job = claim_memory_job(self.db_factory)
                     except Exception:
+                        log.exception("The next work could not be claimed")
                         break
                     if knowledge_job:
                         futures.add(executor.submit(self._index_knowledge, knowledge_job))

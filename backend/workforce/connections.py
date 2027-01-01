@@ -8,6 +8,7 @@ a task: the exact request is stored, and runs once if the customer approves that
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -20,6 +21,8 @@ from ai_credentials import CredentialStorageError, decrypt, encrypt
 from database.repositories import Conflict, NotFound
 from . import app_sign_in, known_apps, mcp_client, outbound, whatsapp
 from .mcp_client import AppError, Refused, SignInNeeded
+
+log = logging.getLogger("nex.connections")
 
 
 PREFIX = "app:"
@@ -487,6 +490,7 @@ def perform(db, owner, row, tool):
     except AppError as exc:
         status, text = ("unknown", f"{exc} Check in the app whether this happened.") if exc.reached else ("pending", str(exc))
     except Exception:
+        log.exception("A request to a connected app failed inside the server")
         status, text = "unknown", "An internal error interrupted this. Check in the app whether it happened."
     with db.transaction() as conn:
         Actions(conn, owner).finish(row["id"], status, text)

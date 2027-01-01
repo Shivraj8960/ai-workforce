@@ -39,6 +39,10 @@
   finished file, with three examples to begin with. It also says before the first plan when
   the AI models need a setting, such as permission to send texts to an outside provider.
   Until now that showed only after an approved plan had failed.
+- The server writes its log as one JSON object per line, without texts of customers or errors.
+  Every answer has a reference, which customers see when something fails on the server.
+- Errors that were hidden so far are recorded. Platform administrators see them under Account,
+  and `NEX_ALERT_EMAIL` gets an email about new ones.
 - Fixed: in the light theme, the text of a green button could not be read under the mouse.
 - Customers can download all their data as a ZIP file under Account, without passwords and
   keys.
