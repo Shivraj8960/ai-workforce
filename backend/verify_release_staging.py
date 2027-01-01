@@ -121,6 +121,7 @@ def _check_storage(run_dir, db_path, check):
         11: "name='agent_devices'",
         12: "name='billing_provider_operation_events'",
         13: "name='workflow_deliverables' AND instr(sql,'html')>0",
+        14: "name='agents' AND instr(sql,'GLOB')>0",
     }
     check(
         current == len(schema.REVISIONS)
@@ -476,7 +477,7 @@ request.end();
             "GET", "/agents", headers=customer_auth,
         )
         check(
-            status == 200 and len(json.loads(raw)["agents"]) == 6,
+            status == 200 and len(json.loads(raw)["agents"]) == 11,
             "owner-scoped agent listing",
         )
         status, _headers, raw = request("GET", "/billing/plans")

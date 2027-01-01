@@ -164,7 +164,7 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
 def test_command_center_agent_and_planner_provider_selection_is_scoped(team, monkeypatch):
     calls = []
 
-    def generate(objective, analysis, names, *, provider=None, token_budget=None, grants=None):
+    def generate(objective, analysis, names, *, provider=None, token_budget=None, roster=None):
         calls.append((names, provider))
         return planning.build_plan(objective, analysis, names)
 
@@ -502,10 +502,11 @@ def test_profiles_settings_load_balancing_and_isolation(team, monkeypatch):
     team.get("/agents", owner=None, status=401)
     agents = team.get("/agents")["agents"]
     assert {a["specialty"] for a in agents} == {
-        "researcher", "analyst", "writer", "designer", "executor", "reviewer"
+        "researcher", "analyst", "writer", "designer", "executor", "reviewer",
+        "developer", "qa", "project_manager", "marketer", "sales",
     }
     assert all(a["state"] == "idle" and a["available"] and a["base_instructions"] for a in agents)
-    assert [a["name"] for a in agents if "code" in a["permissions"]] == ["Executor"]
+    assert [a["name"] for a in agents if "code" in a["permissions"]] == ["Developer", "Executor"]
     settings = {"name": "Data lead", "role": "Quant", "goal": "Find anomalies", "specialty": "analyst"}
     team("/agents", settings, status=201)
     team("/agents", settings, status=409)
@@ -536,7 +537,7 @@ def test_profiles_settings_load_balancing_and_isolation(team, monkeypatch):
     team(f"/tasks/{second['id']}/assign", {"assigned_to": "Designer"})
     assert team.get(f"/tasks/{second['id']}")["assigned_to"] == "Designer"
     assert team.snapshot(owner="b")["tasks"] == []
-    assert len(team.snapshot(owner="b")["agents"]) == 6
+    assert len(team.snapshot(owner="b")["agents"]) == 11
     for action in ("pause", "cancel", "assign", "execute", "approve"):
         team(f"/tasks/{second['id']}/{action}", {} if action == "assign" else None, owner="b", status=404)
     team.get(f"/tasks/{first['id']}/messages", owner="b", status=404)

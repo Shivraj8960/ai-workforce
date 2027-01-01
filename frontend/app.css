@@ -700,7 +700,10 @@ label { color: var(--text-soft); }
 :root[data-theme="light"] .command-team label,:root[data-theme="light"] .wf-agent > p,
 :root[data-theme="light"] .wf-agent-info p,:root[data-theme="light"] .task-name,
 :root[data-theme="light"] .wf-agent h3,:root[data-theme="light"] .wf-task h3,
+:root[data-theme="light"] .agent-name,:root[data-theme="light"] .wf-event b,
+:root[data-theme="light"] .model-usage-stat strong,
 :root[data-theme="light"] .wf-activity h3,:root[data-theme="light"] .card h2 { color: var(--text); }
+:root[data-theme="light"] .computer-error { color: #8c3036; }
 :root[data-theme="light"] .command-form textarea,:root[data-theme="light"] .command-form select,
 :root[data-theme="light"] .command-form input,:root[data-theme="light"] input,
 :root[data-theme="light"] textarea,:root[data-theme="light"] select,

@@ -6,7 +6,7 @@ function renderWorkforce(agentOnly = false) {
     delete window.nexOpenWorkflowId;
     main.innerHTML = `
         <header class="topbar"><div><h1>${agentOnly ? "AI Agents" : "AI Workforce"}</h1>
-            <div class="subtitle">Persistent six-agent orchestration · live workspace state</div></div>
+            <div class="subtitle">Persistent multi-agent orchestration · live workspace state</div></div>
             <div class="status"><span class="dot online"></span><span id="wfConnection">Loading…</span></div>
         </header>
         <section class="stats wf-stats">
@@ -329,7 +329,7 @@ function renderWorkforce(agentOnly = false) {
             cards.innerHTML = agents.map(agent => `
                 <article class="wf-agent" data-wf-agent="${escapeHtml(agent.name)}">
                     <div class="wf-agent-head"><span class="wf-avatar">${escapeHtml(agent.name.slice(0, 1))}</span>
-                        <div><h3>${escapeHtml(agent.name)}</h3><div class="task-meta">${escapeHtml(agent.specialty)} · ${escapeHtml(agent.state)}</div></div>
+                        <div><h3>${escapeHtml(agent.name)}</h3><div class="task-meta">${escapeHtml(agent.specialty.replaceAll("_", " "))} · ${escapeHtml(agent.state)}</div></div>
                         <span class="badge">${agent.available ? "Available" : `${agent.workload} queued`}</span></div>
                     <p>${escapeHtml(agent.goal)}</p>
                     <div class="task-meta">${escapeHtml(agent.capabilities.join(" · "))}</div>
@@ -406,8 +406,9 @@ function renderWorkforce(agentOnly = false) {
         const holder = document.getElementById("wfCreateAgent");
         holder.innerHTML = `<form class="wf-form wf-form-grid" id="wfAgentForm">
             <label>Name<input name="name" maxlength="100" required></label>
-            <label>Specialty<select name="specialty">${["researcher","analyst","writer","designer","executor","reviewer"]
-                .map(s => `<option>${s}</option>`).join("")}</select></label>
+            <label>Specialty<select name="specialty">${["researcher","analyst","writer","designer","developer","qa",
+                "project_manager","marketer","sales","executor","reviewer"]
+                .map(s => `<option value="${s}">${s === "qa" ? "QA" : s.replaceAll("_", " ")}</option>`).join("")}</select></label>
             <label>Role<input name="role" maxlength="200" required></label>
             <label>Goal<input name="goal" maxlength="8000" required></label>
             <button>Create agent</button><span class="wf-message" role="status"></span></form>`;
@@ -654,14 +655,14 @@ async function renderAgentInterface(name) {
             String(task.assigned_to || "").toLocaleLowerCase() === profile.name.toLocaleLowerCase());
         identity.innerHTML = `
             <div class="wf-agent-identity"><span class="wf-avatar">${escapeHtml(profile.name.slice(0, 1))}</span>
-                <div><h2>${escapeHtml(profile.name)}</h2><p>${escapeHtml(profile.specialty)}</p></div>
+                <div><h2>${escapeHtml(profile.name)}</h2><p>${escapeHtml(profile.specialty.replaceAll("_", " "))}</p></div>
                 <span class="badge">${profile.paused ? "Paused" : profile.available ? "Available" : "Working"}</span></div>
             <div class="wf-metrics">
                 <span>${profile.metrics.calls} provider calls</span><span>${profile.metrics.successful} completed</span>
                 <span>${profile.metrics.input_tokens + profile.metrics.output_tokens} tokens</span>
                 <span>${profile.metrics.avg_ms} ms avg.</span></div>
             <div class="wf-agent-info wf-gap">
-                <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty)}</p></div>
+                <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty.replaceAll("_", " "))}</p></div>
                 <div><h3>Role</h3><p>${escapeHtml(profile.role)}</p></div>
                 <div><h3>Goal</h3><p>${escapeHtml(profile.goal)}</p></div>
                 <div><h3>Capabilities</h3><p>${escapeHtml(profile.capabilities.join(" · "))}</p></div>

@@ -121,7 +121,8 @@ def router(database, current_customer):
         require_admin(customer)
         with database().transaction() as conn:
             require_admin(recheck(conn, customer))
-            if name.lower() in {"researcher", "writer", "analyst", "reviewer", "designer", "executor"}:
+            if name.lower() in {"researcher", "writer", "analyst", "reviewer", "designer", "executor",
+                                "developer", "qa engineer", "project manager", "marketer", "sales"}:
                 raise HTTPException(409, "Built-in employees cannot be deleted")
             try:
                 Agents(conn, customer["id"]).delete(name)

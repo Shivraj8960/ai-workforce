@@ -59,9 +59,12 @@ class Tool:
 
 REGISTRY = {
     "analyze": Tool(Numbers, ("analyst", "reviewer"), False),
-    "file_read": Tool(File, ("researcher", "analyst", "writer", "reviewer", "designer", "executor"), False),
-    "code": Tool(Program, ("executor",), True),
-    "document": Tool(Document, ("writer", "designer", "executor"), True),
+    "file_read": Tool(File, (
+        "researcher", "analyst", "writer", "reviewer", "designer", "executor",
+        "developer", "qa", "project_manager", "marketer", "sales"), False),
+    "code": Tool(Program, ("executor", "developer"), True),
+    "document": Tool(Document, (
+        "writer", "designer", "executor", "developer", "qa", "project_manager", "marketer", "sales"), True),
     "web_research": Tool(Page, ("researcher",), True),
     "api_get": Tool(Integration, ("executor",), True),
     "browser": Tool(Page, ("researcher", "executor"), True),

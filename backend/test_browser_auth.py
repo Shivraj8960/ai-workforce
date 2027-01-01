@@ -93,7 +93,7 @@ def test_browser_registration_recovery_and_protected_dashboard(browser_origin, i
             page.locator("#loginEmail").fill(email)
             page.locator("#loginPassword").fill(password)
             page.locator("#loginButton").click()
-            expect(page.locator("#employeeCount")).to_have_text("6")
+            expect(page.locator("#employeeCount")).to_have_text("11")
             expect(page.locator(".sidebar")).to_be_visible()
             assert page.evaluate("!localStorage.length && !sessionStorage.length && !document.cookie")
 
@@ -194,7 +194,7 @@ def test_real_browser_synthetic_payment_lifecycle(browser_origin, monkeypatch):
             target.locator("#loginEmail").fill(f"{owner}@test.invalid")
             target.locator("#loginPassword").fill(password)
             target.locator("#loginButton").click()
-            expect(target.locator("#employeeCount")).to_have_text("6")
+            expect(target.locator("#employeeCount")).to_have_text("11")
             target.get_by_role("button", name="Billing & Team").click()
             expect(target.locator("#billingMessage")).to_have_text("")
 
@@ -299,7 +299,7 @@ def test_team_invitation_can_be_accepted_from_billing_workspace(browser_origin, 
             page.locator("#loginEmail").fill(email)
             page.locator("#loginPassword").fill(password)
             page.locator("#loginButton").click()
-            expect(page.locator("#employeeCount")).to_have_text("6")
+            expect(page.locator("#employeeCount")).to_have_text("11")
 
         def received_token():
             mail, recipients = inbox.deliveries.get(timeout=5)
@@ -431,7 +431,7 @@ def devices_page(browser_origin):
         page.locator("#loginEmail").fill("devices@test.invalid")
         page.locator("#loginPassword").fill(password)
         page.locator("#loginButton").click()
-        expect(page.locator("#employeeCount")).to_have_text("6")
+        expect(page.locator("#employeeCount")).to_have_text("11")
         yield page
         browser.close()
         assert not errors
@@ -565,10 +565,10 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             page.locator("#loginEmail").fill("workflow@test.invalid")
             page.locator("#loginPassword").fill(password)
             page.locator("#loginButton").click()
-            expect(page.locator("#employeeCount")).to_have_text("6")
+            expect(page.locator("#employeeCount")).to_have_text("11")
 
             page.get_by_text("Agents", exact=True).click()
-            expect(page.locator("[data-wf-agent]")).to_have_count(6)
+            expect(page.locator("[data-wf-agent]")).to_have_count(11)
             expect(page.locator("[data-wf-agent=Writer]")).to_contain_text("writer")
             page.locator("[data-wf-agent=Writer] [data-wf-configure]").click()
             settings = page.locator("#wfSettings")
@@ -613,7 +613,7 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             expect(second).to_contain_text("assigned")
             second.get_by_text("Cancel", exact=True).click()
             expect(second).to_contain_text("cancelled")
-            expect(page.locator("#wfAvailable")).to_have_text("7")
+            expect(page.locator("#wfAvailable")).to_have_text("12")
 
             objective = page.locator("#wfObjectiveForm")
             objective.locator("[name=objective]").fill("Analyze figures and write a concise market report for investors")
@@ -697,7 +697,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             page.locator("#loginEmail").fill("task7@test.invalid")
             page.locator("#loginPassword").fill(password)
             page.locator("#loginButton").click()
-            expect(page.locator("#employeeCount")).to_have_text("6")
+            expect(page.locator("#employeeCount")).to_have_text("11")
             expect(page.locator("#globalSearchOpen")).to_be_visible()
             page.screenshot(path=str(screenshots / "command-center-dark.png"), full_page=True)
 
@@ -714,7 +714,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             page.locator("#globalSearchForm button[type=submit]").click()
             expect(page.locator("#globalSearchResults")).to_contain_text("Writer")
             page.locator(".search-result").filter(has_text="Writer").first.click()
-            expect(page.locator("[data-wf-agent]")).to_have_count(6)
+            expect(page.locator("[data-wf-agent]")).to_have_count(11)
             writer = page.locator('[data-wf-agent="Writer"]')
             writer.locator("[data-wf-open-agent]").click()
             expect(page.locator("#agentIdentity h2")).to_have_text("Writer")
@@ -822,7 +822,7 @@ def test_knowledge_dashboard_indexes_searches_and_manages_memory(browser_origin,
         page.locator("#loginEmail").fill("knowledge@test.invalid")
         page.locator("#loginPassword").fill(password)
         page.locator("#loginButton").click()
-        expect(page.locator("#employeeCount")).to_have_text("6")
+        expect(page.locator("#employeeCount")).to_have_text("11")
 
         page.get_by_text("Knowledge", exact=True).click()
         expect(page.get_by_role("heading", name="Knowledge & Memory")).to_be_visible()
@@ -963,7 +963,7 @@ def test_authenticated_model_dashboard_saves_policy_and_encrypted_credentials(
         page.locator("#loginEmail").fill("models@test.invalid")
         page.locator("#loginPassword").fill(password)
         page.locator("#loginButton").click()
-        expect(page.locator("#employeeCount")).to_have_text("6")
+        expect(page.locator("#employeeCount")).to_have_text("11")
 
         page.locator('.nav-item[data-view="AI Models"]').click()
         expect(page.get_by_role("heading", name="AI Models")).to_be_visible()
@@ -1027,7 +1027,7 @@ def test_public_pricing_and_authenticated_billing_onboarding(browser_origin, mon
         page.locator("#loginEmail").fill(email)
         page.locator("#loginPassword").fill(password)
         page.locator("#loginButton").click()
-        expect(page.locator("#employeeCount")).to_have_text("6")
+        expect(page.locator("#employeeCount")).to_have_text("11")
         page.get_by_role("button", name="Billing & Team").click()
         expect(page.get_by_role("heading", name="Billing & Team")).to_be_visible()
         page.locator("#billingOnboarding input[name=name]").fill("Browser Billing Team")

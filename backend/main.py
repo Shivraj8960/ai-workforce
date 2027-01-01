@@ -484,6 +484,11 @@ VALID_PLAN_AGENTS = {
     "designer": "Designer",
     "reviewer": "Reviewer",
     "executor": "Executor",
+    "developer": "Developer",
+    "qa engineer": "QA Engineer",
+    "project manager": "Project Manager",
+    "marketer": "Marketer",
+    "sales": "Sales",
 }
 
 

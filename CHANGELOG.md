@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added five built-in employees: Developer, QA Engineer, Project Manager,
+  Marketer and Sales. Plans give them matching work. Websites, scripts and apps
+  are now written by the Developer, and an app without a stated format is
+  delivered as a ZIP project.
+- Added SQLite schema revision 14, which gives existing workspaces the new
+  employees and keeps customer-made ones unchanged. It needs the documented
+  offline migration.
+- Employee names and some labels are readable again in the light theme.
 - Agents can use read-only tools while they work: web search, page reading,
   arithmetic and statistics. The plan lists them, and approving it grants them.
   Calls are budgeted, recorded, and limited to addresses the agent was shown.

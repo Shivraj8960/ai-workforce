@@ -53,18 +53,19 @@ class AgentTool:
 
 TOOLS = {
     "web_search": AgentTool(
-        Query, ("researcher",), True,
+        Query, ("researcher", "developer", "marketer", "sales"), True,
         'searches the public web. Input: {"query": "short search words"}. Never put private customer '
         "details in a query."),
     "open_page": AgentTool(
-        OpenPage, ("researcher",), True,
+        OpenPage, ("researcher", "developer", "marketer", "sales"), True,
         'reads one page as text. Input: {"url": "exact address from a search result or the objective", '
         '"part": 1}.'),
     "calculate": AgentTool(
-        Calculation, ("analyst", "executor"), False,
+        Calculation, (
+            "analyst", "executor", "developer", "project_manager", "marketer", "sales"), False,
         'exact arithmetic with + - * / // % and brackets. Input: {"expression": "(1200 - 950) / 950 * 100"}.'),
     "statistics": AgentTool(
-        tools.Numbers, ("analyst",), False,
+        tools.Numbers, ("analyst", "marketer"), False,
         'count, minimum, maximum, mean and median. Input: {"values": [3, 5, 8]}.'),
 }
 
@@ -89,13 +90,14 @@ def external_allowed(conn, owner):
     return bool(row and row[0])
 
 
-def grantable(conn, owner):
-    """Tools each agent of this workspace could be given in a plan today."""
+def roster(conn, owner):
+    """Each agent of this workspace with its specialty and the tools a plan could grant today."""
     allowed = external_allowed(conn, owner)
     return {
-        row["name"]: [name for name, tool in TOOLS.items()
-                      if row["specialty"] in tool.specialists and not unavailable(name, allowed)]
-        for row in conn.execute("SELECT name,specialty FROM agents WHERE owner_id=?", (owner,))
+        row["name"]: {"specialty": row["specialty"], "tools": [
+            name for name, tool in TOOLS.items()
+            if row["specialty"] in tool.specialists and not unavailable(name, allowed)]}
+        for row in conn.execute("SELECT name,specialty FROM agents WHERE owner_id=? ORDER BY name", (owner,))
     }
 
 

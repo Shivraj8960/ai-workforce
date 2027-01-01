@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 13 was rehearsed against temporary synthetic databases only;
+Schema revision 14 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -132,12 +132,19 @@ back to its author with the reason, within the same correction limit as a
 review. HTML is only ever served as a download and previewed as source text.
 A reused file name gets a number, so earlier work is not replaced.
 
+Every workspace starts with eleven employees: Researcher, Analyst, Writer,
+Designer, Executor, Reviewer, Developer, QA Engineer, Project Manager, Marketer
+and Sales. Specialties are validated by the application; revision 14 leaves only
+a format check in SQLite. The Developer and QA Engineer cannot run code yet, and
+their instructions forbid claiming that they did.
+
 ### Tools an agent uses by itself
 
 A plan task may list `allowed_tools`. Approving the plan grants exactly those
 tools to that task, and a replan can only remove them. They are read-only:
-`web_search` and `open_page` for researchers, `calculate` for analysts and
-executors, `statistics` for analysts. Tools with side effects are not available
+`web_search` and `open_page` for researchers, developers, marketers and sales,
+`calculate` for analysts, executors, developers, project managers, marketers and
+sales, and `statistics` for analysts and marketers. Tools with side effects are not available
 here; they remain separate typed tasks with exact approval.
 
 The agent asks in plain text (`=== TOOL: name ===`, JSON, `=== END TOOL ===`),

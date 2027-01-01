@@ -28,7 +28,7 @@ async function loadDashboard() {
                 <div class="agent">
                     <div class="agent-icon">${escapeHtml(agent.name.charAt(0))}</div>
                     <div><div class="agent-name">${escapeHtml(agent.name)}</div>
-                    <div class="agent-status">${escapeHtml(agent.specialty)} · ${escapeHtml(agent.state)}</div></div>
+                    <div class="agent-status">${escapeHtml(agent.specialty.replaceAll("_", " "))} · ${escapeHtml(agent.state)}</div></div>
                 </div>`).join("");
             loadTasks(workforce.tasks);
             const approvals = Array.isArray(approvalResult.approvals) ? approvalResult.approvals : [];

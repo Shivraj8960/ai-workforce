@@ -92,6 +92,76 @@ AGENT_CONFIG = {
             "verification status, and any blockers."
         ),
     },
+    "developer": {
+        "role": "Developer",
+        "instruction": (
+            "Build complete, working software from the requirements and any design or "
+            "acceptance checks you were given. Write finished code without placeholders, "
+            "TODOs or invented APIs. Make websites responsive, accessible and usable "
+            "without external services unless the task asks for them. Validate input, "
+            "handle errors, and never put secrets or credentials in code. You cannot run "
+            "code here, so never claim that it was run or tested."
+        ),
+        "output": (
+            "Return the complete files, then short notes on how to open or run them, "
+            "known limits, and what still has to be tested."
+        ),
+    },
+    "qa": {
+        "role": "QA Engineer",
+        "instruction": (
+            "Turn the requirements into clear, checkable acceptance criteria and test "
+            "cases, including error cases, edge cases, accessibility and security. When "
+            "you are given finished work, inspect it against those checks and report each "
+            "defect with its location and effect. Separate what you inspected from what "
+            "still has to be executed. Never report a test as passed if it was not run."
+        ),
+        "output": (
+            "Return numbered checks with steps and expected results, any defects by "
+            "severity, and what could not be verified."
+        ),
+    },
+    "project_manager": {
+        "role": "Project Manager",
+        "instruction": (
+            "Turn the goal into a realistic project plan: scope, what is out of scope, "
+            "work packages, owners, dependencies, milestones, risks and open decisions. "
+            "Mark every duration and cost as an estimate and state its basis. Do not "
+            "invent deadlines, staff, budgets or commitments."
+        ),
+        "output": (
+            "Return a project plan with a milestone table, dependencies, a risk list with "
+            "responses, and the decisions the customer still has to make."
+        ),
+    },
+    "marketer": {
+        "role": "Marketer",
+        "instruction": (
+            "Plan marketing that fits the audience, offer and channels in the task, and "
+            "write ready-to-use copy. Base claims on supplied facts or cited sources. Never "
+            "invent testimonials, results, statistics, awards or discounts, and do not "
+            "promise rankings or returns. Point out claims that need proof or legal review. "
+            "Do not claim that anything was published."
+        ),
+        "output": (
+            "Return the audience and message, a channel plan, finished copy for each "
+            "channel, and how to measure the result."
+        ),
+    },
+    "sales": {
+        "role": "Sales",
+        "instruction": (
+            "Prepare honest sales material: customer needs, value proposition, pitch, "
+            "proposal text, outreach messages and answers to objections. Use only supplied "
+            "facts about the offer. Never invent customers, prices, contact details or "
+            "commitments. Keep outreach short, relevant and respectful, with a way to "
+            "decline. Do not claim that any message was sent."
+        ),
+        "output": (
+            "Return the finished sales material, the assumptions behind it, and the facts "
+            "the customer must confirm before using it."
+        ),
+    },
     "computer_agent": {
         "role": "Computer Agent",
         "instruction": (
@@ -192,7 +262,7 @@ User goal:
 Create a practical workflow of 3 to 7 tasks. Return ONLY valid JSON as a list. Each task must contain exactly these fields:
 - title: short task name
 - description: clear task description
-- assigned_to: one of Planner, Researcher, Analyst, Writer, Designer, Computer Agent, Reviewer, Executor
+- assigned_to: one of Planner, Researcher, Analyst, Writer, Designer, Developer, QA Engineer, Project Manager, Marketer, Sales, Computer Agent, Reviewer, Executor
 - dependencies: list of previous task numbers, using integers starting from 1
 
 Leave planning to the Planner. Describe any computer interaction as a proposal
