@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 22
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 23
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -734,4 +734,28 @@ def test_revision22_adds_emails_about_work(tmp_path, monkeypatch):
         conn.execute("UPDATE customers SET deleted_at=1,is_active=0 WHERE id='b'")
         conn.execute(add, ("b",))
         assert [row[0] for row in conn.execute("SELECT owner_id FROM email_updates")] == ["a"]
+        schema.verify_integrity(conn)
+
+
+def test_revision23_adds_two_step_sign_in_and_leaves_it_off(tmp_path, monkeypatch):
+    import two_step
+    source, snapshot = tmp_path / "v22.db", tmp_path / "v22.snapshot"
+    with monkeypatch.context() as v22:
+        v22.setattr(schema, "REVISIONS", schema.REVISIONS[:22])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            for owner in "ab":
+                Customers(conn).create(owner, owner + "@test.invalid", "unused")
+    backup(source, snapshot)
+    upgraded = tmp_path / "v23.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        assert not two_step.enabled(conn, "a")
+        secret = two_step.start(conn, "a", "a@test.invalid")["secret"]
+        codes = two_step.confirm(conn, "a", two_step._code(secret, int(time.time()) // 30))
+        assert two_step.enabled(conn, "a") and two_step.check(conn, "a", codes[0]) == "recovery"
+        for change in ("UPDATE two_step_sign_in SET last_step=1", "UPDATE two_step_sign_in SET owner_id='b'",
+                       "UPDATE two_step_recovery_codes SET used_at=NULL"):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(change)
         schema.verify_integrity(conn)

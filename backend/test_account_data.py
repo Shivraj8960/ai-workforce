@@ -33,6 +33,7 @@ FIXED = {
     "sessions": {"revoked_at": None},
     "refresh_tokens": {"used_at": None},
     "account_tokens": {"used_at": None, "purpose": "reset"},
+    "two_step_sign_in": {"enabled_at": None},
     "tasks": {"status": "pending", "approval_status": "approved", "run_id": None, "control": "active",
               "idempotency_key": None, "tool": None, "arguments": None},
     "organization_members": {"role": "owner"},

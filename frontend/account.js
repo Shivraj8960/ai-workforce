@@ -54,6 +54,9 @@ function renderAuth(page, notice = "", token = "") {
                         minlength="${newPassword ? 12 : 1}" maxlength="${newPassword ? 72 : 1024}"
                         autocomplete="${newPassword ? "new-password" : "current-password"}">
                     </label>` : ""}
+                ${page === "login" ? `<label id="loginCodeLabel" hidden>Code from your authenticator app, or a recovery code
+                    <input name="code" id="loginCode" maxlength="40" autocomplete="one-time-code"
+                        autocapitalize="none" spellcheck="false"></label>` : ""}
                 ${newPassword ? `<small>At least 12 characters, up to 72 UTF-8 bytes.</small>` : ""}
                 <button type="submit" id="${page}Button">${title}</button>
             </form>
@@ -77,6 +80,7 @@ function renderAuth(page, notice = "", token = "") {
         event.preventDefault();
         const body = Object.fromEntries(new FormData(form));
         if (page === "verify" || page === "reset") body.token = token;
+        if (!body.code) delete body.code;
         if (page === "reset") {
             body.new_password = body.password;
             delete body.password;
@@ -89,6 +93,12 @@ function renderAuth(page, notice = "", token = "") {
             if (customerSession.active()) {
                 document.querySelector(".app").classList.remove("auth-logged-out");
                 openLinkedPage();
+            } else if (result === "code_required") {
+                const code = document.getElementById("loginCode");
+                document.getElementById("loginCodeLabel").hidden = false;
+                code.required = true;
+                code.focus();
+                message.textContent = "Two-step sign-in is on. Enter a code.";
             } else if (result === "verified") {
                 showLoginScreen("Email verified. Sign in to continue.");
             } else if (result === "password_reset") {
@@ -121,6 +131,7 @@ async function renderAccount() {
                 <div id="sessions"></div>
                 <button id="logoutAll">Sign out everywhere</button>
             </section>
+            <section class="card" id="twoStep"><h2>Two-step sign-in</h2><div></div></section>
             <section class="card"><h2>Emails about your work</h2>
                 <label class="account-check"><input type="checkbox" id="workUpdates" disabled>
                     Email me when work is finished or has waited for my approval for a few minutes</label>
@@ -230,9 +241,10 @@ async function renderAccount() {
                 : "Verify your email address first. Until then nothing is sent.";
     };
     try {
-        const [me, data, emails] = await Promise.all([
-            api("/auth/me"), api("/auth/sessions"), api("/auth/emails")]);
+        const [me, data, emails, twoStep] = await Promise.all([
+            api("/auth/me"), api("/auth/sessions"), api("/auth/emails"), api("/auth/two-step")]);
         if (!container.isConnected) return;
+        showTwoStep(document.querySelector("#twoStep div"), twoStep);
         showEmails(emails, me.email_verified);
         updates.onchange = async () => {
             const wanted = updates.checked;
@@ -286,6 +298,96 @@ async function renderAccount() {
     } catch (error) {
         report(error);
     }
+}
+
+const currentPassword = `<label>Current password<input name="current_password" type="password" required
+    autocomplete="current-password"></label>`;
+const secondStep = label => `<label>${label}<input name="code" required maxlength="40"
+    autocomplete="one-time-code" autocapitalize="none" spellcheck="false"></label>`;
+
+function showTwoStep(card, state) {
+    const say = text => card.querySelector(".feedback").textContent = text;
+    // Each form sends its fields to one route. A submit button can name another route.
+    const handle = done => {
+        const form = card.querySelector("form");
+        form.onsubmit = async event => {
+            event.preventDefault();
+            const route = event.submitter?.value || form.dataset.route;
+            if (route === "disable" && !confirm("Turn off two-step sign-in? Your password alone will then be enough.")) return;
+            const body = Object.fromEntries(new FormData(form));
+            const buttons = card.querySelectorAll("button");
+            buttons.forEach(button => button.disabled = true);
+            say("Please wait…");
+            try {
+                const result = await api("/auth/two-step/" + route, { method: "POST", body });
+                if (card.isConnected) await done(result, route);
+            } catch (error) {
+                say(error.message);
+                buttons.forEach(button => button.disabled = false);
+                form.reset();
+            }
+        };
+    };
+    if (!state.enabled) {
+        card.innerHTML = `<p>Signing in then needs your password and a code from an authenticator app on your phone.
+                Somebody who finds out your password still cannot sign in.</p>
+            <form class="account-form" data-route="start" method="post">${currentPassword}
+                <button>Set up two-step sign-in</button></form>
+            <p class="feedback" role="status"></p>`;
+        handle(setup => showTwoStepSetup(card, setup, handle));
+        return;
+    }
+    const left = state.recovery_codes_left;
+    card.innerHTML = `<p>On. You have ${left} unused recovery ${left === 1 ? "code" : "codes"}.
+            ${left < 4 ? "Create new ones before you run out." : ""}</p>
+        <form class="account-form" method="post">${currentPassword}${secondStep("Code from your app, or a recovery code")}
+            <button value="recovery-codes">Create new recovery codes</button>
+            <button value="disable" class="danger">Turn off two-step sign-in</button></form>
+        <p class="feedback" role="status"></p>`;
+    handle((result, route) => route === "disable"
+        ? showTwoStep(card, { enabled: false }) : showRecoveryCodes(card, result.recovery_codes));
+}
+
+function showTwoStepSetup(card, setup, handle) {
+    card.innerHTML = `<ol class="two-step-setup">
+            <li>Install an authenticator app on your phone, for example Google Authenticator, Microsoft Authenticator or Aegis.</li>
+            <li>Scan this picture with the app.<div class="two-step-picture"></div>
+                <details><summary>I cannot scan it</summary>Type this key into the app: <code></code></details></li>
+            <li>Enter the six digits that the app shows.</li>
+        </ol>
+        <form class="account-form" data-route="confirm" method="post">${secondStep("Code from the app")}
+            <button>Turn on</button></form>
+        <p class="feedback" role="status"></p>`;
+    card.querySelector("code").textContent = setup.secret.match(/.{1,4}/g).join(" ");
+    const size = setup.picture.length + 8;  // Readers need an empty border of four squares.
+    const picture = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    picture.setAttribute("viewBox", `0 0 ${size} ${size}`);
+    picture.setAttribute("role", "img");
+    picture.setAttribute("aria-label", "QR code for your authenticator app");
+    picture.setAttribute("shape-rendering", "crispEdges");
+    const squares = document.createElementNS(picture.namespaceURI, "path");
+    squares.setAttribute("d", setup.picture.flatMap((row, y) => [...row].map((dark, x) =>
+        dark === "1" ? `M${x + 4} ${y + 4}h1v1h-1z` : "")).join(""));
+    picture.append(squares);
+    card.querySelector(".two-step-picture").append(picture);
+    card.querySelector("input").focus();
+    handle(result => showRecoveryCodes(card, result.recovery_codes));
+}
+
+function showRecoveryCodes(card, codes) {
+    card.innerHTML = `<p><strong>Save these recovery codes now.</strong> They are shown only this once. Each one signs you in
+            a single time if you lose your phone. Keep them away from your password.</p>
+        <pre class="two-step-codes"></pre>
+        <div class="account-links"><button id="downloadCodes">Download</button><button id="codesSaved">I saved them</button></div>`;
+    card.querySelector("pre").textContent = codes.join("\n");
+    card.querySelector("#downloadCodes").onclick = () => {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([`NEX AI recovery codes\n\n${codes.join("\n")}\n`], { type: "text/plain" }));
+        link.download = "nex-ai-recovery-codes.txt";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    };
+    card.querySelector("#codesSaved").onclick = () => showTwoStep(card, { enabled: true, recovery_codes_left: codes.length });
 }
 
 function addWorkspaceAudit(container) {
@@ -393,6 +495,7 @@ function addCustomerAdmin(container) {
                 if (!account) return;
                 if (!account.is_active) action.add(new Option("Delete permanently", "delete"));
                 action.add(account.is_active ? new Option("Deactivate", "disable") : new Option("Activate", "enable"));
+                if (account.two_step) action.add(new Option("Turn off two-step sign-in", "two-step/disable"));
                 if (account.is_active) action.add(new Option("Set monthly AI limit", "ai-limit"));
                 if (account.role === "workspace_admin") {
                     action.add(new Option("Remove workspace administrator role", "customer"));
@@ -417,9 +520,11 @@ function addCustomerAdmin(container) {
         const status = ["enable", "disable"].includes(action.value);
         const erase = action.value === "delete";
         if (erase && !confirm("Delete this account and everything in it? This cannot be undone.")) return;
+        const twoStep = action.value === "two-step/disable";
+        if (twoStep && !confirm("Did you make sure that the owner of this account is asking? The password alone will then be enough to sign in.")) return;
         const spending = action.value === "ai-limit";
-        const operation = spending ? "ai-limit" : erase ? "delete" : status ? "status" : "role";
-        const change = spending ? { limit_micros: limitFrom(limit) } : erase ? { email: email.value } : status ? { active: action.value === "enable" } : { role: action.value };
+        const operation = twoStep ? action.value : spending ? "ai-limit" : erase ? "delete" : status ? "status" : "role";
+        const change = twoStep ? {} : spending ? { limit_micros: limitFrom(limit) } : erase ? { email: email.value } : status ? { active: action.value === "enable" } : { role: action.value };
         const path = `/admin/customers/${encodeURIComponent(target.value)}/${operation}`;
         const button = form.querySelector("button");
         const hasMore = !next.disabled;

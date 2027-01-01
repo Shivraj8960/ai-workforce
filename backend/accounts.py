@@ -12,11 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import account_data
 import spending
+import two_step
 import work_updates
+from ai_credentials import CredentialStorageError
 from auth import hash_password, verify_password
 from database import identity
 from database.repositories import Customers, audit
-from mailer import send_link
+from mailer import send_link, send_two_step_notice
 from security import limit_auth, password_accepted
 
 
@@ -50,9 +52,11 @@ class Address(Input):
 
 class CustomerLogin(Address):
     password: str = Field(min_length=1, max_length=1024, repr=False)
+    # Of the authenticator app, or a recovery code. Asked for with the answer "code_required".
+    code: str | None = Field(default=None, min_length=1, max_length=40, repr=False)
 
 
-class CustomerRegister(CustomerLogin):
+class CustomerRegister(Address):
     password: str = Field(min_length=12, max_length=72, repr=False)
 
 
@@ -70,6 +74,14 @@ class Reset(Confirmation):
 
 class Reauthenticate(Input):
     current_password: str = Field(min_length=1, max_length=1024, repr=False)
+
+
+class TwoStepCode(Input):
+    code: str = Field(min_length=1, max_length=40, repr=False)
+
+
+class ChangeTwoStep(Reauthenticate, TwoStepCode):
+    pass
 
 
 class DeleteAccount(Reauthenticate):
@@ -124,6 +136,19 @@ def reauthenticate(db, customer, request, password):
     raise HTTPException(403, "Current password is incorrect")
 
 
+def limit_codes(db, request, owner, password_hash):
+    """A guesser who knows the password gets few codes a day.
+
+    The budget belongs to the password. After a reset the guesser cannot lock the customer out.
+    """
+    return limit_auth(db, request, "code", f"{owner}:{identity.digest(password_hash).hex()}",
+                      per_identity=20, per_ip=200, window=86400)
+
+
+WRONG_CODE = "This code is not correct or was used before. Wait for the next code and try again."
+NO_TWO_STEP = "Two-step sign-in is not available on this server at the moment."
+
+
 def recheck(conn, customer):
     # Fence concurrent logout, password/role changes and deactivation while
     # bcrypt was running outside the SQLite writer.
@@ -140,6 +165,24 @@ def router(database, current_customer, disconnect):
     def queue(conn, background, owner, email, purpose):
         token = identity.challenge(conn, owner, purpose)
         background.add_task(send_link, database(), owner, email, purpose, token)
+
+    def notify(background, account, kind):
+        background.add_task(send_two_step_notice, database(), account["id"], account["email"], kind)
+
+    def use_code(conn, owner, code, reservation):
+        try:
+            method = two_step.check(conn, owner, code)
+        except CredentialStorageError:
+            # Never let anybody in with the password alone because a key is missing.
+            raise HTTPException(503, NO_TWO_STEP) from None
+        if method:
+            password_accepted(conn, reservation)
+        return method
+
+    def code_budget(db, customer, request):
+        with db.read() as conn:
+            row = conn.execute("SELECT password_hash FROM customers WHERE id=?", (customer["id"],)).fetchone()
+        return limit_codes(db, request, customer["id"], row["password_hash"])
 
     @api.post("/auth/register", status_code=201)
     def register(body: CustomerRegister, request: Request, background: BackgroundTasks):
@@ -165,23 +208,39 @@ def router(database, current_customer, disconnect):
             return {"status": "registered", **identity.start_session(conn, owner)}
 
     @api.post("/auth/login")
-    def login(body: CustomerLogin, request: Request):
+    def login(body: CustomerLogin, request: Request, background: BackgroundTasks):
         db = database()
         reservation = limit_auth(db, request, "login", body.email)
         with db.read() as conn:
             row = Customers(conn).for_login(body.email)
+            second = row is not None and two_step.enabled(conn, row["id"])
         valid = verify_password(body.password, row["password_hash"] if row else _DUMMY)
+        code_reservation = (limit_codes(db, request, row["id"], row["password_hash"])
+                            if valid and second and body.code else None)
+        problem = "Invalid email or password"
         with db.transaction() as conn:
             account = Customers(conn).for_login(body.email)
             if (valid and row and account and account["id"] == row["id"]
                     and account["password_hash"] == row["password_hash"] and account["is_active"]):
                 if identity.enabled(account):
-                    password_accepted(conn, reservation)
-                    return {"status": "authenticated", **identity.start_session(conn, account["id"])}
-                if account["verification_required"] and account["email_verified_at"] is None:
+                    method = None
+                    if two_step.enabled(conn, account["id"]):
+                        if not code_reservation:
+                            password_accepted(conn, reservation)
+                            return {"status": "code_required"}
+                        method = use_code(conn, account["id"], body.code, code_reservation)
+                        if not method:
+                            problem = WRONG_CODE
+                    if problem != WRONG_CODE:
+                        password_accepted(conn, reservation)
+                        if method == "recovery":
+                            notify(background, account, "recovery")
+                        return {"status": "authenticated", **identity.start_session(conn, account["id"])}
+                elif account["verification_required"] and account["email_verified_at"] is None:
                     raise HTTPException(403, "Verify your email before signing in")
-            identity.event(conn, "login.failed", account["id"] if account else None)
-        raise HTTPException(401, "Invalid email or password")
+            identity.event(conn, "login.code_failed" if problem == WRONG_CODE else "login.failed",
+                           account["id"] if account else None)
+        raise HTTPException(401, problem)
 
     @api.post("/auth/refresh")
     def refresh(body: Refresh, request: Request):
@@ -198,6 +257,73 @@ def router(database, current_customer, disconnect):
         return {"id": customer["id"], "email": customer["email"], "role": customer["role"],
                 "email_verified": customer["email_verified_at"] is not None,
                 "session_expires_at": customer["expires_at"]}
+
+    @api.get("/auth/two-step")
+    def two_step_status(customer=current):
+        with database().read() as conn:
+            return two_step.status(conn, customer["id"])
+
+    @api.post("/auth/two-step/start")
+    def start_two_step(body: Reauthenticate, request: Request, customer=current):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        with db.transaction() as conn:
+            recheck(conn, customer)
+            try:
+                setup = two_step.start(conn, customer["id"], customer["email"])
+            except CredentialStorageError:
+                raise HTTPException(503, NO_TWO_STEP) from None
+            if not setup:
+                raise HTTPException(409, "Two-step sign-in is already on")
+        return setup
+
+    @api.post("/auth/two-step/confirm")
+    def confirm_two_step(body: TwoStepCode, request: Request, background: BackgroundTasks, customer=current):
+        db = database()
+        reservation = code_budget(db, customer, request)
+        with db.transaction() as conn:
+            recheck(conn, customer)
+            try:
+                codes = two_step.confirm(conn, customer["id"], body.code)
+            except CredentialStorageError:
+                raise HTTPException(503, NO_TWO_STEP) from None
+            if codes:
+                password_accepted(conn, reservation)
+                # The other sessions were opened with the password alone.
+                for row in conn.execute("SELECT id FROM sessions WHERE owner_id=? AND id<>? AND revoked_at IS NULL",
+                                        (customer["id"], customer["session_id"])).fetchall():
+                    identity.revoke(conn, customer["id"], row["id"])
+        if not codes:
+            raise HTTPException(403, "This code is not correct. Check the time on your phone, or start again.")
+        notify(background, customer, "on")
+        return {"recovery_codes": codes}
+
+    def change_two_step(body, request, background, customer, change):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        reservation = code_budget(db, customer, request)
+        with db.transaction() as conn:
+            recheck(conn, customer)
+            method = use_code(conn, customer["id"], body.code, reservation)
+            if method:
+                result = change(conn, customer["id"])
+            else:
+                identity.event(conn, "two_step.code_failed", customer["id"])
+        if not method:
+            raise HTTPException(403, WRONG_CODE)
+        if method == "recovery":
+            notify(background, customer, "recovery")
+        return result
+
+    @api.post("/auth/two-step/recovery-codes")
+    def replace_recovery_codes(body: ChangeTwoStep, request: Request, background: BackgroundTasks, customer=current):
+        return {"recovery_codes": change_two_step(body, request, background, customer, two_step.new_recovery_codes)}
+
+    @api.post("/auth/two-step/disable")
+    def disable_two_step(body: ChangeTwoStep, request: Request, background: BackgroundTasks, customer=current):
+        change_two_step(body, request, background, customer, two_step.disable)
+        notify(background, customer, "off")
+        return {"status": "disabled"}
 
     @api.get("/auth/emails")
     def emails(customer=current):
@@ -353,6 +479,8 @@ def router(database, current_customer, disconnect):
             rows = conn.execute("""
                 SELECT c.id,c.email,c.role,c.is_active,c.email_verified_at IS NOT NULL AS email_verified,
                     l.platform_micros AS ai_limit_micros,
+                    EXISTS(SELECT 1 FROM two_step_sign_in t
+                           WHERE t.owner_id=c.id AND t.enabled_at IS NOT NULL) AS two_step,
                     (SELECT coalesce(sum(s.platform_micros),0) FROM ai_spending s
                      WHERE s.owner_id=c.id AND s.month=strftime('%Y-%m','now')) AS ai_spent_micros
                 FROM customers c LEFT JOIN ai_spending_limits l ON l.owner_id=c.id
@@ -378,6 +506,11 @@ def router(database, current_customer, disconnect):
             elif isinstance(body, ChangeSpendingLimit):
                 spending.set_limit(conn, target, "platform_micros", body.limit_micros)
                 operation = "ai_limit_changed"
+            elif type(body) is Reauthenticate:
+                if not two_step.disable(conn, target):
+                    raise HTTPException(409, "Two-step sign-in is not on for this account")
+                notify(background, account, "off_by_operator")
+                operation = "two_step_disabled"
             else:
                 if body.role != "customer" and (not account["is_active"] or account["email_verified_at"] is None):
                     raise HTTPException(409, "An active verified account is required")
@@ -395,6 +528,12 @@ def router(database, current_customer, disconnect):
     def change_ai_limit(target: str, body: ChangeSpendingLimit, request: Request, customer=current):
         """The operator's own limit for calls with the operator's keys. Null returns to the default."""
         return admin_change(target, body, request, customer)
+
+    @api.post("/admin/customers/{target}/two-step/disable")
+    def disable_customer_two_step(target: str, body: Reauthenticate, request: Request, background: BackgroundTasks,
+                                  customer=current):
+        """For a customer who lost the phone and all recovery codes. The operator checks who is asking."""
+        return admin_change(target, body, request, customer, background)
 
     @api.post("/admin/customers/{target}/status")
     def change_status(target: str, body: ChangeStatus, request: Request, background: BackgroundTasks,

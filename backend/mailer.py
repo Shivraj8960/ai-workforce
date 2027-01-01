@@ -125,6 +125,26 @@ def send_work_update(recipient, subject, text):
         return "failed"
 
 
+TWO_STEP_NOTICES = {
+    "on": ("Two-step sign-in is on", "From now on, signing in needs a code from your authenticator app."),
+    "off": ("Two-step sign-in is off", "From now on, your password alone is enough to sign in."),
+    "off_by_operator": ("Two-step sign-in is off",
+                        "The operator of NEX AI turned it off. Your password alone is now enough to sign in."),
+    "recovery": ("A recovery code was used",
+                 "Someone signed in or changed two-step sign-in with one of your recovery codes."),
+}
+
+
+def send_two_step_notice(db, owner, recipient, kind):
+    """Tell the customer about a change that an intruder would want to hide."""
+    title, detail = TWO_STEP_NOTICES[kind]
+    if send_work_update(recipient, "NEX AI: " + title, (
+            f"{detail}\n\nIf this was not you, change your password in NEX AI under Account right away "
+            "and sign out everywhere.")) != "sent":
+        with db.transaction() as conn:
+            event(conn, "two_step.notice_failed", owner)
+
+
 def send_link(db, owner, recipient, purpose, token):
     try:
         origin = trusted_origin(os.environ["NEX_PUBLIC_ORIGIN"])
