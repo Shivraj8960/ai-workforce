@@ -1,10 +1,8 @@
 import asyncio
 import base64
 from io import BytesIO
-import sys
 import subprocess
 import tempfile
-from types import ModuleType
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -60,13 +58,14 @@ class FakeDesktop:
             output = b'_NET_WM_NAME(UTF8_STRING) = "Synthetic \xe2\x9c\x93 window"\n'
         elif command == "wmctrl" and arguments[1:] == ["-lG"]:
             width, height = self.window_size
-            output = f"0x1234  0  10 20 {width} {height} localhost Private title not returned\n".encode()
+            output = f"0x00001234  0  10 20 {width} {height} localhost Private title not returned\n".encode()
         elif command == "wmctrl" and arguments[1] == "-ia":
             self.active_window = arguments[-1]
             output = b""
         elif command == "wmctrl" and "-b" in arguments:
-            state = arguments[-1].split(",", 1)[-1]
-            self.window_states.update(f"_NET_WM_STATE_{item.upper()}" for item in state.split(","))
+            change, state = arguments[-1].split(",", 1)
+            names = {f"_NET_WM_STATE_{item.upper()}" for item in state.split(",")}
+            self.window_states = self.window_states | names if change == "add" else self.window_states - names
             output = b""
         elif command == "wmctrl" and "-e" in arguments:
             if not self.ignore_resize:
@@ -74,8 +73,12 @@ class FakeDesktop:
                 self.window_size = (int(width), int(height))
             output = b""
         elif command == "xdotool" and arguments[1] == "mousemove":
-            if "--duration" in arguments and self.fail_drag:
+            if "--duration" in arguments or "--sync" in arguments:
                 return subprocess.CompletedProcess(arguments, 1, stdout=b"")
+            if "sleep" in arguments:
+                if self.fail_drag:
+                    return subprocess.CompletedProcess(arguments, 1, stdout=b"")
+                arguments = arguments[:-2]
             self.pointer = (int(arguments[-2]), int(arguments[-1]))
             output = b""
         elif command == "xdotool" and arguments[1] == "getmouselocation":
@@ -183,11 +186,11 @@ class DesktopRuntimeTests(unittest.TestCase):
         fake = FakeDesktop()
         runtime = fake.runtime()
         result = runtime.execute("get_active_window", {})
-        self.assertEqual(result["window_id"], "0x1234")
+        self.assertEqual(result["window_id"], "0x00001234")
         self.assertEqual(result["title"], "Synthetic ✓ window")
         listed = runtime.execute("list_windows", {})["windows"]
         self.assertEqual(listed, [{
-            "window_id": "0x1234",
+            "window_id": "0x00001234",
             "desktop": 0,
             "x": 10,
             "y": 20,
@@ -287,7 +290,7 @@ class DesktopRuntimeTests(unittest.TestCase):
         runtime = fake.runtime()
         with patch.object(DesktopRuntime, "_accessibility_available", return_value=True):
             with patch.object(
-                DesktopRuntime, "_focused_text_input_is_safe", return_value=False,
+                DesktopRuntime, "_focused_field", return_value=None,
             ):
                 with self.assertRaisesRegex(RuntimeError, "focused control"):
                     runtime.execute("keyboard_type", {"text": "synthetic text"})
@@ -295,7 +298,7 @@ class DesktopRuntimeTests(unittest.TestCase):
 
         with patch.object(DesktopRuntime, "_accessibility_available", return_value=True):
             with patch.object(
-                DesktopRuntime, "_focused_text_input_is_safe", return_value=True,
+                DesktopRuntime, "_focused_field", return_value=object(),
             ):
                 result = runtime.execute("keyboard_type", {"text": "synthetic text"})
         self.assertEqual(result["characters_typed"], len("synthetic text"))
@@ -304,9 +307,18 @@ class DesktopRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "credentials"):
             with patch.object(DesktopRuntime, "_accessibility_available", return_value=True):
                 with patch.object(
-                    DesktopRuntime, "_focused_text_input_is_safe", return_value=True,
+                    DesktopRuntime, "_focused_field", return_value=object(),
                 ):
                     runtime.execute("keyboard_type", {"text": "API key: synthetic"})
+
+    def test_typing_stops_when_the_focus_moves(self):
+        for later in (None, "another field"):
+            fake = FakeDesktop()
+            with patch.object(DesktopRuntime, "_accessibility_available", return_value=True), \
+                    patch.object(DesktopRuntime, "_focused_field", side_effect=["field", "field", later]):
+                with self.assertRaisesRegex(RuntimeError, "stopped after 40 characters"):
+                    fake.runtime().execute("keyboard_type", {"text": "x" * 70})
+            self.assertEqual([args[-1] for args, _ in fake.calls if "type" in args], ["x" * 20] * 2)
 
     def test_accessibility_text_gate_rejects_protected_and_sensitive_fields(self):
         class StateSet:
@@ -338,33 +350,31 @@ class DesktopRuntimeTests(unittest.TestCase):
             def get_child_at_index(self, index):
                 return self.children[index]
 
-        module = ModuleType("pyatspi")
-        module.StateType = type("StateType", (), {
-            "FOCUSED": "focused",
-            "EDITABLE": "editable",
-            "PROTECTED": "protected",
-        })
-        module.get_desktop = lambda _index: Accessible()
-        with patch.dict(sys.modules, {"pyatspi": module}):
-            module.get_desktop = lambda _index: Accessible(children=[
-                Accessible(name="Search", states={"focused", "editable"}),
-            ])
-            self.assertTrue(DesktopRuntime._focused_text_input_is_safe())
+        # The real interface has no state for protected fields; their role says it.
+        class Atspi:
+            class StateType:
+                ACTIVE, FOCUSED, EDITABLE = "active", "focused", "editable"
 
-            module.get_desktop = lambda _index: Accessible(children=[
-                Accessible(name="Search", states={"focused", "editable", "protected"}),
-            ])
-            self.assertFalse(DesktopRuntime._focused_text_input_is_safe())
+        def safe(*windows):
+            Atspi.get_desktop = staticmethod(lambda _index: Accessible(role="desktop frame", children=[
+                Accessible(role="application", children=windows)]))
+            with patch.object(DesktopRuntime, "_atspi", return_value=Atspi):
+                return DesktopRuntime._focused_text_input_is_safe()
 
-            module.get_desktop = lambda _index: Accessible(children=[
-                Accessible(name="Verification code", states={"focused", "editable"}),
-            ])
-            self.assertFalse(DesktopRuntime._focused_text_input_is_safe())
+        def window(*children, states=("active",)):
+            return Accessible(role="frame", states=states, children=children)
 
-            module.get_desktop = lambda _index: Accessible(children=[
-                Accessible(name="Editor", states={"focused"}),
-            ])
-            self.assertFalse(DesktopRuntime._focused_text_input_is_safe())
+        ready = {"focused", "editable"}
+        search = Accessible(name="Search", states=ready)
+        self.assertTrue(safe(window(search)))
+        self.assertFalse(safe(window(Accessible(role="password text", states=ready))))
+        self.assertFalse(safe(window(Accessible(name="Verification code", states=ready))))
+        self.assertFalse(safe(window(Accessible(name="Editor", states={"focused"}))))
+        self.assertFalse(safe(window(Accessible(name="Search", states={"editable"}))))
+        # A window in the background remembers its focus, but does not get the keys.
+        self.assertFalse(safe(window(search, states=())))
+        self.assertTrue(safe(window(Accessible(role="password text", states=ready), states=()), window(search)))
+        self.assertFalse(safe(window(search, Accessible(role="password text", states=ready))))
 
     def test_keyboard_shortcut_releases_pressed_keys_after_failure(self):
         fake = FakeDesktop()

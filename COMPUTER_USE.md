@@ -62,7 +62,7 @@ downloads, and website or browser security bypasses are explicitly unsupported.
 | Screenshot | ImageMagick capture, reduced in memory to a 28 KiB JPEG limit. | Interactive XDG Screenshot portal; reduced in memory to the same transfer limit. |
 | Pointer, click, double-click, drag, scroll | `xdotool`, bounded to the reported X11 root dimensions. | XDG RemoteDesktop/ScreenCast portal, with a fresh desktop consent prompt for each command and a user-selected monitor. |
 | Keyboard shortcuts | Fixed allowlist; keys are released even after an error. | Fixed allowlist through the RemoteDesktop portal; keys are released even after an error. Clipboard copy/paste shortcuts are not allowed. |
-| Text typing | Available only when AT-SPI confirms a focused editable, non-protected control. Credential-like text is rejected. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
+| Text typing | Available only when AT-SPI confirms one focused editable field in the active window that is not a password field. Credential-like text is rejected. Typing stops when the focus moves. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
 | Active window / window list | `xprop`/`wmctrl`; list results omit titles. | Not exposed: XDG Desktop Portals do not provide supported active-window enumeration. |
 | Focus, minimize, maximize, resize | `wmctrl` action followed by X11 state/geometry verification. | Not exposed; no compositor-private or XWayland fallback. |
 | Coordinates and scaling | Reports root-window dimensions and the screenshot-to-coordinate ratio; compositor display scaling itself is not guessed. | Reports the selected monitor's logical dimensions after portal consent; physical display scale is not guessed. |
@@ -320,9 +320,12 @@ The device needs the permissions `browser.navigate` (with the websites) and
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
 approval, migration, Local Agent, and existing ownership regression tests.
-The Phase 4 adapter tests use synthetic responses. Separate mandatory
-integration tests launch real, sandboxed Chromium. No desktop session or
-live vision provider is required.
+The Phase 4 adapter tests use synthetic responses. `test_real_desktop.py` adds every
+X11 action in a real X session and `test_real_portal.py` every Wayland action through
+the real portal service with a stand-in compositor. Separate mandatory
+integration tests launch real, sandboxed Chromium. The real desktop tests start
+their own virtual screen and have a CI job of their own. No live vision provider
+is required.
 
 The initial vision provider is a structured detector interface with a mock
 default and one OpenAI-compatible provider. It does not guarantee accessibility

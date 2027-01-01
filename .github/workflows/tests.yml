@@ -33,6 +33,28 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/package/
 
+  real-desktop:
+    # The system's own Python, because the desktop bindings exist only there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install a small desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 \
+            imagemagick openbox python3-dbus-next python3-gi python3-pil wmctrl \
+            x11-utils xdg-desktop-portal xdotool xvfb
+      - name: Desktop control on real X11 and through the real Wayland portal
+        env:
+          NEX_REQUIRE_REAL_DESKTOP: "1"
+        run: >-
+          /usr/bin/python3 -m unittest -v
+          local_agent.tests.test_real_desktop local_agent.tests.test_real_portal
+
   regression-tests:
     # The 24.04 image restricts user namespaces for Playwright's downloaded
     # headless shell. Keep Chromium sandboxed on a compatible hosted VM.
