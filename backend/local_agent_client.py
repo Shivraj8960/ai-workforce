@@ -21,6 +21,8 @@ from local_agent_protocol import MAX_MESSAGE_BYTES, handle_command, parse_messag
 HEARTBEAT_SECONDS = 15
 MAX_RECONNECT_SECONDS = 30
 MAX_SEEN_COMMANDS = 10000
+# Longer than the backend waits for its vision provider, shorter than the command's deadline.
+OBSERVATION_UPLOAD_TIMEOUT_SECONDS = 60
 
 
 class AgentAuthenticationError(RuntimeError):
@@ -88,7 +90,7 @@ def _upload_observation(
         },
         method="POST",
     )
-    with urlopen(request, timeout=25) as response:
+    with urlopen(request, timeout=OBSERVATION_UPLOAD_TIMEOUT_SECONDS) as response:
         body = response.read(8193)
         if response.status != 201 or len(body) > 8192:
             raise RuntimeError("Backend rejected the screen observation")

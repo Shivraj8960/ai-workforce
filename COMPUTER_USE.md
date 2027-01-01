@@ -45,6 +45,7 @@ retry. The fresh screenshot is compared in memory and is not retained.
 |---|---|---|
 | Vision | `mock` | Default; returns an empty element list for development and tests. |
 | Vision | `openai` | Server-side API key; explicit redaction boxes are mandatory. |
+| Vision | `anthropic` | Claude 4.7 or later. Server-side API key; explicit redaction boxes are mandatory. |
 | Browser | Playwright Chromium | Headless, ephemeral contexts; no user profile, cookies, or storage state. |
 | Phase 4 desktop adapter | X11 | Screenshot-grounded click requires an unchanged approved observation. |
 | Phase 4 desktop capture | Wayland | Uses its separately configured capture adapter; it does not grant input access. |
@@ -125,10 +126,10 @@ control:
 | `NEX_DESKTOP_EXECUTION_PROFILE` | unset | Must be `approved`; execution is also blocked for root. |
 | `NEX_DESKTOP_ALLOW_WAYLAND_CAPTURE` | disabled | Explicitly enables Wayland screenshot capture only. |
 | `NEX_DESKTOP_CAPTURE_DIR` | unset | Restricted directory used for short-lived local captures. |
-| `NEX_VISION_PROVIDER` | `mock` | `mock` or `openai`; server configuration controls selection. |
-| `NEX_VISION_API_KEY` | unset | Backend-only credential for the OpenAI vision provider. |
-| `NEX_VISION_MODEL` | `gpt-4o-mini` | Server-side OpenAI-compatible vision model name. |
-| `NEX_VISION_BASE_URL` | provider default | Optional OpenAI-compatible endpoint. |
+| `NEX_VISION_PROVIDER` | `mock` | `mock`, `openai` or `anthropic`; server configuration controls selection. |
+| `NEX_VISION_API_KEY` | unset | Backend-only credential for the chosen vision provider. |
+| `NEX_VISION_MODEL` | `gpt-4o-mini` or `claude-opus-5-6` | Vision model name; the default depends on the provider. Change it together with the provider. |
+| `NEX_VISION_BASE_URL` | provider default | Optional endpoint that is compatible with the chosen provider. |
 | `NEX_COMPUTER_AGENT_PLANNING_ENABLED` | disabled | Explicitly enables the Computer Agent to use structured observations to draft one grounded proposal. |
 | `NEX_BROWSER_AUTOMATION_ENABLED` | disabled | Must be `true` to expose browser execution. |
 | `NEX_BROWSER_AUTOMATION_PROFILE` | unset | Must be `approved`; execution is also blocked for root. |
@@ -178,7 +179,7 @@ Never put credentials in URLs or logs.
    }
    ```
 
-   For `openai`, include bounded normalized `redaction_boxes` in the
+   For `openai` and `anthropic`, include bounded normalized `redaction_boxes` in the
    *approved capture payload*. The screenshot is uploaded by the Local Agent
    only after that command is approved and analyzed on the backend. The
    completed command result contains the observation ID, not screenshot bytes.
@@ -248,6 +249,12 @@ select controls; password, hidden, and file inputs are excluded.
   include explicit redaction boxes; redaction is applied in memory before the
   configured server-side provider sees the image. Review redaction coverage
   before enabling a remote provider.
+- Each screenshot is sent to the provider once, without a retry. An error, a
+  refusal or an incomplete answer stores no observation. The server log gets
+  only the kind of error and its status, not the provider's text.
+- Check the provider's data retention before customers use it. The default
+  Claude model requires 30 days of retention; an account with zero data
+  retention needs another model, such as `claude-opus-5-5`.
 - Screenshots are capped at 5 MiB, 4096 pixels per side, and 12 million pixels.
   At most 100 bounded detections are accepted. Invalid images and malformed
   provider results fail closed.
@@ -363,8 +370,13 @@ integration tests launch real, sandboxed Chromium. The real desktop tests start
 their own virtual screen and have a CI job of their own. No live vision provider
 is required.
 
-The initial vision provider is a structured detector interface with a mock
-default and one OpenAI-compatible provider. It does not guarantee accessibility
+Vision is a structured detector interface with a mock default, one
+OpenAI-compatible provider and one for Claude. Both were tested with their real
+client library against a local stand-in server, not yet with a live account.
+Claude scales down large images without saying so, which would shift every
+position. NEX AI therefore scales the screenshot itself, converts the positions
+back, and asks the service to reject an image that is still too large. Models
+before Claude 4.7 have a lower limit and reject most screens. Vision does not guarantee accessibility
 semantics or perfect detection; ambiguous/low-confidence targets must be
 reviewed. Remote-provider redaction boxes are explicit rather than automatic. The
 Computer Agent can draft one action at a time from structured observations
@@ -378,7 +390,12 @@ Troubleshoot without enabling broader permissions:
 
 - **Vision reports disabled or provider errors:** verify `NEX_VISION_PROVIDER`
   and that only the backend has `NEX_VISION_API_KEY`; remote captures need
-  explicit redaction boxes.
+  explicit redaction boxes. Look for "Vision provider request failed" in the
+  server log: status 401 is a wrong key, 404 an unknown model, 429 a limit of the
+  account, and 400 can be a model that does not accept screenshots of this size.
+- **Every capture for a new provider is refused by the computer:** update the
+  Local Agent there. Versions before the provider was added do not accept its name,
+  and they stop waiting for an analysis after 25 seconds instead of 60.
 - **Browser capability is unavailable:** verify both browser opt-in variables,
   Playwright and its Chromium installation on the non-root agent, and the
   agent's reported `browser_automation` capability.

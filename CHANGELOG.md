@@ -24,6 +24,11 @@
 - While approving steps, customers can choose not to be asked again for 30 days, for
   one exact list or for lists that only look at pages. Lists that send a form always
   ask. Rules are listed and can be deleted under Approvals.
+- Claude can read screenshots for the Computer Agent, as a second provider beside
+  OpenAI (`NEX_VISION_PROVIDER=anthropic`). Redaction boxes are required as before.
+  Analysis may now take up to 50 seconds instead of 20. Update Local Agents as well.
+- Fixed: an error or a strange answer from a vision provider could end in an internal
+  server error. It is now a failed capture, and nothing is stored.
 - Added SQLite schema revision 19 for recordings and rules. It needs the documented
   offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
