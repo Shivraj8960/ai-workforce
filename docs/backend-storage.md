@@ -8,7 +8,7 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **25**. Revision 3 adds identity, sessions,
+The application schema is at revision **26**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
 4 adds persistent workforce profiles, task controls and progress, workforce
 state projections, inter-agent messages, and provider-call metrics. Revision 5
@@ -44,6 +44,7 @@ zero-network-attempt constraint. It stores no credentials or request bodies.
 | 23 | Two-step sign-in |
 | 24 | Sharing inside a team |
 | 25 | Accepted versions of the terms and privacy policy |
+| 26 | Requests for help, and indexes for the operator's numbers |
 
 An approved offline import
 accepts a complete unversioned Phase 4 workforce store with migration ledger
@@ -88,7 +89,7 @@ Keep that log at least as long as the backups.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 25 was rehearsed against temporary synthetic databases only;
+Schema revision 26 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact

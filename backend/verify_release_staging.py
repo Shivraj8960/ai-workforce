@@ -133,6 +133,7 @@ def _check_storage(run_dir, db_path, check):
         23: "name='two_step_sign_in'",
         24: "name='team_shares'",
         25: "name='legal_acceptances'",
+        26: "name='support_requests'",
     }
     check(
         current == len(schema.REVISIONS)

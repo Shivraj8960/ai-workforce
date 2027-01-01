@@ -379,6 +379,34 @@ any time, keeps 30 days and at most 500 errors. Without signing in, as the servi
 
 It cannot report a server that is down. An outside check of `/health` is still needed for that.
 
+### Platform: numbers, unusual use, and help
+
+Platform administrators see under **Platform** how many accounts are active, how much work finished
+or failed, what AI calls with your keys cost, and which AI providers fail. **Look at an account**
+shows its state, limits, failures and security events. Nothing there shows what customers wrote or
+stored, except what they write to you under **Help**.
+
+The server checks every hour, for the last 24 hours:
+
+| Sign | From |
+|---|---|
+| Wrong passwords at the sign-in of one account | 20 |
+| A right password with a wrong second step | 5 |
+| Wrong passwords or codes inside a signed-in account | 10 |
+| Old sign-in tokens used again | 5 |
+| Team invitations from one account | 20 |
+| AI calls of one account, if over ten times its usual number | 200 |
+| New accounts, if over five times the usual number | 30 |
+| Attempts blocked by a rate limit, for each kind | 100 |
+
+A sign also appears once a day among the server errors, and so in the email to `NEX_ALERT_EMAIL`,
+without naming the account. The server blocks nobody because of a sign. Look at the account first,
+then limit or deactivate it under **Account, Account administration** if that is needed.
+
+`NEX_ALERT_EMAIL` also gets an email when a customer asks for help and no other request waits.
+Customers get an email when you answer. Neither repeats a message. Without a mail server, customers
+see the answer in their notifications, and you have to look under **Platform** yourself.
+
 ### Troubleshooting
 
 If the service fails to start:

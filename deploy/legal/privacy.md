@@ -24,7 +24,8 @@ can do about it.
 | Your computers, if you pair any: name, system, permissions, approved steps and their results | To carry out the steps you approve |
 | Team: your membership, role, invitations, and what you share | So that teams can work together |
 | Plan, credits and invoices | To run your plan and for our accounts |
-| How often each function was used per day | To keep the service stable |
+| How often each function was used per day | To keep the service stable, and to notice misuse |
+| Your requests for help and our answers | To help you |
 | That you accepted our terms, which version, and when | As proof |
 
 We do not use advertising or tracking, and we do not sell data. We set no cookies. Your browser
@@ -80,7 +81,7 @@ You can disconnect under Connections, and also in your Google account.
 ## How long data stays
 
 - Documents in Knowledge and memories: 365 days, or what you choose under Retention & privacy.
-- Projects, files and finished work: until you delete them or your account.
+- Projects, files, finished work and requests for help: until you delete them or your account.
 - Sign-ins: they end after 24 hours without use and after 7 days at the latest.
 - What the Computer Agent recognised on a screen: used for 15 minutes, then deleted with the next use.
 - List of server errors, without your texts: 30 days. Error log of the web server, which can

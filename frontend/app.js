@@ -294,6 +294,9 @@ function setupWorkspaceChrome() {
                 ownerId = me.id;
                 const profile = document.getElementById("profileMenuLabel");
                 if (profile) profile.textContent = me.email;
+                // Only hides a page that would be empty. The server checks the role on every request.
+                document.querySelector('.nav-item[data-view="Platform"]').hidden =
+                    !(me.role === "platform_admin" && me.email_verified);
                 const avatar = document.querySelector(".profile-avatar");
                 if (avatar) avatar.textContent = String(me.email || "N").slice(0, 1).toUpperCase();
             }
@@ -346,6 +349,15 @@ function setupWorkspaceChrome() {
                 detail: `${item.name} · ${item.paused_reason}`,
                 when: item.runs[0] ? new Date(item.runs[0].created_at * 1000).toLocaleString() : "",
             }));
+            const supportData = await api("/support/requests", options).catch(() => null);
+            const answers = (supportData?.requests || []).filter(item => item.status === "answered").map(item => ({
+                key: `support:${item.id}:${item.updated_at}`,
+                id: item.id,
+                view: "Help",
+                title: "Your request for help was answered",
+                detail: item.subject,
+                when: new Date(item.updated_at * 1000).toLocaleString(),
+            }));
             const billingData = await api("/billing/notifications", options)
                 .catch(() => ({ notifications: [] }));
             const billing = (billingData.notifications || []).map(item => ({
@@ -358,7 +370,7 @@ function setupWorkspaceChrome() {
                 billing: true,
                 read: Boolean(item.read_at),
             }));
-            notificationItems = [...approvals, ...deviceApprovals, ...paused, ...workflows, ...billing].slice(0, 50);
+            notificationItems = [...approvals, ...deviceApprovals, ...answers, ...paused, ...workflows, ...billing].slice(0, 50);
             renderNotifications();
         } catch (error) {
             if (error.name !== "AbortError" && notificationList?.isConnected) {
@@ -467,6 +479,7 @@ function setupWorkspaceChrome() {
             searchRequest?.abort();
             ownerId = "";
             notificationItems = [];
+            document.querySelector('.nav-item[data-view="Platform"]').hidden = true;
             notificationCount.hidden = true;
             if (searchDialog?.open) searchDialog.close();
             if (notificationDialog?.open) notificationDialog.close();
@@ -788,6 +801,10 @@ function formatExecutionResult(value) {
                     renderDeliverables();
                 } else if (item.textContent.trim() === "Account") {
                     renderAccount();
+                } else if (item.textContent.trim() === "Help") {
+                    renderHelp();
+                } else if (item.textContent.trim() === "Platform") {
+                    renderPlatform();
                 } else if (item.textContent.trim() === "Shared with team") {
                     renderTeam();
                 } else if (item.textContent.trim() === "Billing & Team") {

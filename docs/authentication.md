@@ -59,11 +59,12 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
 | Own work | `/workflows` (plans, approvals, events, deliverables), `GET /first-task`, `/automations`, `/connections` (apps and their requests), `GET /workforce/approvals`, `GET /workforce/computers`, `/computer/steps`, `/computer/recordings`, emergency stops under `/workforce` and `/projects` |
 | Own acceptance of the terms | `GET, POST /legal/acceptance` |
+| Own requests for help | `GET, POST /support/requests`, `POST /support/requests/{id}/messages`, `POST /support/requests/{id}/close` |
 | Own settings and knowledge | `/models` (choice, own keys, spending limit), `/knowledge` |
 | Own team and billing | `/billing`, `/team`. Changes need the owner or a billing administrator of the team. |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
 | Verified workspace or platform administrator | `GET /workspace/audit`, `DELETE /employees/{name}` for unused, non-built-in employees in the caller's workspace |
-| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/two-step/disable`, `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account), `POST /admin/customers/{id}/ai-limit`, `GET /admin/errors`, `POST /admin/errors/{id}/solved`, `/billing/admin` |
+| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/two-step/disable`, `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account), `POST /admin/customers/{id}/ai-limit`, `GET /admin/customers/{id}`, `POST /admin/customers/search`, `GET /admin/overview`, `GET /admin/support`, `POST /admin/support/{id}/messages`, `POST /admin/support/{id}/close`, `GET /admin/errors`, `POST /admin/errors/{id}/solved`, `/billing/admin` |
 | Dedicated device credential | The existing Local Agent uses its device bearer at `/computer/agent/ws`, then sends `agent_hello` with the matching device ID. The dashboard does not open this socket. |
 
 Workforce provider authorization, environment settings, built-in provider

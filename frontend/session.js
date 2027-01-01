@@ -47,9 +47,10 @@ const customerSession = (() => {
         "/auth/login", "/auth/register", "/auth/verify-email", "/auth/resend-verification",
         "/auth/forgot-password", "/auth/reset-password"
     ]);
+    const queries = { "/admin/overview": ["days"], "/admin/support": ["closed", "offset"] };
     const publicReadRoutes = new Set(["/billing/plans", "/legal"]);
     const backgroundRoutes = new Set([
-        "/workforce/status", "/first-task", "/legal/acceptance", "/workflows", "/automations", "/projects", "/knowledge/bases",
+        "/workforce/status", "/first-task", "/legal/acceptance", "/support/requests", "/workflows", "/automations", "/projects", "/knowledge/bases",
         "/workforce/approvals", "/files", "/knowledge/memories", "/knowledge/usage",
         "/knowledge/settings", "/computer/agent/commands", "/billing/overview",
         "/billing/notifications", "/billing/invoices", "/billing/usage",
@@ -103,7 +104,7 @@ const customerSession = (() => {
     }
 
     async function send(path, {
-        method = "GET", body, headers: customHeaders, offset, signal,
+        method = "GET", body, headers: customHeaders, offset, query, signal,
     } = {}, bearer) {
         if (customHeaders) throw new Error("Custom request headers are not permitted.");
         const url = new URL(buildApiUrl(path));
@@ -113,6 +114,14 @@ const customerSession = (() => {
                 throw new Error("Invalid page offset.");
             }
             url.searchParams.set("offset", offset);
+        }
+        // Numbers and switches only. Addresses end up in the logs of web servers.
+        for (const [name, value] of Object.entries(query || {})) {
+            if (method !== "GET" || !queries[path]?.includes(name)
+                || !(typeof value === "boolean" || Number.isSafeInteger(value) && value >= 0)) {
+                throw new Error("Invalid query.");
+            }
+            url.searchParams.set(name, value);
         }
         const headers = {};
         if (bearer) headers.Authorization = "Bearer " + bearer;

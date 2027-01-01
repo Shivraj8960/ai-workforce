@@ -907,3 +907,33 @@ label { color: var(--text-soft); }
 }
 .legal-notice p { flex: 1 1 260px; margin: 0; }
 .legal-notice .feedback:empty { display: none; }
+.support-request { border-bottom: 1px solid var(--line); padding: 11px 0; }
+.support-request:last-child { border-bottom: 0; }
+.support-request > summary { cursor: pointer; font-size: 13px; }
+.support-request > summary .task-meta { display: block; margin-top: 4px; }
+.support-message { max-width: 720px; margin-top: 12px; border-left: 2px solid var(--line-strong); padding-left: 12px; }
+.support-message.from-operator { border-color: var(--accent); }
+.support-message p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.platform-period { display: flex; align-items: center; gap: 8px; color: var(--text-soft); font-size: 12px; }
+.platform-period select { width: auto; }
+.platform-table { max-height: 340px; overflow: auto; }
+.platform-table table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.platform-table th, .platform-table td { border-bottom: 1px solid var(--line); padding: 7px 10px; text-align: right; white-space: nowrap; }
+.platform-table th:first-child { text-align: left; }
+.platform-table th { color: var(--text-soft); font-weight: 600; }
+.platform-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px 20px; }
+.platform-facts dt { color: var(--text-muted); font-size: 11px; }
+.platform-facts dd { margin: 2px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.day-chart { position: relative; margin: 30px 0 16px; }
+.day-chart-top, .day-chart-dates { color: var(--text-soft); font-size: 11px; font-variant-numeric: tabular-nums; }
+.day-chart-top { position: absolute; bottom: 100%; left: 0; }
+
+.day-chart-plot { display: flex; height: 180px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line-strong); }
+.day-chart-slot { display: flex; flex: 1 1 0; align-items: flex-end; justify-content: center; min-width: 0; padding: 0 1px; }
+.day-chart-slot > span { width: 100%; max-width: 24px; border-radius: 4px 4px 0 0; background: #6484e0; }
+:root[data-theme="light"] .day-chart-slot > span { background: var(--blue); }
+.day-chart-slot:hover { background: var(--surface-raised); }
+.day-chart-dates { display: flex; justify-content: space-between; margin-top: 6px; }
+.day-chart-tip { position: absolute; bottom: 100%; transform: translateX(-50%); border: 1px solid var(--line-strong); border-radius: 7px; padding: 4px 8px; background: var(--surface-raised); color: var(--text); font-size: 12px; white-space: nowrap; pointer-events: none; }
+.account-form textarea { display: block; margin-top: 7px; }
+#platformFind { scroll-margin-top: 90px; }

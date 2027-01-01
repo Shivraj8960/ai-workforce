@@ -8,7 +8,7 @@ const accountPages = {
 };
 
 // Where the link in an email leads, after signing in if that is needed.
-const linkedPages = { work: "Workforce", approvals: "Approvals", automations: "Automations" };
+const linkedPages = { work: "Workforce", approvals: "Approvals", automations: "Automations", help: "Help", platform: "Platform" };
 let linkedPage = null;
 
 function openLinkedPage() {

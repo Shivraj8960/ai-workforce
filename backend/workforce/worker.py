@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from database.repositories import Conflict, History, NotFound
 from database.tasks import Tasks
+import platform_overview
 import work_updates
 from . import automations
 from .engine import Execution
@@ -224,6 +225,7 @@ class WorkflowWorker:
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
         prefer_knowledge = False
         last_expiry_sweep = last_automation_tick = 0
+        last_watch = None  # The clock may be younger than an hour.
         # A slow mail server must not hold up the work, so emails have their own thread.
         mail = ThreadPoolExecutor(max_workers=1, thread_name_prefix="work-updates")
         sending = None
@@ -236,6 +238,12 @@ class WorkflowWorker:
                     except Exception:
                         log.exception("Expired knowledge could not be removed")
                     last_expiry_sweep = time.monotonic()
+                if last_watch is None or time.monotonic() - last_watch >= 3600:
+                    try:
+                        platform_overview.watch(self.db_factory())
+                    except Exception:
+                        log.exception("Unusual use could not be checked")
+                    last_watch = time.monotonic()
                 if time.monotonic() - last_automation_tick >= 5:
                     try:
                         automations.tick(self.db_factory())

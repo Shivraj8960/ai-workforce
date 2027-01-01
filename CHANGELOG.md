@@ -43,6 +43,11 @@
   Every answer has a reference, which customers see when something fails on the server.
 - Errors that were hidden so far are recorded. Platform administrators see them under Account,
   and `NEX_ALERT_EMAIL` gets an email about new ones.
+- **Help** lets customers ask the operator and read the answers in the app. Emails only say that
+  there is news.
+- **Platform** shows platform administrators the use of the whole platform, failing AI providers,
+  unusual activity, requests for help, and the state of one account. It never shows what customers
+  wrote or stored, and never blocks anybody by itself.
 - The operator can publish a privacy policy and terms (`NEX_LEGAL_DIR`), with drafts in
   `deploy/legal`. New customers accept them, and everybody is asked again after a change.
 - Fixed: the Local Agent in a release package lacked five of its files and could not start.
@@ -68,7 +73,7 @@
   every confirmed address when a mail server is configured.
 - Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion), 21
   (AI spending), 22 (emails about work), 23 (two-step sign-in), 24 (team
-  sharing) and 25 (accepted terms). They need the documented offline migration.
+  sharing), 25 (accepted terms) and 26 (requests for help). They need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.
