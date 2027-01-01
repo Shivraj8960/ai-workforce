@@ -307,7 +307,9 @@ def test_workspace_admin_and_platform_boundaries(identity_env):
             assert client.post("/employees", headers=headers, json=employee).status_code == 200
         assert client.delete("/employees/Archivist", headers=unrelated).status_code == 403
         assert client.delete("/employees/Archivist", headers=member).status_code == 200
-        assert client.get("/employees", headers=unrelated).json()["total_employees"] == 7
+        assert client.get("/employees", headers=unrelated).json()["total_employees"] == 12
+        for name in ("Developer", "QA Engineer", "Project Manager", "Marketer", "Sales"):
+            assert client.delete(f"/employees/{name}", headers=member).status_code == 409
         project = client.post("/projects", headers=member, json={"name": "X", "goal": "Y"}).json()["project"]
         assert client.get("/projects/" + project["id"], headers=root).status_code == 404
         for active in (False, True):

@@ -249,6 +249,9 @@ class StripeTransportAdapter:
                 "line_items[0][price_data][recurring][interval]",
                 recurring_interval,
             ))
+            fields.append((
+                "subscription_data[metadata][checkout_id]", checkout_id,
+            ))
         payload = self._post_form(
             "/v1/checkout/sessions", fields, idempotency_key,
         )
@@ -418,6 +421,51 @@ class RazorpayTransportAdapter:
         ):
             raise ProviderTransportError(self.provider, "response_mismatch")
         return CheckoutResult(self.provider, resource_id, status)
+
+    def create_subscription(
+        self, *, checkout_id, plan_id, idempotency_key, description,
+        total_count=12, quantity=1,
+    ):
+        if (
+            not isinstance(checkout_id, str) or not _IDENTIFIER.fullmatch(checkout_id)
+            or not isinstance(plan_id, str) or not _PROVIDER_ID.fullmatch(plan_id)
+            or not isinstance(idempotency_key, str)
+            or not _IDEMPOTENCY.fullmatch(idempotency_key)
+            or not isinstance(description, str) or not description.strip()
+            or len(description) > 500
+            or type(total_count) is not int or not 1 <= total_count <= 600
+            or type(quantity) is not int or not 1 <= quantity <= 1000
+        ):
+            raise ValueError("Invalid subscription request")
+        request_digest = hashlib.sha256(
+            idempotency_key.encode("ascii"),
+        ).hexdigest()
+        payload = self._post_json("/v1/subscriptions", {
+            "plan_id": plan_id,
+            "total_count": total_count,
+            "quantity": quantity,
+            "customer_notify": 0,
+            "notes": {
+                "checkout_id": checkout_id,
+                "idempotency_digest": request_digest,
+                "description": description.strip()[:200],
+            },
+        })
+        notes = payload.get("notes")
+        if (
+            payload.get("plan_id") != plan_id
+            or not isinstance(notes, dict)
+            or notes.get("checkout_id") != checkout_id
+        ):
+            raise ProviderTransportError(self.provider, "response_mismatch")
+        return CheckoutResult(
+            self.provider,
+            _provider_id(self.provider, payload),
+            _provider_status(self.provider, payload, {
+                "created", "authenticated", "active", "pending",
+                "halted", "cancelled", "completed", "expired",
+            }),
+        )
 
     def create_refund(
         self, *, payment_id, amount_minor, idempotency_key,

@@ -28,7 +28,7 @@ async function loadDashboard() {
                 <div class="agent">
                     <div class="agent-icon">${escapeHtml(agent.name.charAt(0))}</div>
                     <div><div class="agent-name">${escapeHtml(agent.name)}</div>
-                    <div class="agent-status">${escapeHtml(agent.specialty)} · ${escapeHtml(agent.state)}</div></div>
+                    <div class="agent-status">${escapeHtml(agent.specialty.replaceAll("_", " "))} · ${escapeHtml(agent.state)}</div></div>
                 </div>`).join("");
             loadTasks(workforce.tasks);
             const approvals = Array.isArray(approvalResult.approvals) ? approvalResult.approvals : [];
@@ -74,15 +74,17 @@ function renderCommandApprovals(approvals) {
     holder.innerHTML = approvals.length
         ? approvals.slice(0, 6).map(item => {
             const plan = item.kind === "plan";
+            const steps = item.kind === "computer_steps";
             return `<div class="task">
                 <div class="task-top">
                     <span class="task-name">${escapeHtml(plan ? item.objective : item.title)}</span>
-                    <span class="badge">${plan ? "Plan review" : "Tool approval"}</span>
+                    <span class="badge">${plan ? "Plan review" : steps ? "Steps on your computer" : "Tool approval"}</span>
                 </div>
-                <div class="task-meta">${escapeHtml(plan ? item.status : item.tool || "Typed tool request")}
+                <div class="task-meta">${escapeHtml(plan ? item.status : steps ? item.goal : item.tool || "Typed tool request")}
                     · ${escapeHtml(plan ? item.updated_at : item.project_id || "Waiting for your review")}</div>
                 <button type="button" class="agent-open" data-approval-open="${escapeHtml(item.id)}"
-                    data-approval-kind="${plan ? "plan" : "tool"}">${plan ? "Review plan" : "Open task"} →</button>
+                    data-approval-kind="${plan ? "plan" : item.kind === "app" || steps ? "app" : "tool"}">${
+                        plan ? "Review plan" : steps ? "Review steps" : item.kind === "app" ? "Review request" : "Open task"} →</button>
             </div>`;
         }).join("")
         : '<div class="task-meta">Nothing is waiting for approval. Draft plans and sensitive actions remain paused until you review them.</div>';
@@ -127,18 +129,20 @@ async function renderCommandAttachments() {
             const uploads = [...(input.files || [])];
             input.value = "";
             for (const file of uploads) {
-                if (file.size < 1 || file.size > 1048576) {
-                    setText("commandMessage", `${file.name}: files must be between 1 byte and 1 MiB.`);
+                if (file.size < 1 || file.size > 10485760) {
+                    setText("commandMessage", `${file.name}: files must be between 1 byte and 10 MiB.`);
                     continue;
                 }
-                if (!/\.(txt|md|markdown|csv|json|py|js|ts|html|css|java|go|rs|sql|xml|yaml|yml|toml)$/i.test(file.name)) {
-                    setText("commandMessage", `${file.name}: choose a supported UTF-8 text file.`);
+                if (!/\.(pdf|docx|txt|md|markdown|csv|json|py|js|ts|html|css|java|go|rs|sql|xml|yaml|yml|toml)$/i.test(file.name)) {
+                    setText("commandMessage", `${file.name}: choose a PDF, Word (.docx) or UTF-8 text file.`);
                     continue;
                 }
                 try {
                     const bytes = new Uint8Array(await file.arrayBuffer());
-                    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-                    if (text.includes("\0")) throw new Error("Binary content is not supported.");
+                    if (!/\.(pdf|docx)$/i.test(file.name)) {
+                        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+                        if (text.includes("\0")) throw new Error("Binary content is not supported.");
+                    }
                     const result = await api("/files", {
                         method: "POST",
                         body: { name: file.name, content_base64: encodeFileBase64(bytes) },
@@ -305,8 +309,10 @@ function setupWorkspaceChrome() {
                 key: `approval:${item.kind}:${item.id}:${item.status || item.approval_status || ""}`,
                 id: item.id,
                 view: item.kind === "plan" ? "Workforce" : "Approvals",
-                title: item.kind === "plan" ? "Workflow plan needs review" : "A tool action needs your approval",
-                detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.tool || "typed action"}`,
+                title: item.kind === "plan" ? "Workflow plan needs review"
+                    : item.kind === "computer_steps" ? "The Computer Agent asks to do some steps on your computer"
+                        : item.kind === "app" ? "A change in a connected app needs your approval" : "A tool action needs your approval",
+                detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.goal || item.tool || "typed action"}`,
                 when: item.updated_at || "Approval pending",
             }));
             const workflows = (workflowData.workflows || [])
@@ -330,6 +336,15 @@ function setupWorkspaceChrome() {
                     detail: `${item.action} · ${item.device_name || "paired device"}`,
                     when: item.created_at,
                 }));
+            const automationData = await api("/automations", options).catch(() => ({ automations: [] }));
+            const paused = (automationData?.automations || []).filter(item => item.paused_reason).map(item => ({
+                key: `automation:${item.id}:${item.runs[0]?.id || ""}`,
+                id: item.id,
+                view: "Automations",
+                title: "An automation was paused",
+                detail: `${item.name} · ${item.paused_reason}`,
+                when: item.runs[0] ? new Date(item.runs[0].created_at * 1000).toLocaleString() : "",
+            }));
             const billingData = await api("/billing/notifications", options)
                 .catch(() => ({ notifications: [] }));
             const billing = (billingData.notifications || []).map(item => ({
@@ -342,7 +357,7 @@ function setupWorkspaceChrome() {
                 billing: true,
                 read: Boolean(item.read_at),
             }));
-            notificationItems = [...approvals, ...deviceApprovals, ...workflows, ...billing].slice(0, 50);
+            notificationItems = [...approvals, ...deviceApprovals, ...paused, ...workflows, ...billing].slice(0, 50);
             renderNotifications();
         } catch (error) {
             if (error.name !== "AbortError" && notificationList?.isConnected) {
@@ -675,6 +690,13 @@ function formatExecutionResult(value) {
                     const selected = [...form.querySelectorAll('input[name="agent_names"]:checked')]
                         .map(input => input.value);
                     if (selected.length) body.agent_names = selected;
+                    try {
+                        const computer = readComputerOption(document.getElementById("ccComputer"));
+                        if (computer) body.computer = computer;
+                    } catch (error) {
+                        message.textContent = error.message;
+                        return;
+                    }
                     button.disabled = true;
                     message.textContent = "Preparing a plan for your review…";
                     try {
@@ -706,6 +728,10 @@ function formatExecutionResult(value) {
                 approvals.addEventListener("click", event => {
                     const button = event.target.closest("[data-approval-open]");
                     if (!button) return;
+                    if (button.dataset.approvalKind === "app") {
+                        openNavigation("Approvals");
+                        return;
+                    }
                     if (button.dataset.approvalKind === "plan") {
                         window.nexOpenWorkflowId = button.dataset.approvalOpen;
                     } else {
@@ -714,7 +740,10 @@ function formatExecutionResult(value) {
                     openNavigation("Workforce");
                 });
             }
-            if (customerSession.active()) void renderCommandAttachments();
+            if (customerSession.active()) {
+                void renderCommandAttachments();
+                void setUpComputerOption(document.getElementById("ccComputer"));
+            }
         }
 
         bindDashboardControls();
@@ -729,12 +758,16 @@ function formatExecutionResult(value) {
 
                 if (item.textContent.trim() === "Workforce") {
                     renderWorkforce();
+                } else if (item.textContent.trim() === "Automations") {
+                    renderAutomations();
                 } else if (item.textContent.trim() === "Tasks") {
                     renderAllTasks();
                 } else if (item.textContent.trim() === "Agents") {
                     renderAgents();
                 } else if (item.textContent.trim() === "AI Models") {
                     renderModels();
+                } else if (item.textContent.trim() === "Connected apps") {
+                    renderConnections();
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
@@ -2156,6 +2189,7 @@ async function renderApprovals() {
         <section class="card"><div class="card-header"><div><h2>Items requiring your attention</h2>
             <span class="task-meta">Approving an item authorizes only the server-recorded request shown below.</span></div>
             <button class="wf-secondary" id="approvalRefresh">Refresh</button></div>
+            <p class="model-message" id="approvalMessage" role="status" aria-live="polite"></p>
             <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>`;
     const holder = document.getElementById("approvalWorkspace");
     const count = document.getElementById("approvalSummary");
@@ -2172,6 +2206,8 @@ async function renderApprovals() {
                 ["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(command.state));
             count.innerHTML = `<div class="card"><div class="stat-label">Plans to review</div><div class="stat-value">${approvals.filter(item => item.kind === "plan").length}</div></div>
                 <div class="card"><div class="stat-label">Tool requests</div><div class="stat-value">${approvals.filter(item => item.kind === "tool").length}</div></div>
+                <div class="card"><div class="stat-label">App changes</div><div class="stat-value">${approvals.filter(item => item.kind === "app").length}</div></div>
+                <div class="card"><div class="stat-label">Computer steps</div><div class="stat-value">${approvals.filter(item => item.kind === "computer_steps").length}</div></div>
                 <div class="card"><div class="stat-label">Local actions</div><div class="stat-value">${commands.length}</div></div>`;
             const rows = [
                 ...approvals.map(item => ({ ...item, source: "workflow" })),
@@ -2185,6 +2221,19 @@ async function renderApprovals() {
                         <p class="task-meta">Execution remains paused until you inspect and approve the exact plan.</p>
                         <button class="wf-secondary" type="button" data-approval-plan="${escapeHtml(item.id)}">Review plan</button></article>`;
                 }
+                if (item.kind === "app") {
+                    return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.app)} · ${escapeHtml(item.tool)}</h3>
+                        <span class="task-meta">${escapeHtml(item.host)} · asked by ${escapeHtml(item.agent)} · ${escapeHtml(item.workflow_id)}
+                            · until ${escapeHtml(new Date(item.expires_at * 1000).toLocaleString())}</span></div>
+                        <span class="badge">App change</span></div>
+                        <p class="task-meta">Nothing was sent yet. Approving sends exactly this to the app, once.</p>
+                        <pre class="computer-result">${escapeHtml(JSON.stringify(item.arguments, null, 2))}</pre>
+                        <div class="wf-buttons"><button type="button" data-approval-app="approve" data-approval-id="${escapeHtml(item.id)}"
+                            data-approval-digest="${escapeHtml(item.digest)}">Approve and send</button>
+                        <button type="button" class="wf-secondary danger" data-approval-app="reject" data-approval-id="${escapeHtml(item.id)}"
+                            data-approval-digest="${escapeHtml(item.digest)}">Reject</button></div></article>`;
+                }
+                if (item.kind === "computer_steps") return renderComputerSteps(item);
                 if (item.source === "workflow") {
                     return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.title)}</h3>
                         <span class="task-meta">${escapeHtml(item.id)} · ${escapeHtml(item.project_id || "Workspace")}</span></div>
@@ -2219,6 +2268,34 @@ async function renderApprovals() {
         const plan = event.target.closest("[data-approval-plan]");
         const task = event.target.closest("[data-approval-task]");
         const computer = event.target.closest("[data-approval-computer]");
+        const change = event.target.closest("[data-approval-app]");
+        const decided = event.target.closest("[data-steps-decision]") && await decideComputerSteps(event);
+        if (decided) {
+            if (signal.aborted) return;
+            await load();
+            document.getElementById("approvalMessage").textContent = decided;
+            return;
+        }
+        if (change) {
+            const message = document.getElementById("approvalMessage");
+            const article = change.closest("article");
+            article.querySelectorAll("button").forEach(button => { button.disabled = true; });
+            message.textContent = change.dataset.approvalApp === "approve" ? "Sending to the app…" : "Rejecting…";
+            let text;
+            try {
+                const done = await api(`/connections/actions/${encodeURIComponent(change.dataset.approvalId)}/${change.dataset.approvalApp}`, {
+                    method: "POST", body: { digest: change.dataset.approvalDigest },
+                });
+                text = done.status === "rejected" ? "Rejected. Nothing was sent."
+                    : done.status === "completed" ? `Done. The app answered: ${done.result}`
+                        : done.status === "unknown" ? `It is not known whether the app did this. ${done.result}`
+                            : done.status === "pending" ? `Not sent, still waiting. ${done.result}` : `The app did not do it. ${done.result}`;
+            } catch (error) { text = error.message; }
+            if (signal.aborted) return;
+            await load();
+            message.textContent = text.slice(0, 1500);
+            return;
+        }
         if (plan) {
             window.nexOpenWorkflowId = plan.dataset.approvalPlan;
             openNavigation("Workforce");
@@ -2265,6 +2342,7 @@ async function renderDeliverables() {
         <dialog id="deliverablePreviewDialog" class="workspace-dialog" aria-labelledby="deliverablePreviewTitle">
             <form method="dialog" class="dialog-close-row"><button class="icon-button" aria-label="Close preview">×</button></form>
             <h2 id="deliverablePreviewTitle">Deliverable preview</h2><pre id="deliverablePreview" class="deliverable-preview"></pre>
+            <div class="wf-buttons"><button type="button" id="deliverableSave">Download</button></div>
         </dialog>`;
     const holder = document.getElementById("deliverablesWorkspace");
     try {
@@ -2292,6 +2370,14 @@ async function renderDeliverables() {
     } catch (error) {
         if (!signal.aborted) holder.textContent = error.message || "Deliverables are unavailable.";
     }
+    const save = (blob, name) => {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = name;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
     holder.addEventListener("click", async event => {
         const button = event.target.closest("[data-deliverable-preview]");
         if (!button) return;
@@ -2304,15 +2390,12 @@ async function renderDeliverables() {
                 const preview = document.getElementById("deliverablePreview");
                 const dialog = document.getElementById("deliverablePreviewDialog");
                 document.getElementById("deliverablePreviewTitle").textContent = safeName;
+                // Always text: generated HTML must never run inside the signed-in app.
                 preview.textContent = (await blob.text()).slice(0, 64000);
+                document.getElementById("deliverableSave").onclick = () => save(blob, safeName);
                 dialog.showModal();
             } else {
-                const url = URL.createObjectURL(blob);
-                const anchor = document.createElement("a");
-                anchor.href = url;
-                anchor.download = safeName;
-                anchor.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                save(blob, safeName);
             }
         } catch (error) {
             window.alert(error.message || "Download failed.");

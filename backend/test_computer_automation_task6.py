@@ -321,6 +321,147 @@ class ComputerAutomationTask6APITests(unittest.TestCase):
         self.assertEqual(replay.status_code, 409)
         self.assertEqual(len(self.sent_commands), 1)
 
+    def test_window_observation_uses_owner_grant_and_window_capability(self):
+        with main.database().transaction() as conn:
+            conn.execute("""
+                UPDATE device_capabilities SET capabilities_json=?
+                WHERE owner_id=? AND device_record_id=?
+            """, (
+                '{"features":{"window_enumeration":true}}',
+                "owner-A",
+                self.device["device_record_id"],
+            ))
+        self._grant("screen.observe")
+        response = self.client.post(
+            f"/computer/agent/devices/{self.device['device_record_id']}/commands",
+            headers=self.headers_a,
+            json={"action": "list_windows", "parameters": {}},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["state"], "completed")
+        self.assertEqual(self.sent_commands[0][1]["action"], "list_windows")
+        self.assertIsNone(self.sent_commands[0][1]["approval_reference"])
+
+    def test_drag_requires_one_time_approval_and_permission_revocation_cancels_it(self):
+        with main.database().transaction() as conn:
+            conn.execute("""
+                UPDATE device_capabilities SET capabilities_json=?
+                WHERE owner_id=? AND device_record_id=?
+            """, (
+                '{"features":{"mouse_control":true}}',
+                "owner-A",
+                self.device["device_record_id"],
+            ))
+        self._grant("desktop.pointer")
+        path = f"/computer/agent/devices/{self.device['device_record_id']}/commands"
+        requested = self.client.post(
+            path,
+            headers=self.headers_a,
+            json={
+                "action": "mouse_drag",
+                "parameters": {
+                    "from_x": 1, "from_y": 2, "to_x": 10, "to_y": 20,
+                    "duration_ms": 100,
+                },
+            },
+        )
+        self.assertEqual(requested.status_code, 201, requested.text)
+        self.assertEqual(requested.json()["status"], "awaiting_approval")
+        self.assertEqual(self.sent_commands, [])
+
+        with patch.object(
+            self.manager, "cancel_command", new_callable=AsyncMock,
+            return_value=True,
+        ) as cancel:
+            revoked = self.client.delete(
+                f"/computer/agent/devices/{self.device['device_record_id']}"
+                "/permissions/desktop.pointer",
+                headers=self.headers_a,
+            )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        cancel.assert_awaited_once_with(
+            self.device["device_record_id"], requested.json()["command_id"],
+        )
+        command = self.client.get(
+            f"/computer/agent/commands/{requested.json()['command_id']}",
+            headers=self.headers_a,
+        )
+        self.assertEqual(command.status_code, 200)
+        self.assertEqual(command.json()["state"], "cancelled")
+        approval = self.client.post(
+            f"/computer/agent/commands/{requested.json()['command_id']}/approve",
+            headers=self.headers_a,
+        )
+        self.assertEqual(approval.status_code, 409)
+        self.assertEqual(self.sent_commands, [])
+
+    def test_permission_revocation_sends_cancel_for_dispatched_command(self):
+        with main.database().transaction() as conn:
+            conn.execute("""
+                UPDATE device_capabilities SET capabilities_json=?
+                WHERE owner_id=? AND device_record_id=?
+            """, (
+                '{"features":{"keyboard_control":true}}',
+                "owner-A",
+                self.device["device_record_id"],
+            ))
+        self._grant("desktop.keyboard")
+        requested = self.client.post(
+            f"/computer/agent/devices/{self.device['device_record_id']}/commands",
+            headers=self.headers_a,
+            json={
+                "action": "keyboard_shortcut",
+                "parameters": {"keys": ["CTRL", "L"]},
+            },
+        )
+        self.assertEqual(requested.status_code, 201, requested.text)
+        command_id = requested.json()["command_id"]
+        approval_reference = requested.json()["approval_reference"]
+        store = main.get_automation_store()
+        main.get_computer_agent_service().approve_action(
+            "owner-A", approval_reference,
+        )
+        store.transition("owner-A", command_id, "approved", detail="Synthetic approval")
+        store.claim_dispatch("owner-A", command_id)
+
+        with patch.object(
+            self.manager, "cancel_command", new_callable=AsyncMock,
+            return_value=True,
+        ) as cancel:
+            revoked = self.client.delete(
+                f"/computer/agent/devices/{self.device['device_record_id']}"
+                "/permissions/desktop.keyboard",
+                headers=self.headers_a,
+            )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        cancel.assert_awaited_once_with(self.device["device_record_id"], command_id)
+        self.assertEqual(store.get_command("owner-A", command_id)["state"], "cancelled")
+
+    def test_shortcuts_and_window_geometry_reject_malformed_parameters(self):
+        from computer_agent.automation import validate_parameters
+
+        self.assertEqual(
+            validate_parameters("keyboard_shortcut", {"keys": ["CTRL", "L"]})[1:],
+            ("desktop.keyboard", True),
+        )
+        self.assertEqual(
+            validate_parameters(
+                "resize_window",
+                {"window_id": "0x1234", "width": 1024, "height": 768},
+            )[1:],
+            ("desktop.window", True),
+        )
+        for action, parameters in (
+            ("keyboard_shortcut", {"keys": ["CTRL", "V"]}),
+            ("keyboard_shortcut", {"keys": ["CTRL", "L", "ENTER"]}),
+            ("keyboard_type", {"text": "password: synthetic"}),
+            ("resize_window", {"window_id": "0x1234", "width": True, "height": 768}),
+            ("focus_window", {"window_id": "0x1234;rm"}),
+        ):
+            with self.subTest(action=action, parameters=parameters):
+                with self.assertRaises(ValueError):
+                    validate_parameters(action, parameters)
+
     def test_unexpected_dispatch_transport_failure_is_uncertain_and_sanitized(self):
         self._grant("file.read")
         self.manager.send_command.side_effect = RuntimeError(

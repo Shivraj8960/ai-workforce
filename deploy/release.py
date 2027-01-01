@@ -60,6 +60,7 @@ def allowed(name):
     return (path.parent == Path("deploy") and path.suffix == ".py"
             or path.parent == Path("deploy/systemd") and path.suffix in {".timer", ".service"}
             or name == "deploy/nginx/nex-ai.conf"
+            or path.parent == Path("deploy/code_runner") and (path.suffix in {".py", ".service"} or path.name == "Dockerfile")
             or path.parent == Path("deploy/cloud") and path.suffix in {".sh", ".conf", ".py"})
 
 

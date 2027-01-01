@@ -24,7 +24,7 @@ _EXTERNAL_INTEGRATION_SETTINGS = (
     "NEX_SMTP_SECURITY", "NEX_SMTP_USER", "NEX_SMTP_PASSWORD",
     "NEX_SMTP_FROM", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
     "RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
-    "NEX_BILLING_WEBHOOK_SECRET",
+    "NEX_BILLING_WEBHOOK_SECRET", "NEX_SEARCH_PROVIDER", "NEX_SEARCH_API_KEY",
 )
 for _setting in _EXTERNAL_INTEGRATION_SETTINGS:
     os.environ.pop(_setting, None)
@@ -83,17 +83,31 @@ def inbox(identity_env, monkeypatch):
     from aiosmtpd.controller import Controller
 
     messages = Queue()
+    deliveries = Queue()
 
     class Inbox:
+        reject_delivery = False
+
         async def handle_DATA(self, server, session, envelope):
+            if self.reject_delivery:
+                return "451 synthetic SMTP sink failure"
             mail = BytesParser(policy=policy.default).parsebytes(envelope.content)
-            messages.put(mail.get_content().splitlines()[2])
+            deliveries.put((mail, tuple(envelope.rcpt_tos)))
+            plain = mail.get_body(preferencelist=("plain",))
+            content = plain.get_content() if plain else ""
+            for line in content.splitlines():
+                if "/#verify=" in line or "/#reset=" in line:
+                    messages.put(line)
+                    break
             return "250 OK"
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    controller = Controller(Inbox(), hostname="127.0.0.1", port=port)
+    handler = Inbox()
+    controller = Controller(handler, hostname="127.0.0.1", port=port)
+    messages.deliveries = deliveries
+    messages.smtp_handler = handler
     monkeypatch.setenv("NEX_ENV", "development")
     monkeypatch.setenv("NEX_SMTP_HOST", "127.0.0.1")
     monkeypatch.setenv("NEX_SMTP_SECURITY", "local")

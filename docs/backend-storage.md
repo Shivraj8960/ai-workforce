@@ -8,7 +8,7 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **11**. Revision 3 adds identity, sessions,
+The application schema is at revision **12**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
 4 adds persistent workforce profiles, task controls and progress, workforce
 state projections, inter-agent messages, and provider-call metrics. Revision 5
@@ -26,7 +26,11 @@ evaluation records. Revision 9 adds plans, subscriptions, organization
 membership, invoices, refunds, credit journals, usage and notification records.
 Revision 10 adds an immutable, digest-only ledger for synthetic Stripe and
 Razorpay operation intents; its schema constraints record zero network attempts.
-Revision 11 incorporates the Phase 4 agent schema. An approved offline import
+Revision 11 incorporates the Phase 4 agent schema. Revision 12 adds an
+owner-scoped append-only provider-operation event ledger with bounded state
+transitions, request/idempotency/payload digests, owner-safe foreign keys and a
+zero-network-attempt constraint. It stores no credentials or request bodies.
+An approved offline import
 accepts a complete unversioned Phase 4 workforce store with migration ledger
 1–8. Its ledger and browser sessions become `agent_schema_migrations` and
 `agent_browser_sessions`, separate from release automation `browser_sessions`.
@@ -43,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 11 was rehearsed against temporary synthetic databases only;
+Schema revision 18 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -118,6 +122,123 @@ parallelism, token/output limits, cost reservations, tool-call limits and
 bounded retries are enforced server-side. Replanning is limited by the
 customer's configured maximum and requires a fresh plan approval.
 
+Agents return each file between `=== FILE: name ===` and `=== END FILE ===`
+markers. Only that content is published; the `NEXT AGENT CONTEXT` handoff stays
+in the task result for later agents. Supported formats are md, txt, pdf, csv,
+json, py, js, html and zip. The server renders PDF from Markdown with sandboxed
+Chromium (offline, JavaScript off) and builds ZIP archives from individual
+files; models never supply binary data. A file that fails its format check goes
+back to its author with the reason, within the same correction limit as a
+review. HTML is only ever served as a download and previewed as source text.
+A reused file name gets a number, so earlier work is not replaced.
+
+Every workspace starts with eleven employees: Researcher, Analyst, Writer,
+Designer, Executor, Reviewer, Developer, QA Engineer, Project Manager, Marketer
+and Sales. Specialties are validated by the application; revision 14 leaves only
+a format check in SQLite. The Developer and QA Engineer cannot run code yet, and
+their instructions forbid claiming that they did.
+
+### Tools an agent uses by itself
+
+A plan task may list `allowed_tools`. Approving the plan grants exactly those
+tools to that task, and a replan can only remove them. They are read-only:
+`web_search` and `open_page` for researchers, developers, marketers and sales,
+`calculate` for analysts, executors, developers, project managers, marketers and
+sales, and `statistics` for analysts and marketers. Tools with side effects are not available
+here; they remain separate typed tasks with exact approval.
+
+The agent asks in plain text (`=== TOOL: name ===`, JSON, `=== END TOOL ===`),
+so no provider-specific tool support is needed. Only the model's own reply is
+read as a request. Results are returned to it as quoted, untrusted data. One
+task run makes at most 8 requests. Each executed call uses one unit of the
+workflow's `tool_budget`, and no tools are offered once half of the task's
+tokens are spent, so the final answer still fits. Every request, including a
+refused one, is recorded as a `tool.called` workflow event.
+
+Web tools run only while external sharing is allowed in the Knowledge settings;
+this is checked again before every call. `open_page` fetches only an exact
+address that a search returned or the objective contains, through the same
+pinned public-address checks as source validation, with a 20 second and 1 MiB
+limit. Addresses that were opened are marked accessible in
+`source_validation`; the claims on them are never marked verified.
+
+`ask_colleague` runs one model call as another employee of the workspace, inside
+the token budget, tool budget and deadline of the task that asked. The colleague
+has no tools and cannot delegate further. If its provider is external, external
+sharing must be allowed.
+
+With `NEX_CODE_RUNNER=local`, the tests inside a ZIP project run in the isolated
+runner described in `deploy/README.md` before the review. Failing tests return to
+the author with their output, and a project whose tests still fail is not
+delivered. Each ZIP records whether its tests passed, were missing or could not
+run, for example because they need a package the sandbox lacks. Analyst, Developer
+and QA may also use the `run_code` tool for short scripts.
+
+With `NEX_APP_CONNECTIONS=enabled`, a customer can connect business apps that
+offer the Model Context Protocol over https (revision 2026-07-28, or the older
+revisions with a handshake). `app_connections` stores the address and every
+credential only as ciphertext bound to the customer and the connection, with the
+key described under AI credentials; the API never returns them. Requests go to
+the checked public address, on port 443, without following redirects.
+
+Each tool starts as `off`. The customer sets it to `read` (runs during a task) or
+`approve`. What an app says about its own tools is shown, but never grants
+anything, and a tool whose definition changed is switched off again. An employee
+reaches an app only if the approved plan grants `app:<name>` to the task. A call
+to an `approve` tool is not sent: `app_actions` records the exact request, which
+a trigger keeps unchanged. Approving it in the approval center sends that request
+once. Requests expire after seven days. If the connection breaks after sending,
+the outcome is recorded as unknown and nothing is repeated.
+
+`automations` holds the exact plan, objective and budgets of a workflow that
+completed, and starts it on a schedule or when another system calls. A trigger
+keeps that content unchanged, and its digest is checked before every run. In mode
+`ask` each run waits for approval as a draft. In mode `run` the customer approved
+this one plan for every run. Typed tools and app changes that need an exact
+approval still wait for one. Schedules follow the customer's time zone. A schedule
+skips a run while the previous one is open, or when the service was down for more
+than six hours, and three failures in a row pause it. Each run is recorded in
+`automation_runs` before its workflow exists, so a restart neither loses nor
+repeats it.
+
+`POST /hooks/{automation}` accepts only the header `X-NEX-Hook-Key`, whose hash is
+stored. The key opens nothing else, and a customer session is refused there. JSON
+up to 64 KB becomes a workspace file that the employees read as untrusted data; it
+cannot change the objective or the plan. `Idempotency-Key` makes a repeated
+delivery harmless. At most five runs of one address may be unfinished. Event files
+of finished runs are deleted after the next twenty.
+
+A replan keeps completed tasks. A failed task that was too large for one attempt
+(time, output or tool limit, or repeated corrections) gets a preparatory task,
+and its own estimate is divided between both. The failure reason is added to the
+retried task. Customers may edit the replan and add tasks without typed tools or
+files, using only tools the plan already grants; existing tasks cannot be
+removed. Approval shares the remaining token and cost budget between unfinished
+tasks. With `NEX_AI_PLAN_WITH_PROVIDER=true`, the planner model may propose one
+to three steps, which pass the same checks or are ignored.
+
+Files attached to a request may be UTF-8 text, PDF or Word (`.docx`), up to
+10 MiB each. Every task of that workflow may use `read_attachment`, which reads
+a file in parts or lists the places of given words. It reaches only the attached
+files. An external AI provider receives their text only while external sharing
+is allowed. PDF and Word files are read by `workforce/document_reader.py` in a
+separate process without environment variables, limited to 1 GiB of memory,
+20 CPU seconds, 30 seconds in total and two documents at a time. The first 500
+pages or 400,000 characters are read. Scanned documents need text recognition,
+which is not included, and are refused with that reason.
+
+Search needs `NEX_SEARCH_PROVIDER` (`tavily` or `brave`) and
+`NEX_SEARCH_API_KEY`. Startup refuses a half-set pair. Without them, plans do
+not offer search and agents are told that they cannot search.
+
+Each task's token limit is its share of the approved workflow budget. File
+output is also capped by the model's configured `max_output_tokens` (4,096 when
+unknown). Set it in `NEX_AI_MODEL_METADATA` for models that should write longer
+files.
+
+Reviews use JSON mode when a model has passed the structured-output evaluation,
+and plain text otherwise. Both are parsed with the same strict verdict check.
+
 Workflow events are available as authenticated reads and a resumable
 `text/event-stream`. Reviewed artifacts are stored in the customer's file
 space, limited to 1 MiB each, checked against their declared format and
@@ -134,7 +255,7 @@ Workforce settings are server-side only. Choose an authorized provider with
 allowlist (at most three fallback providers). Agent profiles may select only
 providers in that authorization list. Fallback stops after partial streamed
 output and does not splice responses. `NEX_AI_TIMEOUT` bounds each provider
-request, `NEX_AI_STREAM=true` enables streaming, and provider-specific model
+request (90 seconds by default, 120 at most), `NEX_AI_STREAM=true` enables streaming, and provider-specific model
 overrides use `<PROVIDER>_MODEL`.
 
 | Provider | Credential setting | Default model |
@@ -185,7 +306,7 @@ attempts. `NEX_BILLING_LIVE_ENABLED=true` and
 Customer knowledge routes use the customer bearer session and scope every
 record to its owner. Knowledge bases may be private, project-scoped or explicitly
 shared with the workforce; agent restrictions and per-base read/external-provider
-permissions are enforced during retrieval. Uploads are limited to 1 MiB,
+permissions are enforced during retrieval. Knowledge uploads are limited to 1 MiB,
 extracted to bounded plain text, credential-like strings are redacted, and source
 material is treated as untrusted reference data. Public website ingestion pins
 and revalidates public addresses across redirects. Indexing uses the existing

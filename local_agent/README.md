@@ -54,11 +54,28 @@ challenges are not automated or bypassed.
 
 Linux desktop support uses an already-active X11 display. When the display is
 reachable, ImageMagick `import` enables bounded screen capture, `xprop` enables
-active-window inspection, and `xdotool` enables approved pointer, keyboard, and
-scroll actions. Each feature is reported independently and stays disabled when
-its executable or display is unavailable. On a Wayland session with XWayland,
-these actions are limited to what the X11 compatibility display can see/control;
-native Wayland desktop access and portal-based control are not claimed. Screen
-capture requires an explicit device capability grant, and input actions require
-separate approval. Keep the Local Agent running only while you intend to permit
-owner-approved actions.
+active-window inspection, `xdotool` enables bounded pointer/scroll and allowlisted
+shortcut actions, and `wmctrl` enables supported window management. Window
+changes are checked against the window manager's reported state or geometry.
+Window enumeration omits titles. Text entry is available only when AT-SPI
+confirms a focused, editable, non-protected control; credential-like text is
+rejected, and typing fails closed if focus cannot be verified.
+Text entry is advertised only when AT-SPI bindings are available to the Local
+Agent; each action also verifies the live focused control. Without the bindings
+or a safe focus result, keyboard shortcuts remain available but typing fails
+closed.
+
+GNOME Wayland does not use its XWayland compatibility display. Screen capture
+uses the interactive XDG Screenshot portal. Pointer, scroll, and keyboard input
+use short-lived XDG RemoteDesktop/ScreenCast sessions, each with a separate
+desktop-consent prompt. Pointer coordinates are bounded to the monitor selected
+in that portal prompt. The portal does not expose active-window enumeration or
+window management, so those features are reported unavailable on Wayland.
+
+Each feature is reported independently. A portal capability means the supported
+portal mechanism and dependencies are present; the user's desktop can still
+deny or cancel consent. Screen capture requires an explicit NEX device grant,
+and every pointer, keyboard, or window-changing action also waits for the
+existing one-time owner approval. No desktop session was used in automated
+testing; the X11 and portal tests use synthetic responses. Keep the Local Agent
+running only while you intend to permit owner-approved actions.

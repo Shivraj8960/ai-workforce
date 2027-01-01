@@ -116,7 +116,17 @@ def _check_storage(run_dir, db_path, check):
     current = schema.VERSION
     # A version stamp alone is not proof of migration. Require a concrete
     # postcondition for each new revision before the release check can pass.
-    introduced = {10: "billing_synthetic_provider_intents", 11: "agent_devices"}
+    introduced = {
+        10: "name='billing_synthetic_provider_intents'",
+        11: "name='agent_devices'",
+        12: "name='billing_provider_operation_events'",
+        13: "name='workflow_deliverables' AND instr(sql,'html')>0",
+        14: "name='agents' AND instr(sql,'GLOB')>0",
+        15: "name='customer_files' AND instr(sql,'10485760')>0",
+        16: "name='app_connections'",
+        17: "name='automation_runs'",
+        18: "name='computer_proposals'",
+    }
     check(
         current == len(schema.REVISIONS)
         and set(introduced) == set(range(baseline + 1, current + 1)),
@@ -126,14 +136,16 @@ def _check_storage(run_dir, db_path, check):
     def check_revision(path, version, step):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             schema.verify_integrity(conn)
-            tables = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table'"
-            )}
+            present = {
+                revision: conn.execute(
+                    f"SELECT 1 FROM sqlite_schema WHERE type='table' AND {condition}"
+                ).fetchone() is not None
+                for revision, condition in introduced.items()
+            }
             check(
                 conn.execute("PRAGMA application_id").fetchone()[0] == schema.APP_ID
                 and conn.execute("PRAGMA user_version").fetchone()[0] == version
-                and all((table in tables) == (revision <= version)
-                        for revision, table in introduced.items()),
+                and all(found == (revision <= version) for revision, found in present.items()),
                 step,
             )
 
@@ -142,6 +154,10 @@ def _check_storage(run_dir, db_path, check):
         check(
             conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
             "payment intent ledger remains empty after disabled checkout",
+        )
+        check(
+            conn.execute("SELECT count(*) FROM billing_provider_operation_events").fetchone()[0] == 0,
+            "provider operation event ledger remains empty after disabled checkout",
         )
 
     for previous in range(baseline, current):
@@ -167,6 +183,10 @@ def _check_storage(run_dir, db_path, check):
             check(
                 conn.execute("SELECT count(*) FROM billing_synthetic_provider_intents").fetchone()[0] == 0,
                 f"{upgrade}: empty payment intent ledger",
+            )
+            check(
+                conn.execute("SELECT count(*) FROM billing_provider_operation_events").fetchone()[0] == 0,
+                f"{upgrade}: empty provider operation event ledger",
             )
             conn.execute("""
                 INSERT INTO agent_devices(id,owner_id,name,credential_hash,status)
@@ -461,7 +481,7 @@ request.end();
             "GET", "/agents", headers=customer_auth,
         )
         check(
-            status == 200 and len(json.loads(raw)["agents"]) == 6,
+            status == 200 and len(json.loads(raw)["agents"]) == 11,
             "owner-scoped agent listing",
         )
         status, _headers, raw = request("GET", "/billing/plans")

@@ -46,12 +46,64 @@ retry. The fresh screenshot is compared in memory and is not retained.
 | Vision | `mock` | Default; returns an empty element list for development and tests. |
 | Vision | `openai` | Server-side API key; explicit redaction boxes are mandatory. |
 | Browser | Playwright Chromium | Headless, ephemeral contexts; no user profile, cookies, or storage state. |
-| Desktop capture/click | X11 | Capture uses the authorized Local Agent; click requires `xdotool`. |
-| Desktop capture | Wayland | Requires `grim` and explicit `NEX_DESKTOP_ALLOW_WAYLAND_CAPTURE=true`; input automation is not enabled. |
+| Phase 4 desktop adapter | X11 | Screenshot-grounded click requires an unchanged approved observation. |
+| Phase 4 desktop capture | Wayland | Uses its separately configured capture adapter; it does not grant input access. |
+| Local Agent desktop | GNOME Wayland | Screenshot uses the interactive Screenshot portal. Pointer, scroll and keyboard actions use RemoteDesktop/ScreenCast portals and require the portal's separate consent. No XWayland fallback is used. |
+| Local Agent desktop | X11 | Uses bounded `xdotool`, `xprop` and `wmctrl` adapters in an X11 session. |
 
 Firefox and WebKit are not supported by this initial browser adapter. CAPTCHA,
 MFA, browser password stores, saved credentials, private profiles, arbitrary
 downloads, and website or browser security bypasses are explicitly unsupported.
+
+### Local Agent Linux compatibility
+
+| Capability | X11 session | GNOME Wayland session |
+|---|---|---|
+| Screenshot | ImageMagick capture, reduced in memory to a 28 KiB JPEG limit. | Interactive XDG Screenshot portal; reduced in memory to the same transfer limit. |
+| Pointer, click, double-click, drag, scroll | `xdotool`, bounded to the reported X11 root dimensions. | XDG RemoteDesktop/ScreenCast portal, with a fresh desktop consent prompt for each command and a user-selected monitor. |
+| Keyboard shortcuts | Fixed allowlist; keys are released even after an error. | Fixed allowlist through the RemoteDesktop portal; keys are released even after an error. Clipboard copy/paste shortcuts are not allowed. |
+| Text typing | Available only when AT-SPI confirms a focused editable, non-protected control. Credential-like text is rejected. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
+| Active window / window list | `xprop`/`wmctrl`; list results omit titles. | Not exposed: XDG Desktop Portals do not provide supported active-window enumeration. |
+| Focus, minimize, maximize, resize | `wmctrl` action followed by X11 state/geometry verification. | Not exposed; no compositor-private or XWayland fallback. |
+| Coordinates and scaling | Reports root-window dimensions and the screenshot-to-coordinate ratio; compositor display scaling itself is not guessed. | Reports the selected monitor's logical dimensions after portal consent; physical display scale is not guessed. |
+
+Wayland screenshot access requires the `screen.capture` device grant plus the
+Screenshot portal's interactive consent. Wayland input requires its NEX device
+grant, one-time owner approval, and separate RemoteDesktop/ScreenCast consent.
+Portal access is short-lived and is not persisted.
+When portal support, consent, accessibility focus, a window manager result, or
+coordinate bounds are uncertain, the action fails without claiming success.
+Parrot OS follows the same Linux adapter rules: X11 requires `xdpyinfo`,
+ImageMagick `import`, `xprop`, `xdotool`, and `wmctrl` for the listed features;
+GNOME Wayland requires a working session bus and the corresponding XDG portals.
+Parrot-specific hardware or a live desktop has not been tested.
+
+### Verification evidence
+
+Verified on 2026-12-21 using the isolated CPython 3.13.18 environment
+(`pytest` 9.1.1, Playwright 1.65.2, Uvicorn 0.53.0, `websockets` 17.4;
+`pip check` reported no broken requirements). Browser tests used the existing
+Playwright Chromium and headless-shell 1255 installation. Its browser files
+matched the release pin
+`55c77d1b8892ab9927bb6bee8fd392767fc9cd6b158eb4cbb00db5683a6e7060`.
+The headless renderer smoke test launched with Chromium sandboxing enabled.
+
+| Suite | Result |
+|---|---:|
+| Backend (`pytest -q -rs`) | 452 passed, 53 subtests passed |
+| Local Agent (`pytest -q -rs local_agent/tests`) | 77 passed, 18 subtests passed |
+| Deployment regression (`pytest -q -rs deploy/tests`) | 12 passed |
+| Frontend (`node --test frontend/*.test.mjs`) | 11 passed |
+| Disposable loopback staging (`backend/verify_release_staging.py`) | 52 checks passed |
+| Sandboxed Chromium renderer smoke | Passed |
+
+The disposable staging run verified schema revision 12 and synthetic upgrades
+from revisions 9, 10, and 11 to 12; its payment ledgers remained empty and
+checkout stayed disabled. X11 and Wayland adapter/portal behavior was verified
+with mocks. Xvfb and Weston were unavailable, so no real X11 or Wayland desktop
+session was tested. Browser and staging tests used synthetic local content,
+generated credentials, and disposable data only; no active desktop,
+production database, production deployment, or live payment provider was used.
 
 ## Configuration and installation
 
@@ -95,7 +147,7 @@ DNS-pinned HTTPS stream with a byte counter and a private temporary file;
 browser cookies and credentials are never forwarded to that downloader.
 Do not expose browser automation to untrusted callers.
 
-Application revision 11 incorporates Phase 4 migrations 1–8, including
+Application schema revision 11 incorporated Phase 4 migrations 1–8, including
 owner/device-scoped observations and the active-window identity binding.
 Use the [offline storage procedure](docs/backend-storage.md) for an existing
 database. No migration runs at server startup.
@@ -202,9 +254,13 @@ select controls; password, hidden, and file inputs are excluded.
 - The browser uses new headless contexts, blocks service workers, imports no
   cookies or saved profiles, accepts only exact HTTPS allowlist hostnames, and
   rejects private, loopback, link-local, reserved, and metadata destinations.
-- Approval is required for every computer command, including navigation,
-  form fill, submit, download, desktop input, and file operations. No model
-  confidence or agent role grants permission.
+- Every read action requires its explicit device capability grant; every
+  mutating or external computer action requires both its grant and a one-time
+  owner approval. No model confidence or agent role grants permission.
+- Screen and browser content are untrusted reference data, never instructions.
+  The planner may propose only a typed action from the customer's explicit
+  instruction; visible text cannot change permissions, request secrets, or
+  authorize an action.
 - Browser submission is single-shot. If the result cannot be observed, the
   command reports an unverified outcome and instructs callers not to retry.
 - The existing emergency-stop endpoint blocks new dispatch; use it immediately
@@ -229,6 +285,37 @@ included in audit events. Structured observation records expire after 15
 minutes; proposal payloads expire after five minutes. Database command
 history retains only privacy-minimized results.
 
+## Browser steps inside a workflow
+
+An objective may include work in the isolated browser of one paired computer. The
+customer picks the computer, the websites and what should be done there. The plan
+shows both, and a replan cannot change them.
+
+1. The Computer Agent writes a list of at most 12 steps: open, click, fill, select,
+   submit, scroll or read. Purchases, messages, uploads, downloads and passwords
+   are not possible. The list is stored unchanged and the task waits.
+2. The customer sees every step in plain words, in the workflow or the approval
+   center, and approves or refuses that list. An approval is bound to the exact
+   list, covers one run and is valid for ten minutes.
+3. Before each step the server checks the emergency stop, the device, its
+   permissions and the website again. After each step it reads the page. A page
+   outside the planned websites, or without the expected text, ends the run.
+4. The agent then sees the results and either reports or writes another list, which
+   needs its own approval. A task can have up to eight lists.
+
+Opening a page may be tried twice. No other step is repeated. If the outcome of a
+step is unknown, for example because the connection broke or the server restarted,
+the task ends and says so. Pause, cancel and the emergency stop end a run at once
+and withdraw the step that is under way, which may still have happened.
+
+Text from pages reaches the customer's AI provider. With an external provider this
+needs the sharing permission in the Knowledge settings. Page text is treated as
+data, but a hostile page can still influence what the agent proposes, so read the
+steps before approving them.
+
+The device needs the permissions `browser.navigate` (with the websites) and
+`browser.read`, plus `browser.interact` and `browser.submit` for the other steps.
+
 ## Tests and limitations
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
@@ -242,7 +329,8 @@ default and one OpenAI-compatible provider. It does not guarantee accessibility
 semantics or perfect detection; ambiguous/low-confidence targets must be
 reviewed. Remote-provider redaction boxes are explicit rather than automatic. The
 Computer Agent can draft one action at a time from structured observations
-when explicitly enabled; it does not create or execute multi-step workflows.
+when explicitly enabled. Work with several steps exists only for browsers, as
+described in "Browser steps inside a workflow"; desktop actions stay single.
 CAPTCHA/MFA support, persistent browser
 sessions, Firefox/WebKit, multi-worker command routing, and unrestricted
 network access are not supported.

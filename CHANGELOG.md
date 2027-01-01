@@ -1,5 +1,97 @@
 # Changelog
 
+## Unreleased
+
+- The Computer Agent can work inside a workflow. The customer chooses a paired
+  computer and the websites for the job. The agent writes an exact list of browser
+  steps, and nothing happens until the customer approves that list. After every
+  step the page is checked. At the first surprise the run stops, and the agent looks
+  at the page and asks for approval of a new list. A step with an unknown outcome
+  is never repeated.
+- Added SQLite schema revision 18 for these step lists. It needs the documented
+  offline migration.
+- Fixed: reading a long page in Hindi or another script that needs several bytes
+  for each letter was reported as a failed action.
+- Fixed: a workflow task that could not start, for example because its token
+  budget was used up, was picked again and again and held up all other workflows.
+- Added HubSpot CRM and WhatsApp Business to the connected apps. HubSpot works with
+  the browser sign-in after the operator registered a connector. WhatsApp sends
+  approved text templates and answers through Meta's Cloud API. The customer approves
+  the complete text, and it is compared with the template again before sending.
+- Added automations: a workflow that completed once can be repeated on a schedule
+  or started by another system, such as n8n, with a key of its own. Each run asks
+  for approval, unless the customer approved that exact plan for every run.
+- Added SQLite schema revision 17 for automations. It needs the documented
+  offline migration.
+- Added connected apps (`NEX_APP_CONNECTIONS`, off by default) through the Model
+  Context Protocol, with entries for Gmail, Google Calendar, Sheets, Drive, Docs
+  and GitHub. Customers sign in with the browser or a token and decide for each
+  tool whether employees may use it. Every other change waits in the approval
+  center with its exact content and is sent once.
+- Added SQLite schema revision 16 for connected apps. It needs the documented
+  offline migration.
+- Added an optional, isolated code runner (`NEX_CODE_RUNNER`, off by default).
+  Tests in ZIP projects run in a container without network before delivery,
+  failures return to the Developer, and the file list shows the outcome.
+  Analyst, Developer and QA get a `run_code` tool. The backend itself never
+  runs generated code and needs no Docker access.
+- A replan now changes the plan. A task that timed out, was cut off or kept
+  asking for tools gets a preparatory step and is retried with the reason.
+  Customers may add reading and thinking tasks to a replan, and an enabled model
+  planner may propose the steps. Everything still needs a new approval.
+- A replan shares only the tokens and cost that are left, and is refused when
+  the budget is used up.
+- Project Manager, Developer, Marketer and Sales can give a small subtask to a
+  colleague with `ask_colleague`. It is paid from their own task's budget.
+- Requests accept PDF and Word (.docx) attachments, and files may be up to
+  10 MiB. Scanned, password-protected and damaged files are refused with the
+  reason before a plan is made. Documents are read in a separate process with
+  memory, CPU and time limits.
+- Employees can read the rest of a long attachment, or search it for words,
+  with the read-only `read_attachment` tool. It reaches only the files attached
+  to that request and follows the external sharing setting.
+- Added SQLite schema revision 15 for the larger files. It needs the documented
+  offline migration. `NEX_MAX_UPLOAD_BYTES` now defaults to 15 MiB; raise it in
+  existing deployments that set it lower.
+- Added five built-in employees: Developer, QA Engineer, Project Manager,
+  Marketer and Sales. Plans give them matching work. Websites, scripts and apps
+  are now written by the Developer, and an app without a stated format is
+  delivered as a ZIP project.
+- Added SQLite schema revision 14, which gives existing workspaces the new
+  employees and keeps customer-made ones unchanged. It needs the documented
+  offline migration.
+- Employee names and some labels are readable again in the light theme.
+- Agents can use read-only tools while they work: web search, page reading,
+  arithmetic and statistics. The plan lists them, and approving it grants them.
+  Calls are budgeted, recorded, and limited to addresses the agent was shown.
+- Added optional web search through Tavily or Brave (`NEX_SEARCH_PROVIDER`,
+  `NEX_SEARCH_API_KEY`).
+- Tasks that write files or use tools get up to five agent timeouts in total,
+  and a provider request may take 90 seconds by default instead of 30.
+- A reply cut off at the model's output limit is explained as such.
+- A slow website can no longer hold a worker: page requests have a total limit.
+- Workflow files now contain only the deliverable; internal agent handoff notes
+  stay in the task record.
+- PDF, JSON and ZIP deliverables work. PDFs are rendered from reviewed Markdown
+  and archives are built on the server. Format faults return to the author with
+  the reason.
+- Added HTML deliverables and SQLite schema revision 13, which allows the
+  format. Existing databases need the documented offline migration.
+- Final review works before a model has passed the structured-output evaluation,
+  and a missing model is explained instead of reported as a provider failure.
+- Tasks share the approved token budget, so long drafts can still be reviewed.
+- Model-written plans that break a workspace rule fall back to the rules planner.
+- Added `markdown-it-py` (with `mdurl`) to the locked runtime.
+- Added synthetic-only Stripe/Razorpay billing orchestration, verified webhook
+  normalization, idempotent checkout/refund/subscription lifecycle handling,
+  administrator refund review, and provider-operation state history. Live
+  payment processing remains disabled; synthetic transports make no network
+  requests.
+- Added SQLite schema revision 12, an append-only provider-operation event
+  ledger with tenant-scoped references and a zero-network-attempt constraint.
+- Expanded billing customer/admin surfaces and synthetic backend, concurrency,
+  security, migration, and browser regressions.
+
 ## v1.0.0-rc.1 — 2026-12-15
 
 Initial release-candidate preparation for the NEX AI 1.0 line. This candidate

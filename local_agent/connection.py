@@ -82,6 +82,9 @@ class AgentConnection:
                 capabilities["features"]["execution_enabled"] = local["execution_enabled"]
                 capabilities["display_server"] = local["display_server"]
                 capabilities["desktop_dimensions"] = local["desktop_dimensions"]
+                capabilities["coordinate_space"] = local["coordinate_space"]
+                capabilities["display_scale"] = local["display_scale"]
+                capabilities["portal_consent_required"] = local["portal_consent_required"]
                 capabilities["browser_profile"] = local["browser_profile"]
             except Exception:
                 pass

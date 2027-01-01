@@ -15,6 +15,7 @@ from payment_adapters import (
     RazorpaySyntheticAdapter,
     StripeSyntheticAdapter,
     WebhookVerificationError,
+    append_provider_operation_event,
     create_checkout_intent,
     record_synthetic_intent,
 )
@@ -103,6 +104,135 @@ def test_checkout_intents_never_send_requests_and_are_idempotent(tmp_path):
     with closing(database.connect()) as conn:
         with pytest.raises(RuntimeError, match="transaction"):
             record_synthetic_intent(conn, "synthetic-owner", intent)
+
+
+def test_provider_operation_events_are_tenant_scoped_append_only_and_no_network(tmp_path):
+    database = Database(tmp_path / "synthetic-provider-events.db")
+    database.initialize()
+    checkout_id = "a" * 32
+    with database.transaction() as conn:
+        Customers(conn).create("synthetic-owner", "owner@test.invalid", "unused")
+        Customers(conn).create("other-owner", "other@test.invalid", "unused")
+        conn.execute("""
+            INSERT INTO billing_checkout_sessions(
+                id,owner_id,plan_id,payment_provider,expires_at
+            ) VALUES(?,?,'plan_free','mock',unixepoch()+900)
+        """, (checkout_id, "synthetic-owner"))
+        intent = create_checkout_intent(
+            "stripe",
+            checkout_id=checkout_id,
+            amount_minor=2500,
+            currency="USD",
+            idempotency_key=f"checkout:{checkout_id}",
+            plan_id="plan_free",
+            billing_interval="month",
+        )
+        record_synthetic_intent(conn, "synthetic-owner", intent)
+        _, created = append_provider_operation_event(
+            conn, "synthetic-owner",
+            provider="stripe",
+            operation="checkout",
+            local_resource_id=checkout_id,
+            idempotency_key=f"checkout:{checkout_id}",
+            status="prepared",
+            source="application",
+            event_type="checkout.prepared",
+            intent=intent,
+        )
+        assert created
+        append_provider_operation_event(
+            conn, "synthetic-owner",
+            provider="stripe",
+            operation="checkout",
+            local_resource_id=checkout_id,
+            idempotency_key=f"checkout:{checkout_id}",
+            status="pending",
+            source="synthetic_transport",
+            event_type="checkout.synthetic_response",
+            provider_resource_id="cs_test_nexai_synthetic",
+        )
+        append_provider_operation_event(
+            conn, "synthetic-owner",
+            provider="stripe",
+            operation="checkout",
+            local_resource_id=checkout_id,
+            idempotency_key=f"checkout:{checkout_id}",
+            status="succeeded",
+            source="verified_webhook",
+            event_type="checkout.session.completed",
+            provider_event_id="evt_synthetic_checkout_1",
+            payload_sha256="b" * 64,
+        )
+        rows = conn.execute("""
+            SELECT sequence,status,provider_resource_id,network_attempts,
+                   length(request_sha256),length(idempotency_key_sha256)
+            FROM billing_provider_operation_events
+            WHERE owner_id=? AND checkout_id=? ORDER BY sequence
+        """, ("synthetic-owner", checkout_id)).fetchall()
+        assert [tuple(row) for row in rows] == [
+            (1, "prepared", None, 0, 64, 64),
+            (2, "pending", "cs_test_nexai_synthetic", 0, 64, 64),
+            (3, "succeeded", "cs_test_nexai_synthetic", 0, 64, 64),
+        ]
+        terminal_id, terminal_created = append_provider_operation_event(
+            conn, "synthetic-owner",
+            provider="stripe",
+            operation="checkout",
+            local_resource_id=checkout_id,
+            idempotency_key=f"checkout:{checkout_id}",
+            status="pending",
+            source="synthetic_transport",
+            event_type="checkout.late_pending",
+        )
+        assert not terminal_created and terminal_id
+        assert conn.execute("""
+            SELECT count(*) FROM billing_provider_operation_events WHERE checkout_id=?
+        """, (checkout_id,)).fetchone()[0] == 3
+        digests = conn.execute("""
+            SELECT idempotency_key_sha256,request_sha256
+            FROM billing_provider_operation_events
+            WHERE checkout_id=? ORDER BY sequence LIMIT 1
+        """, (checkout_id,)).fetchone()
+        with pytest.raises(sqlite3.IntegrityError, match="transition"):
+            conn.execute("""
+                INSERT INTO billing_provider_operation_events(
+                    id,owner_id,provider,operation,checkout_id,sequence,
+                    idempotency_key_sha256,request_sha256,status,source,event_type
+                ) VALUES(?,?,'stripe','checkout',?,4,?,?,'pending','synthetic_transport',
+                         'database-level-regression')
+            """, (
+                "9" * 32, "synthetic-owner", checkout_id,
+                digests["idempotency_key_sha256"], digests["request_sha256"],
+            ))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("""
+                UPDATE billing_provider_operation_events SET status='failed'
+                WHERE checkout_id=?
+            """, (checkout_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("""
+                DELETE FROM billing_provider_operation_events WHERE checkout_id=?
+            """, (checkout_id,))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("""
+                INSERT INTO billing_provider_operation_events(
+                    id,owner_id,provider,operation,checkout_id,sequence,
+                    idempotency_key_sha256,request_sha256,status,source,event_type
+                ) VALUES(?,?,'stripe','checkout',?,1,?,?,'prepared','application','cross-tenant')
+            """, (
+                "c" * 32, "other-owner", checkout_id, "d" * 64, "e" * 64,
+            ))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("""
+                INSERT INTO billing_provider_operation_events(
+                    id,owner_id,provider,operation,checkout_id,sequence,
+                    idempotency_key_sha256,request_sha256,status,source,event_type,
+                    network_attempts
+                ) VALUES(?,?,'stripe','checkout',?,1,?,?,'prepared','application',
+                         'network-attempt-forbidden',1)
+            """, (
+                "f" * 32, "synthetic-owner", checkout_id, "1" * 64, "2" * 64,
+            ))
 
 
 def test_checkout_intent_rejects_invalid_amount_currency_and_provider():

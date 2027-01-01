@@ -35,9 +35,11 @@
             <p class="nav-label">Operate</p>
             <nav class="nav" aria-label="Workforce">
                 <button class="nav-item" type="button" data-icon="✳" data-view="Workforce">Workforce</button>
+                <button class="nav-item" type="button" data-icon="↻" data-view="Automations">Automations</button>
                 <button class="nav-item" type="button" data-icon="☷" data-view="Tasks">Tasks</button>
                 <button class="nav-item" type="button" data-icon="◉" data-view="Agents">Agents</button>
                 <button class="nav-item" type="button" data-icon="◇" data-view="AI Models">AI Models</button>
+                <button class="nav-item" type="button" data-icon="⇄" data-view="Connected apps">Connected apps</button>
                 <button class="nav-item" type="button" data-icon="▤" data-view="Memory">Memory</button>
                 <button class="nav-item" type="button" data-icon="▧" data-view="Knowledge">Knowledge</button>
                 <button class="nav-item" type="button" data-icon="✓" data-view="Approvals">Approvals</button>
@@ -108,10 +110,10 @@
                     <section class="attachment-picker" aria-labelledby="attachmentTitle">
                         <div class="attachment-heading">
                             <div><strong id="attachmentTitle">Workspace attachments</strong>
-                                <span class="task-meta">UTF-8 text files · up to 1 MiB each</span></div>
+                                <span class="task-meta">PDF, Word or UTF-8 text · up to 10 MiB each</span></div>
                             <label class="attachment-add" for="ccAttachments">Add files</label>
                             <input id="ccAttachments" type="file" multiple
-                                accept=".txt,.md,.markdown,.csv,.json,.py,.js,.ts,.html,.css,.java,.go,.rs,.sql,.xml,.yaml,.yml,.toml">
+                                accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.py,.js,.ts,.html,.css,.java,.go,.rs,.sql,.xml,.yaml,.yml,.toml">
                         </div>
                         <div id="ccAttachmentList" class="attachment-list" aria-live="polite">
                             <span class="task-meta">Loading workspace files…</span>
@@ -132,6 +134,7 @@
                             <input id="ccBudget" name="token_budget" type="number" min="1" max="1000000" value="50000">
                         </label>
                     </div>
+                    <div id="ccComputer"></div>
                     <div class="command-submit">
                         <button id="ccSubmit" type="submit">Create reviewable plan <span aria-hidden="true">→</span></button>
                         <span id="commandMessage" class="command-message" role="status" aria-live="polite"></span>
@@ -153,7 +156,7 @@
                     <div id="taskList"><div class="task-meta">Sign in to see recent tasks.</div></div>
                 </article>
                 <article class="card">
-                    <div class="card-header"><div><h2>Your specialists</h2><span class="task-meta">Six focused roles, one coordinated team</span></div>
+                    <div class="card-header"><div><h2>Your specialists</h2><span class="task-meta">Focused roles, one coordinated team</span></div>
                         <button class="wf-secondary" id="openAgents" type="button">Meet the team</button></div>
                     <div class="agents" id="dashboardAgents"></div>
                 </article>
@@ -192,7 +195,10 @@
     <script src="knowledge.js"></script>
     <script src="computer.js"></script>
     <script src="models.js"></script>
+    <script src="connections.js"></script>
+    <script src="automations.js"></script>
+    <script src="steps.js"></script>
     <script src="billing.js"></script>
-    <script src="app.js?v=7"></script>
+    <script src="app.js?v=8"></script>
 </body>
 </html>

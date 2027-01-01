@@ -14,8 +14,12 @@ ALLOWED_SERVER_MESSAGES = {
 }
 V2_CAPABILITIES = {
     "capture_screen": "screen.capture", "get_active_window": "screen.observe",
+    "list_windows": "screen.observe",
     "mouse_move": "desktop.pointer", "mouse_click": "desktop.pointer",
-    "scroll": "desktop.pointer", "keyboard_type": "desktop.keyboard",
+    "mouse_drag": "desktop.pointer", "scroll": "desktop.pointer",
+    "keyboard_type": "desktop.keyboard", "keyboard_shortcut": "desktop.keyboard",
+    "focus_window": "desktop.window", "minimize_window": "desktop.window",
+    "maximize_window": "desktop.window", "resize_window": "desktop.window",
     "open_app": "desktop.launch", "browser_open": "browser.navigate",
     "browser_new_tab": "browser.navigate", "browser_read": "browser.read",
     "browser_screenshot": "browser.read", "browser_click": "browser.interact",
@@ -30,7 +34,9 @@ V2_CAPABILITIES = {
     "stop": "emergency.stop",
 }
 V2_APPROVALS = {
-    "mouse_move", "mouse_click", "scroll", "keyboard_type", "open_app",
+    "mouse_move", "mouse_click", "mouse_drag", "scroll", "keyboard_type",
+    "keyboard_shortcut", "focus_window", "minimize_window",
+    "maximize_window", "resize_window", "open_app",
     "browser_click", "browser_fill", "browser_select", "browser_submit",
     "browser_send_message", "browser_purchase", "browser_scroll",
     "browser_close_tab", "browser_upload", "browser_download",
@@ -42,9 +48,14 @@ _SAFE_APPS = {
     "libreoffice", "gnome-calculator", "nautilus", "mousepad", "thunar",
 }
 _PARAMETERS = {
-    "capture_screen": set(), "get_active_window": set(),
+    "capture_screen": set(), "get_active_window": set(), "list_windows": set(),
     "mouse_move": {"x", "y"}, "mouse_click": {"x", "y", "button", "clicks"},
+    "mouse_drag": {"from_x", "from_y", "to_x", "to_y", "duration_ms"},
     "scroll": {"delta_x", "delta_y"}, "keyboard_type": {"text"},
+    "keyboard_shortcut": {"keys"},
+    "focus_window": {"window_id"}, "minimize_window": {"window_id"},
+    "maximize_window": {"window_id"},
+    "resize_window": {"window_id", "width", "height"},
     "open_app": {"app"}, "browser_open": {"url", "session_id"},
     "browser_new_tab": {"session_id", "url"}, "browser_read": {"session_id", "mode"},
     "browser_screenshot": {"session_id"}, "browser_click": {"session_id", "selector"},
@@ -67,6 +78,21 @@ _SENSITIVE_PARTS = {
     ".ssh", ".gnupg", ".aws", ".azure", ".config", "credentials",
     "passwords", "keyrings", "browser", "profiles", "wallet",
 }
+_SENSITIVE_TEXT = re.compile(
+    r"(?:password|passphrase|secret|api[\s_-]*key|access[\s_-]*token|"
+    r"recovery[\s_-]*code|verification[\s_-]*code|one[\s_-]*time[\s_-]*code|"
+    r"\bpin\b|\botp\b)",
+    re.IGNORECASE,
+)
+_SHORTCUTS = {
+    ("CTRL", "L"), ("CTRL", "F"), ("CTRL", "T"), ("CTRL", "W"),
+    ("CTRL", "TAB"), ("CTRL", "SHIFT", "TAB"), ("ALT", "TAB"),
+    ("CTRL", "A"),
+    ("CTRL", "Z"), ("CTRL", "Y"), ("TAB",), ("SHIFT", "TAB"),
+    ("ENTER",), ("ESC",), ("LEFT",), ("RIGHT",), ("UP",), ("DOWN",),
+    ("HOME",), ("END",), ("PAGEUP",), ("PAGEDOWN",),
+}
+_WINDOW_ID = re.compile(r"0x[0-9a-fA-F]{1,16}\Z")
 
 
 def _no_duplicate_keys(pairs):
@@ -139,6 +165,13 @@ def _validate_v2_parameters(action, params):
         type(params[key]) is not int or not 0 <= params[key] <= 10000 for key in ("x", "y")
     ):
         raise ValueError("Invalid pointer coordinates")
+    if action == "mouse_drag" and (
+        any(type(params[key]) is not int or not 0 <= params[key] <= 10000
+            for key in ("from_x", "from_y", "to_x", "to_y"))
+        or type(params["duration_ms"]) is not int
+        or not 0 <= params["duration_ms"] <= 2500
+    ):
+        raise ValueError("Invalid drag coordinates or duration")
     if action == "mouse_click" and (
         not isinstance(params["button"], str)
         or params["button"] not in {"left", "middle", "right"}
@@ -157,8 +190,28 @@ def _validate_v2_parameters(action, params):
     if action == "keyboard_type" and (
         not isinstance(params["text"], str) or not 1 <= len(params["text"]) <= 500
         or any(ord(ch) < 32 and ch not in "\n\t" for ch in params["text"])
+        or _SENSITIVE_TEXT.search(params["text"])
     ):
         raise ValueError("Invalid keyboard input")
+    if action == "keyboard_shortcut" and (
+        not isinstance(params["keys"], list)
+        or not 1 <= len(params["keys"]) <= 3
+        or not all(isinstance(key, str) for key in params["keys"])
+        or tuple(params["keys"]) not in _SHORTCUTS
+    ):
+        raise ValueError("Keyboard shortcut is not allowlisted")
+    if action in {
+        "focus_window", "minimize_window", "maximize_window", "resize_window",
+    } and (
+        not isinstance(params["window_id"], str)
+        or not _WINDOW_ID.fullmatch(params["window_id"])
+    ):
+        raise ValueError("Invalid X11 window ID")
+    if action == "resize_window" and any(
+        type(params[key]) is not int or not 1 <= params[key] <= 10000
+        for key in ("width", "height")
+    ):
+        raise ValueError("Invalid window dimensions")
     if action == "open_app" and (
         not isinstance(params["app"], str) or params["app"] not in _SAFE_APPS
     ):

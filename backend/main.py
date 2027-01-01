@@ -8,8 +8,14 @@ import workspace
 from knowledge import router as knowledge_router
 from workforce import api as workforce_api
 from model_api import router as model_router
+from workforce.app_sign_in import CLIENT_PATH
+from workforce.automation_api import HOOKS
+from workforce.automation_api import router as automation_router
+from workforce.connection_api import router as connection_router
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
+from workforce.computer_api import router as computer_work_router
+from workforce.computer_work import Link as ComputerLink
 from workforce.worker import WorkflowWorker
 from auth import decode_access_token
 from database import identity
@@ -27,6 +33,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import jwt
 import os
 import secrets
+import time
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -44,6 +51,7 @@ from computer_agent.automation import (
     validate_envelope as validate_computer_envelope,
 )
 from computer_agent.api import create_router as computer_agent_router
+from computer_agent.dispatch import CommandDispatcher
 from nex_config import validate_startup_config
 import sqlite3
 import uuid
@@ -63,6 +71,7 @@ async def lifespan(app):
             database, execute_agent, _agent_connections.connected,
             concurrency=settings.worker_concurrency,
             max_concurrent_workflows=settings.max_concurrent_workflows,
+            link=ComputerLink(asyncio.get_running_loop(), _computer_commands),
         )
         # The last SQLite close removes -wal and -shm. Read-only systemd
         # health/backup jobs can't recreate them when the app is idle. Keep
@@ -151,7 +160,13 @@ async def api_key_auth(request: Request, call_next):
         if limited is not None:
             return limited
 
-    if mode == "development" or path in accounts.PUBLIC_AUTH:
+    if path.startswith(HOOKS):
+        # Other systems hold a key for one automation and no customer or service credential.
+        if request.method != "POST" or any(name in request.headers for name in (
+                "authorization", "x-api-key", "x-device-credential", "origin")):
+            return JSONResponse({"detail": "Only the key of this automation is accepted"}, 401)
+        return await call_next(request)
+    if mode == "development" or path in accounts.PUBLIC_AUTH or path == CLIENT_PATH:
         return await call_next(request)
     if path not in {"/", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
         # Protected routes independently authenticate the current DB session.
@@ -483,6 +498,11 @@ VALID_PLAN_AGENTS = {
     "designer": "Designer",
     "reviewer": "Reviewer",
     "executor": "Executor",
+    "developer": "Developer",
+    "qa engineer": "QA Engineer",
+    "project manager": "Project Manager",
+    "marketer": "Marketer",
+    "sales": "Sales",
 }
 
 
@@ -680,7 +700,10 @@ def execute_task(
 ):
     with repository(Workforce, customer, write=True) as repo:
         work = repo.start(task_id)
-    return Execution(database(), customer, work, execute_agent, _agent_connections.connected).execute()
+    return Execution(
+        database(), customer, work, execute_agent, _agent_connections.connected,
+        _workflow_worker.link if _workflow_worker else None,
+    ).execute()
 
 
 # ============================
@@ -1065,8 +1088,15 @@ class AgentConnectionManager:
         self._online = frozenset()
         self._send_locks = {}
         self._pending = {}
+        self._cancelled_before_send = {}
         self._owners = {}
         self._lock = asyncio.Lock()
+
+    def _prune_cancelled_commands(self):
+        now = time.monotonic()
+        for key, expires_at in tuple(self._cancelled_before_send.items()):
+            if expires_at <= now:
+                self._cancelled_before_send.pop(key, None)
 
     def connected(self, device_record_id):
         """Read-only presence snapshot for workers; command dispatch stays on the event loop."""
@@ -1182,7 +1212,7 @@ class AgentConnectionManager:
             self._send_locks.pop(websocket, None)
 
             for key, pending in list(self._pending.items()):
-                future, pending_websocket, _action = pending
+                future, pending_websocket, _action, _sent = pending
 
                 if (
                     key[0] == device_record_id
@@ -1228,6 +1258,10 @@ class AgentConnectionManager:
         key = (device_record_id, command["command_id"])
 
         async with self._lock:
+            self._prune_cancelled_commands()
+            if key in self._cancelled_before_send:
+                self._cancelled_before_send.pop(key, None)
+                raise ConnectionError("Computer command was cancelled before dispatch")
             connections = self._connections.get(device_record_id, set())
 
             if len(connections) != 1:
@@ -1249,17 +1283,33 @@ class AgentConnectionManager:
                 future,
                 websocket,
                 command["action"],
+                False,
             )
+
+        async def send_and_wait():
+            async with send_lock:
+                async with self._lock:
+                    self._prune_cancelled_commands()
+                    if key in self._cancelled_before_send:
+                        self._cancelled_before_send.pop(key, None)
+                        self._pending.pop(key, None)
+                        raise ConnectionError(
+                            "Computer command was cancelled before dispatch"
+                        )
+                    pending = self._pending.get(key)
+                    if pending is None or pending[0] is not future:
+                        raise ConnectionError("Computer command was cancelled")
+                    self._pending[key] = (
+                        future, websocket, command["action"], True,
+                    )
+                await websocket.send_json(command)
+            return await asyncio.shield(future)
 
         try:
-            async with send_lock:
-                await websocket.send_json(command)
-
             return await asyncio.wait_for(
-                asyncio.shield(future),
+                send_and_wait(),
                 timeout=timeout_seconds,
             )
-
         finally:
             async with self._lock:
                 pending = self._pending.get(key)
@@ -1328,7 +1378,7 @@ class AgentConnectionManager:
             if pending is None:
                 return False
 
-            future, assigned_websocket, action = pending
+            future, assigned_websocket, action, _sent = pending
 
             if future.done():
                 return False
@@ -1354,7 +1404,7 @@ class AgentConnectionManager:
                 if key[0] != device_record_id:
                     continue
 
-                future, _websocket, _action = pending
+                future, _websocket, _action, _sent = pending
                 self._pending.pop(key, None)
 
                 if not future.done():
@@ -1373,7 +1423,7 @@ class AgentConnectionManager:
 
             for key, pending in list(self._pending.items()):
                 if key[0] == device_record_id:
-                    future, _websocket, _action = pending
+                    future, _websocket, _action, _sent = pending
                     self._pending.pop(key, None)
 
                     if not future.done():
@@ -1401,10 +1451,15 @@ class AgentConnectionManager:
     async def cancel_command(self, device_record_id, command_id):
         key = (device_record_id, command_id)
         async with self._lock:
+            self._prune_cancelled_commands()
             pending = self._pending.get(key)
             if pending is None:
-                return False
-            _future, websocket, _action = pending
+                self._cancelled_before_send[key] = time.monotonic() + 130
+                return True
+            _future, websocket, _action, sent = pending
+            if not sent:
+                self._cancelled_before_send[key] = time.monotonic() + 130
+                return True
         await self.send_ws_json(websocket, {
             "type": "cancel_command", "command_id": command_id,
         })
@@ -1427,11 +1482,19 @@ class AgentConnectionManager:
 
 
 _agent_connections = AgentConnectionManager()
+_computer_commands = CommandDispatcher(
+    database, get_automation_store, get_computer_agent_service, _agent_connections,
+)
 app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
 app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
 app.include_router(model_router(database, get_current_customer, repository))
+app.include_router(connection_router(database, get_current_customer, repository))
+app.include_router(automation_router(database, get_current_customer, repository))
+app.include_router(computer_work_router(
+    get_current_customer, repository, lambda device_id: _agent_connections.connected(device_id),
+))
 app.include_router(knowledge_router(database, get_current_customer))
 app.include_router(phase4_agent.router)
 app.include_router(computer_agent_router(

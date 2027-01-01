@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from providers import ENDPOINTS
+from workforce.app_sign_in import registered_clients
+from workforce.code_runner import RUNNERS
+from workforce.web_search import PROVIDERS as SEARCH_PROVIDERS
 
 
 ENVIRONMENTS = {"development", "testing", "staging", "production"}
@@ -171,6 +174,37 @@ def _validate_ai_provider(env, mode):
             raise ConfigurationError(f"{model_name} must be configured")
 
 
+def _validate_search(env):
+    """Search is optional, but half a configuration would fail silently later."""
+    provider = env.get("NEX_SEARCH_PROVIDER", "").strip().lower()
+    key = env.get("NEX_SEARCH_API_KEY", "").strip()
+    if not provider and not key:
+        return
+    if provider not in SEARCH_PROVIDERS:
+        raise ConfigurationError("NEX_SEARCH_PROVIDER must be tavily or brave when search is configured")
+    key = _required(env, "NEX_SEARCH_API_KEY", minimum=16).strip()
+    if any(not character.isprintable() or character.isspace() for character in key):
+        raise ConfigurationError("NEX_SEARCH_API_KEY contains invalid characters")
+
+
+def _validate_code_runner(env):
+    runner = env.get("NEX_CODE_RUNNER", "").strip().lower()
+    if runner not in {"", "disabled", *RUNNERS}:
+        raise ConfigurationError("NEX_CODE_RUNNER must be disabled or local")
+    path = env.get("NEX_CODE_RUNNER_SOCKET", "").strip()
+    if path and (not Path(path).is_absolute() or len(path) > 100):
+        raise ConfigurationError("NEX_CODE_RUNNER_SOCKET must be a short absolute path")
+
+
+def _validate_app_connections(env):
+    if env.get("NEX_APP_CONNECTIONS", "").strip().lower() not in {"", "disabled", "enabled"}:
+        raise ConfigurationError("NEX_APP_CONNECTIONS must be disabled or enabled")
+    try:
+        registered_clients(env.get("NEX_APP_OAUTH_CLIENTS", ""))
+    except ValueError:
+        raise ConfigurationError("NEX_APP_OAUTH_CLIENTS must map sign-in servers to client_id and client_secret") from None
+
+
 def validate_startup_config(env=None, *, database_path=None):
     """Validate settings before startup touches a database or starts a worker."""
     env = os.environ if env is None else env
@@ -254,7 +288,10 @@ def validate_startup_config(env=None, *, database_path=None):
 
     worker_concurrency = _integer(env, "NEX_WORKFLOW_CONCURRENCY", 4, 1, 12)
     max_concurrent_workflows = _integer(env, "NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
-    max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
+    max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 15 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
+    _validate_search(env)
+    _validate_code_runner(env)
+    _validate_app_connections(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:
         raise ConfigurationError("NEX_BILLING_PROVIDER is unsupported")

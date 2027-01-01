@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from websockets.exceptions import ConnectionClosed
@@ -117,6 +118,36 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.agent.revoked)
         self.agent._connect_once.assert_awaited_once()
         sleep.assert_not_awaited()
+
+    async def test_disconnect_cancels_active_command_and_closes_executor(self):
+        task = asyncio.create_task(asyncio.Event().wait())
+        executor = SimpleNamespace(close=AsyncMock())
+        self.agent.executor = executor
+        self.agent._commands["synthetic-command"] = task
+        fake_ws = FakeWebSocket([])
+
+        with patch("local_agent.connection.connect", return_value=fake_ws):
+            await self.agent._connect_once()
+
+        self.assertTrue(task.cancelled())
+        executor.close.assert_awaited_once()
+
+    async def test_emergency_stop_cancels_active_command_and_closes_executor(self):
+        task = asyncio.create_task(asyncio.Event().wait())
+        executor = SimpleNamespace(close=AsyncMock())
+        self.agent.executor = executor
+        self.agent._commands["synthetic-command"] = task
+        fake_ws = FakeWebSocket([{
+            "type": "emergency_stop",
+            "reason": "Synthetic test stop",
+        }])
+
+        with patch("local_agent.connection.connect", return_value=fake_ws):
+            await self.agent._connect_once()
+
+        self.assertTrue(task.cancelled())
+        self.assertTrue(self.agent.stopped)
+        executor.close.assert_awaited()
 
     async def test_normal_network_failure_reconnects(self):
         attempts = 0

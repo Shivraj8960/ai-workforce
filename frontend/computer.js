@@ -5,6 +5,7 @@
         ["screen.observe", "Inspect active window"],
         ["desktop.pointer", "Mouse and scroll"],
         ["desktop.keyboard", "Keyboard input"],
+        ["desktop.window", "Manage supported windows"],
         ["browser.navigate", "Browser navigation"],
         ["browser.read", "Read isolated browser page"],
         ["browser.interact", "Interact with isolated browser"],
@@ -55,10 +56,17 @@
         file_restore: () => ({recovery_id:"", destination:"notes-restored.txt"}),
         capture_screen: () => ({}),
         get_active_window: () => ({}),
+        list_windows: () => ({}),
         mouse_move: () => ({x:100,y:100}),
         mouse_click: () => ({x:100,y:100,button:"left",clicks:1}),
+        mouse_drag: () => ({from_x:100,from_y:100,to_x:250,to_y:180,duration_ms:250}),
         keyboard_type: () => ({text:""}),
+        keyboard_shortcut: () => ({keys:["CTRL","L"]}),
         scroll: () => ({delta_x:0,delta_y:400}),
+        focus_window: () => ({window_id:"0x123456"}),
+        minimize_window: () => ({window_id:"0x123456"}),
+        maximize_window: () => ({window_id:"0x123456"}),
+        resize_window: () => ({window_id:"0x123456",width:1024,height:768}),
         stop: () => ({}),
     };
 
@@ -80,8 +88,13 @@
         if (features.application_launch) actions.push("open_app");
         if (features.screen_capture) actions.push("capture_screen");
         if (features.active_window) actions.push("get_active_window");
-        if (features.mouse_control) actions.push("mouse_move", "mouse_click");
-        if (features.keyboard_control) actions.push("keyboard_type");
+        if (features.window_enumeration) actions.push("list_windows");
+        if (features.window_management) actions.push(
+            "focus_window", "minimize_window", "maximize_window", "resize_window",
+        );
+        if (features.mouse_control) actions.push("mouse_move", "mouse_click", "mouse_drag");
+        if (features.keyboard_control) actions.push("keyboard_shortcut");
+        if (features.keyboard_text) actions.push("keyboard_type");
         if (features.scrolling) actions.push("scroll");
         if (features.browser_automation) actions.push(
             "browser_open", "browser_read", "browser_screenshot", "browser_new_tab",
@@ -105,6 +118,13 @@
         const permissionOptions = capabilities.map(([value, label]) =>
             `<option value="${esc(value)}">${esc(label)}</option>`).join("");
         const actions = deviceActions(device);
+        const dimensions = device.capabilities?.desktop_dimensions;
+        const displayDetails = dimensions
+            ? `${dimensions.width} × ${dimensions.height} ${device.capabilities?.coordinate_space || "display pixels"}`
+                + ` · display scale ${device.capabilities?.display_scale ?? "unknown"}`
+            : device.capabilities?.portal_consent_required
+                ? "Monitor dimensions are disclosed only after portal consent"
+                : "Display dimensions unavailable";
         const actionOptions = actions.map(action =>
             `<option value="${esc(action)}">${esc(action)}</option>`).join("");
         const revokeControl = device.status === "active"
@@ -124,6 +144,10 @@
             </div>
             <div class="computer-meta">Last seen: ${esc(time(device.last_seen))} ·
                 Device ID: ${esc(device.device_id)}</div>
+            <div class="computer-meta">Coordinates: ${esc(displayDetails)}
+                ${device.capabilities?.portal_consent_required
+                    ? " · Wayland actions require separate desktop-portal consent"
+                    : ""}</div>
             <div class="computer-badges">${featureBadges || '<span class="computer-badge off">No capabilities reported</span>'}</div>
             <div class="computer-meta">Grant only the abilities this device needs. Computer-use permissions can be revoked at any time.</div>
             <form class="computer-form" data-permission-form="${esc(id)}">
@@ -145,7 +169,7 @@
                 </label>
                 <label>Existing workflow ID (optional)<input name="workflow_id" maxlength="80" autocomplete="off"></label>
                 <label>Existing task ID (optional)<input name="task_id" maxlength="69" autocomplete="off"></label>
-                <div class="computer-note">Actions run only while the paired agent is enabled. Sensitive actions wait for your approval. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
+                <div class="computer-note">Actions run only while the paired agent is enabled. Input and window changes require one-time approval. Wayland input uses the system portal and needs its separate consent; unsupported native-window operations stay disabled. Typing is blocked unless accessibility confirms a non-sensitive editable field. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
                 <button class="computer-button" type="submit">Request action</button>
                 <div class="computer-error" data-command-error></div>
             </form>` : '<div class="computer-note">This Local Agent has execution disabled or has not reported a supported feature. Presence remains available.</div>'}

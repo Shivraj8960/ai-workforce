@@ -1,4 +1,12 @@
 /* Workforce UI uses only tenant-session routes and server-returned state. */
+// What the sandbox said about the tests inside a project archive.
+function testLabel(file) {
+    const run = (file.qa || []).find(item => item.check === "automated_tests");
+    if (!run) return "";
+    return run.status === "passed" ? " automated tests passed ·"
+        : run.status === "not_included" ? " no automated tests ·" : " tests not run ·";
+}
+
 function renderWorkforce(agentOnly = false) {
     const main = document.querySelector(".main");
     if (!main || !customerSession.active()) return;
@@ -6,7 +14,7 @@ function renderWorkforce(agentOnly = false) {
     delete window.nexOpenWorkflowId;
     main.innerHTML = `
         <header class="topbar"><div><h1>${agentOnly ? "AI Agents" : "AI Workforce"}</h1>
-            <div class="subtitle">Persistent six-agent orchestration · live workspace state</div></div>
+            <div class="subtitle">Persistent multi-agent orchestration · live workspace state</div></div>
             <div class="status"><span class="dot online"></span><span id="wfConnection">Loading…</span></div>
         </header>
         <section class="stats wf-stats">
@@ -40,6 +48,7 @@ function renderWorkforce(agentOnly = false) {
                         <span class="task-meta" id="wfPlannerPolicy">Provider-assisted planning follows workspace policy.</span></label>
                     <label>Project<select name="project_id" id="wfObjectiveProject"><option value="">No project</option></select></label>
                 </div>
+                <div id="wfComputer"></div>
                 <button id="wfAnalyzeObjective">Analyze and create plan</button>
                 <span class="wf-message" id="wfObjectiveMessage" role="status" aria-live="polite"></span>
             </form>
@@ -162,6 +171,10 @@ function renderWorkforce(agentOnly = false) {
             ]);
             if (!detail || !eventData || !artifacts || !current() || selectedWorkflow !== id) return;
             const item = detail.workflow;
+            const stepData = (item.plan.tasks || []).some(task => task.computer)
+                ? await api(`/workflows/${encodeURIComponent(id)}/computer`, options) : { proposals: [] };
+            if (!stepData || !current() || selectedWorkflow !== id) return;
+            const computerSteps = stepData.proposals || [];
             const events = eventData.events || [];
             if (events.length) workflowCursor = eventData.last_event_id;
             const status = item.status;
@@ -184,20 +197,32 @@ function renderWorkforce(agentOnly = false) {
                 controls.push('<button class="wf-secondary" data-wf-workflow-action="cancel">Cancel</button>');
             if (["failed", "paused"].includes(status) && item.replans < item.max_replans)
                 controls.push('<button class="wf-secondary" data-wf-workflow-action="replan">Prepare bounded replan</button>');
+            if (status === "completed" && !item.analysis.automation)
+                controls.push('<button class="wf-secondary" data-wf-automate>Repeat this workflow</button>');
             const planText = escapeHtml(JSON.stringify(item.plan, null, 2));
             const missing = (item.analysis.missing_information || []).map(text => `<li>${escapeHtml(text)}</li>`).join("");
             const attachmentRows = (item.analysis.attachments || []).map(file => `
-                <div class="wf-event"><b>${escapeHtml(file.name)}</b> · text file read task ·
+                <div class="wf-event"><b>${escapeHtml(file.name)}</b> · file read task ·
                     workspace file ${escapeHtml(file.id)}</div>`).join("");
             const planSteps = (item.plan.tasks || []).map((task, index) => `
                 <div class="workflow-step"><span class="workflow-step-marker">${index + 1}</span>
                     <div class="workflow-step-body"><strong>${escapeHtml(task.title)}</strong>
                         <p>${escapeHtml(task.assigned_to)} · ${escapeHtml(task.key)} · ${task.estimated_tokens} estimated tokens</p>
                         <p>${task.dependencies?.length ? `Depends on ${task.dependencies.map(escapeHtml).join(", ")}` : "Ready to begin"}
-                            ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p></div></div>`).join("");
+                            ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p>
+                        ${task.description?.includes("\n\nThe previous attempt failed: ") ? `<p>Previous attempt: ${
+                            escapeHtml(task.description.split("\n\nThe previous attempt failed: ").pop())}</p>` : ""}
+                        ${task.allowed_tools?.some(name => !name.startsWith("app:")) ? `<p>May use on its own, read only: ${
+                            task.allowed_tools.filter(name => !name.startsWith("app:"))
+                                .map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}
+                        ${task.allowed_tools?.some(name => name.startsWith("app:")) ? `<p>May use your connected apps, with the permissions you set: ${
+                            task.allowed_tools.filter(name => name.startsWith("app:"))
+                                .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}
+                        ${task.computer ? `<p>Works in a browser on your computer, only on: ${task.computer.hosts.map(escapeHtml).join(", ")}.
+                            It asks you before every list of steps.</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
-                    ${file.accepted ? "QA accepted" : "pending review"} · SHA-256 ${escapeHtml(file.sha256)}
+                    ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}
                     <a href="#" data-wf-download="${escapeHtml(file.download)}"
                        data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a></div>`).join("");
             document.getElementById("wfAutonomousDetail").innerHTML = `
@@ -220,6 +245,8 @@ function renderWorkforce(agentOnly = false) {
                     </details>
                     ${draft ? '<button class="wf-secondary" data-wf-save-plan>Save plan edits</button>' : ""}
                     <div class="wf-buttons">${controls.join("")}</div>
+                    ${computerSteps.length ? `<h3>Steps on your computer</h3>${computerSteps.map(steps => renderComputerSteps(steps, {
+                        stop: ["queued", "running"].includes(status) })).join("")}` : ""}
                     <h3>Deliverables</h3>${files || '<p class="task-meta">No artifacts published yet.</p>'}
                     <h3>Recent execution events</h3>
                     ${(events.slice(-12).reverse()).map(event => `<div class="wf-event"><b>${escapeHtml(event.kind)}</b>
@@ -327,7 +354,7 @@ function renderWorkforce(agentOnly = false) {
             cards.innerHTML = agents.map(agent => `
                 <article class="wf-agent" data-wf-agent="${escapeHtml(agent.name)}">
                     <div class="wf-agent-head"><span class="wf-avatar">${escapeHtml(agent.name.slice(0, 1))}</span>
-                        <div><h3>${escapeHtml(agent.name)}</h3><div class="task-meta">${escapeHtml(agent.specialty)} · ${escapeHtml(agent.state)}</div></div>
+                        <div><h3>${escapeHtml(agent.name)}</h3><div class="task-meta">${escapeHtml(agent.specialty.replaceAll("_", " "))} · ${escapeHtml(agent.state)}</div></div>
                         <span class="badge">${agent.available ? "Available" : `${agent.workload} queued`}</span></div>
                     <p>${escapeHtml(agent.goal)}</p>
                     <div class="task-meta">${escapeHtml(agent.capabilities.join(" · "))}</div>
@@ -404,8 +431,9 @@ function renderWorkforce(agentOnly = false) {
         const holder = document.getElementById("wfCreateAgent");
         holder.innerHTML = `<form class="wf-form wf-form-grid" id="wfAgentForm">
             <label>Name<input name="name" maxlength="100" required></label>
-            <label>Specialty<select name="specialty">${["researcher","analyst","writer","designer","executor","reviewer"]
-                .map(s => `<option>${s}</option>`).join("")}</select></label>
+            <label>Specialty<select name="specialty">${["researcher","analyst","writer","designer","developer","qa",
+                "project_manager","marketer","sales","executor","reviewer"]
+                .map(s => `<option value="${s}">${s === "qa" ? "QA" : s.replaceAll("_", " ")}</option>`).join("")}</select></label>
             <label>Role<input name="role" maxlength="200" required></label>
             <label>Goal<input name="goal" maxlength="8000" required></label>
             <button>Create agent</button><span class="wf-message" role="status"></span></form>`;
@@ -452,6 +480,10 @@ function renderWorkforce(agentOnly = false) {
         const selectedNames = [...form.querySelectorAll('input[name="wf_agent_names"]:checked')]
             .map(input => input.value);
         if (selectedNames.length) body.agent_names = selectedNames;
+        try {
+            const computer = readComputerOption(document.getElementById("wfComputer"));
+            if (computer) body.computer = computer;
+        } catch (error) { say(document.getElementById("wfObjectiveMessage"), error.message); return; }
         const button = document.getElementById("wfAnalyzeObjective");
         button.disabled = true;
         try {
@@ -562,6 +594,24 @@ function renderWorkforce(agentOnly = false) {
         const link = event.target.closest("[data-wf-download]");
         const action = event.target.closest("[data-wf-workflow-action]")?.dataset.wfWorkflowAction;
         try {
+            const decided = event.target.closest("[data-steps-decision]") && await decideComputerSteps(event);
+            if (decided) {
+                await loadAutonomous();
+                say(document.getElementById("wfObjectiveMessage"), decided);
+                return;
+            }
+            if (event.target.closest("[data-steps-stop]")) {
+                await api(`/workflows/${encodeURIComponent(selectedWorkflow)}/pause`, { method: "POST" });
+                await loadAutonomous();
+                say(document.getElementById("wfObjectiveMessage"),
+                    "Stopped. The step that was under way may have happened. Resume to let the agent look again, or cancel.");
+                return;
+            }
+            if (event.target.closest("[data-wf-automate]")) {
+                window.nexAutomateWorkflowId = selectedWorkflow;
+                openNavigation("Automations");
+                return;
+            }
             if (link) {
                 event.preventDefault();
                 const blob = await customerSession.download(link.dataset.wfDownload);
@@ -602,6 +652,7 @@ function renderWorkforce(agentOnly = false) {
             await loadAutonomous();
         } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
     });
+    void setUpComputerOption(document.getElementById("wfComputer"), stop.signal);
     display();
     timer = setInterval(() => { if (!current()) { clearInterval(timer); stop.abort(); return; } display(); }, 3000);
 }
@@ -652,14 +703,14 @@ async function renderAgentInterface(name) {
             String(task.assigned_to || "").toLocaleLowerCase() === profile.name.toLocaleLowerCase());
         identity.innerHTML = `
             <div class="wf-agent-identity"><span class="wf-avatar">${escapeHtml(profile.name.slice(0, 1))}</span>
-                <div><h2>${escapeHtml(profile.name)}</h2><p>${escapeHtml(profile.specialty)}</p></div>
+                <div><h2>${escapeHtml(profile.name)}</h2><p>${escapeHtml(profile.specialty.replaceAll("_", " "))}</p></div>
                 <span class="badge">${profile.paused ? "Paused" : profile.available ? "Available" : "Working"}</span></div>
             <div class="wf-metrics">
                 <span>${profile.metrics.calls} provider calls</span><span>${profile.metrics.successful} completed</span>
                 <span>${profile.metrics.input_tokens + profile.metrics.output_tokens} tokens</span>
                 <span>${profile.metrics.avg_ms} ms avg.</span></div>
             <div class="wf-agent-info wf-gap">
-                <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty)}</p></div>
+                <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty.replaceAll("_", " "))}</p></div>
                 <div><h3>Role</h3><p>${escapeHtml(profile.role)}</p></div>
                 <div><h3>Goal</h3><p>${escapeHtml(profile.goal)}</p></div>
                 <div><h3>Capabilities</h3><p>${escapeHtml(profile.capabilities.join(" · "))}</p></div>

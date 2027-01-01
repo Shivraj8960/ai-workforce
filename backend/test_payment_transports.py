@@ -199,6 +199,37 @@ def test_razorpay_refund_and_subscription_cancel_use_mocked_responses():
     assert json.loads(cancel_request["body"])["cancel_at_cycle_end"] is True
 
 
+def test_razorpay_subscription_creation_binds_checkout_and_idempotency_digest():
+    mocked = MockTransport(response({
+        "id": "sub_synthetic_3",
+        "status": "created",
+        "plan_id": "plan_synthetic_3",
+        "quantity": 1,
+        "notes": {"checkout_id": "checkout_synthetic_3"},
+    }, status=201))
+    adapter = RazorpayTransportAdapter(
+        RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, transport=mocked,
+    )
+
+    result = adapter.create_subscription(
+        checkout_id="checkout_synthetic_3",
+        plan_id="plan_synthetic_3",
+        idempotency_key="release-razorpay-subscription-3",
+        description="Synthetic recurring plan",
+        total_count=24,
+        quantity=1,
+    )
+
+    request = mocked.requests[0]
+    body = json.loads(request["body"])
+    assert result.resource_id == "sub_synthetic_3"
+    assert request["url"] == "https://api.razorpay.com/v1/subscriptions"
+    assert body["plan_id"] == "plan_synthetic_3"
+    assert body["total_count"] == 24 and body["customer_notify"] == 0
+    assert body["notes"]["checkout_id"] == "checkout_synthetic_3"
+    assert len(body["notes"]["idempotency_digest"]) == 64
+
+
 @pytest.mark.parametrize("key", [
     "sk_live_not-allowed",
     "synthetic-stripe-secret",

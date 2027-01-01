@@ -81,6 +81,27 @@ test("public plan catalog is unauthenticated read-only and still omits ambient c
     assert.equal("Authorization" in requests[0].options.headers, false);
 });
 
+test("invitation pagination requires a customer session and only accepts numeric GET offsets", async () => {
+    const requests = [];
+    const { api, customerSession } = tab(async (url, options) => {
+        requests.push({ url, options });
+        return Response.json(url.pathname === "/auth/login" ? session() : {});
+    });
+    const invites = "/billing/organization/invites";
+    await assert.rejects(api(invites, { offset: 100 }));
+    await customerSession.submit("/auth/login", {});
+    await api(invites, { offset: 100 });
+    for (const offset of [-1, 1.5, "100", 2147483648]) {
+        await assert.rejects(api(invites, { offset }));
+    }
+    await assert.rejects(api(invites, { method: "POST", offset: 100 }));
+    await assert.rejects(api("/billing/invites/accept", { offset: 100 }));
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].url.search, "?offset=100");
+    assert.ok(requests[1].options.headers.Authorization.startsWith("Bearer "));
+    assert.equal(requests[1].options.cache, "no-store");
+});
+
 test("workflow dashboards may background-poll only allowlisted tenant read routes", async () => {
     const requests = [];
     const { api, customerSession } = tab(async (url, options) => {
@@ -92,12 +113,13 @@ test("workflow dashboards may background-poll only allowlisted tenant read route
     await api("/workflows", { background: true });
     await api(`/workflows/${id}`, { background: true });
     await api(`/workflows/${id}/events/after/18`, { background: true });
+    await api(`/workflows/${id}/computer`, { background: true });
     await api(`/workflows/${id}/deliverables`, { background: true });
     await assert.rejects(api(`/workflows/${id}/start`, { background: true }));
     await assert.rejects(api("/tasks", { background: true }));
     assert.deepEqual(requests.slice(1).map(item => item.path), [
         "/workflows", `/workflows/${id}`, `/workflows/${id}/events/after/18`,
-        `/workflows/${id}/deliverables`
+        `/workflows/${id}/computer`, `/workflows/${id}/deliverables`
     ]);
     assert.ok(requests.slice(1).every(item => item.options.method === "GET"));
     assert.ok(requests.slice(1).every(item => item.options.headers.Authorization.startsWith("Bearer ")));

@@ -44,7 +44,8 @@ class Settings(Input):
 
 class Agent(Settings):
     name: Name = Field(pattern=r"^[A-Za-z][A-Za-z0-9 _-]*$")
-    specialty: Literal["researcher", "analyst", "writer", "designer", "executor", "reviewer"]
+    specialty: Literal["researcher", "analyst", "writer", "designer", "executor", "reviewer",
+                       "developer", "qa", "project_manager", "marketer", "sales"]
     role: Role
     goal: Goal
 
