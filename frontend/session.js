@@ -47,9 +47,9 @@ const customerSession = (() => {
         "/auth/login", "/auth/register", "/auth/verify-email", "/auth/resend-verification",
         "/auth/forgot-password", "/auth/reset-password"
     ]);
-    const publicReadRoutes = new Set(["/billing/plans"]);
+    const publicReadRoutes = new Set(["/billing/plans", "/legal"]);
     const backgroundRoutes = new Set([
-        "/workforce/status", "/first-task", "/workflows", "/automations", "/projects", "/knowledge/bases",
+        "/workforce/status", "/first-task", "/legal/acceptance", "/workflows", "/automations", "/projects", "/knowledge/bases",
         "/workforce/approvals", "/files", "/knowledge/memories", "/knowledge/usage",
         "/knowledge/settings", "/computer/agent/commands", "/billing/overview",
         "/billing/notifications", "/billing/invoices", "/billing/usage",

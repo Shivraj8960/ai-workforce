@@ -5,6 +5,7 @@ import phase4_agent
 from billing import PUBLIC_ROUTES as BILLING_PUBLIC_ROUTES
 from billing import router as billing_router
 import first_task
+import legal
 import observability
 import team
 import workspace
@@ -79,6 +80,7 @@ async def lifespan(app):
 async def running():
     global _device_registry, _computer_agent_service, _workflow_worker
     settings = validate_startup_config(database_path=DATABASE)
+    legal.start()
     db = database()
     with db.exclusive():
         initialize_storage(db)
@@ -144,7 +146,7 @@ async def api_key_auth(request: Request, call_next):
         return JSONResponse({"detail": "Untrusted origin"}, 403)
     path = api_path(request.scope)
     if request.method == "OPTIONS" or path in {
-        "/health", "/computer/agent/pair", *BILLING_PUBLIC_ROUTES,
+        "/health", "/legal", "/computer/agent/pair", *BILLING_PUBLIC_ROUTES,
     }:
         return await call_next(request)
 
@@ -1515,6 +1517,7 @@ app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(team.router(database, get_current_customer))
 app.include_router(first_task.router(database, get_current_customer))
+app.include_router(legal.router(database, get_current_customer))
 app.include_router(observability.router(lambda: DATABASE, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer, database))
 app.include_router(model_router(database, get_current_customer, repository))

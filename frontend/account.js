@@ -67,12 +67,15 @@ function renderAuth(page, notice = "", token = "") {
                     <button data-page="forgot">Forgot password?</button>
                     <button data-page="resend">Resend verification</button>` : ""}
                 <a href="/pricing.html">View plans</a>
+                <a href="/privacy.html">Privacy policy</a>
+                <a href="/terms.html">Terms of service</a>
             </nav>
         </section>`;
     main.hidden = false;
     const form = main.querySelector("form");
     const message = main.querySelector(".feedback");
     message.textContent = notice;
+    if (page === "register") void addLegalConsent(form);
     main.querySelectorAll("[data-page]").forEach(button => {
         button.onclick = () => renderAuth(button.dataset.page);
     });
@@ -125,6 +128,7 @@ async function renderAccount() {
             <section class="card"><h2>Profile</h2>
                 <p id="profile"></p>
                 <p id="accountId" class="task-meta"></p>
+                <p class="legal-links"><a href="/privacy.html" target="_blank" rel="noopener">Privacy policy</a><a href="/terms.html" target="_blank" rel="noopener">Terms of service</a></p>
                 <button id="verifyAgain" hidden>Send verification email</button>
             </section>
             <section class="card"><h2>Sessions</h2>

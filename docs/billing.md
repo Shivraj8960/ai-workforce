@@ -1,6 +1,6 @@
 # Billing and team workspace
 
-Billing is stored in the application's SQLite database at schema revision 24.
+Billing is stored in the application's SQLite database at schema revision 25.
 An existing database of an older revision is not migrated automatically at startup; use
 the existing approved offline backup/migration procedure before deploying this
 code. No live database migration is part of the implementation or test flow.
@@ -162,4 +162,4 @@ queries.
 
 Billing tests use temporary databases, synthetic accounts, a loopback SMTP sink,
 and signed local payloads. Migration, restore, integrity, and rollback coverage
-uses temporary synthetic databases and includes migration to revision 24.
+uses temporary synthetic databases and includes migration to revision 25.

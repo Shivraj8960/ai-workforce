@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from legal import LegalDocumentError, load as load_legal
 from providers import ENDPOINTS
 from spending import default_limit
 from workforce.app_sign_in import registered_clients
@@ -300,6 +301,10 @@ def validate_startup_config(env=None, *, database_path=None):
         raise ConfigurationError(str(exc)) from None
     _validate_code_runner(env)
     _validate_app_connections(env)
+    try:
+        load_legal(env)
+    except LegalDocumentError as exc:
+        raise ConfigurationError(str(exc)) from None
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:
         raise ConfigurationError("NEX_BILLING_PROVIDER is unsupported")

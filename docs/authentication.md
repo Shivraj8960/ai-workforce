@@ -51,13 +51,14 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 
 | Access | Endpoints |
 | --- | --- |
-| Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification`, `GET /billing/plans`, `GET /connections/client.json` (the sign-in identity of this server for connected apps) |
+| Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification`, `GET /legal`, `GET /billing/plans`, `GET /connections/client.json` (the sign-in identity of this server for connected apps) |
 | Own key or signature | `POST /hooks/{automation}` (`X-NEX-Hook-Key`), `POST /billing/webhooks/{provider}` (signed, refused while payments are disabled) |
 | Single-use grant | `POST /auth/refresh` (`refresh_token`), `POST /auth/verify-email` (`token`), `POST /auth/reset-password` (`token`, `new_password`), `POST /computer/agent/pair` (pairing code and device details) |
 | Customer session | `GET /auth/me`, `GET, PUT /auth/emails`, `GET /auth/two-step`, `POST /auth/two-step/{start,confirm,recovery-codes,disable}`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate`, `POST /auth/export` (ZIP file, five per hour), `POST /auth/delete` (`current_password`, `email`) |
 | Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET, POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject,pause,resume,cancel,assign}`, `GET /tasks/{id}/messages`, `GET, POST /agents`, `POST /agents/{name}/{configure,pause,resume}`, `GET /agents/{name}/{history,memory,activity}`, `GET /workforce`, `GET /workforce/{status,history,memory}`, `POST /workforce/run` |
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
 | Own work | `/workflows` (plans, approvals, events, deliverables), `GET /first-task`, `/automations`, `/connections` (apps and their requests), `GET /workforce/approvals`, `GET /workforce/computers`, `/computer/steps`, `/computer/recordings`, emergency stops under `/workforce` and `/projects` |
+| Own acceptance of the terms | `GET, POST /legal/acceptance` |
 | Own settings and knowledge | `/models` (choice, own keys, spending limit), `/knowledge` |
 | Own team and billing | `/billing`, `/team`. Changes need the owner or a billing administrator of the team. |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
@@ -75,7 +76,9 @@ Register and sign in with JSON `email` and `password`. New passwords must
 contain at least 12 characters and fit within bcrypt's 72 UTF-8 bytes. New
 hashes use bcrypt cost 12; legacy Argon2 and bcrypt hashes are verified in
 place. Registration requiring verification returns `verification_required`
-without credentials, including for duplicates. Recovery and resend requests
+without credentials, including for duplicates. If the operator has set
+[terms and a privacy policy](../deploy/README.md#privacy-policy-and-terms), registration also needs
+`accepted_version`, the `version` from `GET /legal`. Recovery and resend requests
 take only `email` and return the same `202` for unknown or ineligible accounts.
 Verification links expire after 24 hours and reset links after 30 minutes.
 Only the newest link of each kind is usable. The UI removes the link fragment

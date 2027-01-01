@@ -43,6 +43,9 @@
   Every answer has a reference, which customers see when something fails on the server.
 - Errors that were hidden so far are recorded. Platform administrators see them under Account,
   and `NEX_ALERT_EMAIL` gets an email about new ones.
+- The operator can publish a privacy policy and terms (`NEX_LEGAL_DIR`), with drafts in
+  `deploy/legal`. New customers accept them, and everybody is asked again after a change.
+- Fixed: the Local Agent in a release package lacked five of its files and could not start.
 - Fixed: in the light theme, the text of a green button could not be read under the mouse.
 - Customers can download all their data as a ZIP file under Account, without passwords and
   keys.
@@ -64,8 +67,8 @@
   approval. They can turn these emails off under Account. This starts with the upgrade for
   every confirmed address when a mail server is configured.
 - Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion), 21
-  (AI spending), 22 (emails about work), 23 (two-step sign-in) and 24 (team
-  sharing). They need the documented offline migration.
+  (AI spending), 22 (emails about work), 23 (two-step sign-in), 24 (team
+  sharing) and 25 (accepted terms). They need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.

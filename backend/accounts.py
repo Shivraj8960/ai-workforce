@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import account_data
+import legal
 import spending
 import two_step
 import work_updates
@@ -58,6 +59,8 @@ class CustomerLogin(Address):
 
 class CustomerRegister(Address):
     password: str = Field(min_length=12, max_length=72, repr=False)
+    # Version of the terms and privacy policy that the customer saw, where the operator has any.
+    accepted_version: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class Refresh(Input):
@@ -191,6 +194,7 @@ def router(database, current_customer, disconnect):
             raise HTTPException(403, "Registration is disabled")
         db = database()
         limit_auth(db, request, "register", body.email, per_ip=10, window=900)
+        legal.check(body.accepted_version)
         required = os.getenv("NEX_REQUIRE_EMAIL_VERIFICATION", "true").lower() != "false"
         password_hash = new_hash(body.password)
         owner = "CUSTOMER-" + uuid.uuid4().hex.upper()
@@ -201,6 +205,7 @@ def router(database, current_customer, disconnect):
                     return {"status": "verification_required"}
                 raise HTTPException(409, "Email is already registered")
             customers.create(owner, body.email, password_hash, verification_required=required)
+            legal.record(conn, owner)
             identity.event(conn, "customer.registered", owner)
             if required:
                 queue(conn, background, owner, body.email, "verify")

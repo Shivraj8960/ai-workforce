@@ -40,6 +40,7 @@ def browser_origin(inbox, monkeypatch):
             "/", "/session.js", "/account.js", "/app.js", "/app.css", "/workforce.js", "/workforce.css",
             "/knowledge.js", "/knowledge.css", "/computer.js", "/computer.css",
             "/models.js", "/connections.js", "/automations.js", "/steps.js", "/connected.html", "/connected.js", "/billing.js", "/team.js", "/first-task.js", "/pricing.html", "/pricing.js",
+            "/legal.js", "/privacy.html", "/terms.html",
         }:
             return await frontend(scope, receive, send)
         await main.app(scope, receive, send)

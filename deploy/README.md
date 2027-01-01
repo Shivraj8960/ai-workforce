@@ -240,6 +240,23 @@ Use the command sequence in [the release runbook](../docs/release-runbook.md).
 Its startup, deployment, restart, rollback, and database commands are operator
 instructions only; they were not run against an installed service or database.
 
+### Privacy policy and terms
+
+`deploy/legal` has drafts of both. They describe what this version of NEX AI stores and sends, but
+they are not legal advice. Copy them to a folder that the service can read, for example
+`/etc/nex-ai-legal` (directories `0755`, files `0644`; `/etc/nex-ai` is closed to the service).
+Everything in `[[double brackets]]` is open: your company, providers, countries and periods. Have a
+lawyer check the result, then set `NEX_LEGAL_DIR` to that folder and restart.
+
+The server refuses to start while a double bracket is left, so a draft cannot go live by accident.
+The texts appear at `/privacy.html` and `/terms.html`. New customers must accept them, and the
+version and time are stored in `legal_acceptances`. After a change and a restart, every customer sees
+a notice until they accept the new version. Work goes on meanwhile. Keep a copy of each version that
+you published: the database has only its number, which `GET /legal` shows as `version`.
+
+Google asks for the address of the privacy policy before it approves an app that reads Gmail or
+Drive. Keep the section about Google in it.
+
 ### Optional code runner
 
 The Developer employee can have the tests of its projects run before delivery,
