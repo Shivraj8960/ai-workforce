@@ -24,8 +24,9 @@ from pydantic import Field, StringConstraints, ValidationError, model_serializer
 from accounts import Input
 from agent_executor import strip_handoff
 from computer_agent.automation import _SENSITIVE_TEXT, CAPABILITIES, _valid_host, validate_parameters
-from database.repositories import Conflict, NotFound
+from database.repositories import Conflict, audit
 from .artifacts import unfence
+from .computer_rules import MAX_RECORDED_STEPS, Rules, offers
 
 
 MAX_STEPS = 12
@@ -43,38 +44,6 @@ _ACTIONS = {"open": "browser_open", "click": "browser_click", "fill": "browser_f
 _SESSION = "0" * 32  # Stands in for the browser window until a step runs.
 Host = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, min_length=3, max_length=253)]
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
-
-
-class Grant(Input):
-    """What an approved plan lets a task use."""
-
-    device_record_id: str = Field(min_length=1, max_length=128)
-    hosts: list[Host] = Field(min_length=1, max_length=10)
-    # Websites where the customer signed in on that computer, and lets this task use it.
-    sign_ins: list[Host] = Field(default_factory=list, max_length=10)
-
-    @model_validator(mode="after")
-    def websites(self):
-        for name in ("hosts", "sign_ins"):
-            value = [host.rstrip(".") for host in getattr(self, name)]
-            if len(set(value)) != len(value) or not all("." in host and _valid_host(host) for host in value):
-                raise ValueError("Name each website once, such as example.com")
-            setattr(self, name, value)
-        if not all(any(inside(host, [site]) or inside(site, [host]) for host in self.hosts) for site in self.sign_ins):
-            raise ValueError("A sign-in must belong to one of the websites of this job")
-        return self
-
-    @model_serializer(mode="wrap")
-    def without_unused(self, handler):
-        """Plans approved before these fields existed must keep their digest."""
-        return {name: value for name, value in handler(self).items() if name != "sign_ins" or value}
-
-
-class Request(Grant):
-    """What the customer fills in when an objective needs the computer."""
-
-    goal: str = Field(min_length=3, max_length=4000)
-    when: Literal["first", "last"] = "first"
 
 
 class Step(Input):
@@ -107,6 +76,49 @@ class Step(Input):
                   "select": {"selector": self.target, "value": self.value},
                   "scroll": {"delta_y": self.amount}, "read": {"mode": "structured"}}[self.do]
         return _ACTIONS[self.do], {**fields, "session_id": session}
+
+
+class Grant(Input):
+    """What an approved plan lets a task use."""
+
+    device_record_id: str = Field(min_length=1, max_length=128)
+    hosts: list[Host] = Field(min_length=1, max_length=10)
+    # Websites where the customer signed in on that computer, and lets this task use it.
+    sign_ins: list[Host] = Field(default_factory=list, max_length=10)
+    # A recording that the customer runs again. It is the first list, and waits like any other.
+    steps: list[Step] = Field(default_factory=list, max_length=MAX_RECORDED_STEPS)
+
+    @model_validator(mode="after")
+    def websites(self):
+        for name in ("hosts", "sign_ins"):
+            value = [host.rstrip(".") for host in getattr(self, name)]
+            if len(set(value)) != len(value) or not all("." in host and _valid_host(host) for host in value):
+                raise ValueError("Name each website once, such as example.com")
+            setattr(self, name, value)
+        if not all(any(inside(host, [site]) or inside(site, [host]) for host in self.hosts) for site in self.sign_ins):
+            raise ValueError("A sign-in must belong to one of the websites of this job")
+        if self.steps:
+            if self.steps[0].do != "open" or any(step.sign_in for step in self.steps) or not all(
+                    inside(_host(step.url), self.hosts) for step in self.steps if step.do == "open"):
+                raise ValueError("Recorded steps begin by opening a page, and stay on the websites of this job")
+            if len(json.dumps([step.model_dump(exclude_none=True) for step in self.steps], ensure_ascii=False)) > 50000:
+                raise ValueError("The recorded steps are too long")
+        return self
+
+    @model_serializer(mode="wrap")
+    def without_unused(self, handler):
+        """Plans approved before these fields existed must keep their digest."""
+        value = handler(self)
+        if value.get("steps"):
+            value["steps"] = [{name: item for name, item in step.items() if item is not None} for step in value["steps"]]
+        return {name: item for name, item in value.items() if name not in ("sign_ins", "steps") or item}
+
+
+class Request(Grant):
+    """What the customer fills in when an objective needs the computer."""
+
+    goal: str = Field(min_length=3, max_length=4000)
+    when: Literal["first", "last"] = "first"
 
 
 class Reply(Input):
@@ -200,6 +212,16 @@ def allowed_kinds(conn, owner, grant):
         raise HTTPException(422, "This computer has no saved sign-in for " + ", ".join(missing)
                             + ". Sign in on it again, as the Devices page explains.")
     return [kind for kind, action in _ACTIONS.items() if CAPABILITIES[action][0] in permissions]
+
+
+def grant_of(conn, owner, task_id):
+    """What the approved plan lets this task use, or None."""
+    row = conn.execute("""
+        SELECT t.idempotency_key,w.plan_json FROM tasks t JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
+        WHERE t.owner_id=? AND t.id=?
+    """, (owner, task_id)).fetchone()
+    return row and next((item.get("computer") for item in json.loads(row["plan_json"])["tasks"]
+                         if item["key"] == row["idempotency_key"]), None)
 
 
 def saved_sign_ins(capabilities_json):
@@ -356,9 +378,12 @@ class Proposals:
                 for other in self.of_task(item["task_id"]) if other["round"] < item["round"]
                 for step, done in zip(other["steps"], other["results"])
             ]
+            grant = grant_of(self.conn, self.owner, item["task_id"]) if item["status"] == "waiting" else None
             result.append({
                 **{key: item[key] for key in ("id", "digest", "round", "goal", "status", "reason", "workflow_id", "task_id",
                                               "title", "device_name", "created_at", "finished_at")},
+                "by_rule": item["rule_id"] is not None, "rules": offers(item["steps"], grant) if grant else [],
+                "hosts": grant["hosts"] if grant else [],
                 "agent": item["assigned_to"], "earlier": earlier[-30:],
                 "open": (item["status"] == "waiting" and item["task_status"] == "pending" and item["control"] == "active"
                          and item["approval_status"] == "awaiting_approval"),
@@ -442,6 +467,13 @@ class Work:
                                "Allow it in the Knowledge settings or use a local model.")
         with self.ex.db.read() as conn:
             kinds = allowed_kinds(conn, self.owner, self.grant)
+        if not self.proposals and self.grant.get("steps"):
+            steps = [Step(**step) for step in self.grant["steps"]]
+            refused = sorted({step.do for step in steps} - set(kinds))
+            if refused:
+                return self.failed("This computer does not allow these recorded steps: " + ", ".join(refused)
+                                   + ". Allow them for it under Computer Agent first.")
+            return self.propose("Run the recorded steps again", steps)
         final = len(self.proposals) >= MAX_ROUNDS
         author = {**self.ex.work.profile, "specialty": "computer_steps"}
         description = self.ex.task.description + "\n\n" + self.rules(kinds, final)
@@ -456,7 +488,7 @@ class Work:
                 self.ex.update("Correcting the steps", 30, ("Manager", author["name"], "feedback", problem))
                 continue
             if reply.steps:
-                return self.propose(reply)
+                return self.propose(reply.goal, reply.steps)
             self.close()
             if reply.stop:
                 return self.failed(f"The Computer Agent stopped: {reply.stop}")
@@ -553,7 +585,6 @@ class Work:
                 has_window = True
                 if not inside(_host(step.url), self.grant["hosts"]):
                     return None, f"Step {number}: this website is not part of the plan."
-                step.sign_in = self.sign_in_for(step.url)
             elif not has_window:
                 return None, f"Step {number}: open a page first."
         return reply, None
@@ -562,16 +593,33 @@ class Work:
         """The customer reads this in the step. The most exact website wins."""
         return max((site for site in self.grant.get("sign_ins", []) if inside(_host(url), [site])), key=len, default=None)
 
-    def propose(self, reply):
-        steps = [step.model_dump(exclude_none=True) for step in reply.steps]
+    def propose(self, goal, steps):
+        for step in steps:
+            if step.do == "open":
+                step.sign_in = self.sign_in_for(step.url)
+        steps = [step.model_dump(exclude_none=True) for step in steps]
         with self.ex.current(require_session=False) as repo:
             proposal_id = Proposals(repo.conn, self.owner).add(
-                self.ex.workflow_id, self.task_id, self.device, reply.goal, steps)
-            self.event(repo.conn, "steps_proposed", {"id": proposal_id, "steps": len(steps), "goal": reply.goal[:300]})
+                self.ex.workflow_id, self.task_id, self.device, goal, steps)
+            self.event(repo.conn, "steps_proposed", {"id": proposal_id, "steps": len(steps), "goal": goal[:300]})
             repo.message(self.task_id, self.ex.work.profile["name"], "Manager", "result",
-                         f"{reply.goal}\n" + "\n".join(map(describe, steps)), self.ex.claim.run_id)
+                         f"{goal}\n" + "\n".join(map(describe, steps)), self.ex.claim.run_id)
             self.wait_for_customer(repo.conn)
+            self.follow_rule(repo.conn, proposal_id, steps)
         return HELD
+
+    def follow_rule(self, conn, proposal_id, steps):
+        """Approve the list at once when the customer made a rule for it. Otherwise it keeps waiting."""
+        from database.tasks import Tasks
+        rule = Rules(conn, self.owner).match(self.device, steps, self.grant)
+        if not rule or not self.link.connected(self.device) or conn.execute(
+                "SELECT 1 FROM account_controls WHERE owner_id=? AND emergency_stop=1", (self.owner,)).fetchone():
+            return
+        digest = conn.execute("SELECT digest FROM computer_proposals WHERE id=?", (proposal_id,)).fetchone()[0]
+        Tasks(conn, self.owner).decide(self.task_id, True, digest)
+        Rules(conn, self.owner).used(rule, proposal_id)
+        self.event(conn, "steps_approved_by_rule", {"id": proposal_id, "rule": rule})
+        audit(conn, self.owner, "computer_steps.approved_by_rule", proposal_id)
 
     def hold(self, proposal, reason):
         with self.ex.current(require_session=False) as repo:

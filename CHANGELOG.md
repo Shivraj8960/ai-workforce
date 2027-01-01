@@ -14,6 +14,21 @@
   step the page is checked. At the first surprise the run stops, and the agent looks
   at the page and asks for approval of a new list. A step with an unknown outcome
   is never repeated.
+- Customers can sign in to a website themselves on their own computer
+  (`python -m local_agent sign-in URL`) and choose for each job whether the Computer
+  Agent may use that sign-in. It is kept for 30 days on that computer only, encrypted
+  when the system has a keyring, and never sent to NEX AI. Removing the computer
+  deletes it.
+- Steps that worked can be saved as a recording and used again in another job, with
+  other addresses and texts if needed.
+- While approving steps, customers can choose not to be asked again for 30 days, for
+  one exact list or for lists that only look at pages. Lists that send a form always
+  ask. Rules are listed and can be deleted under Approvals.
+- Added SQLite schema revision 19 for recordings and rules. It needs the documented
+  offline migration.
+- Fixed: the Workforce page redrew the chosen workflow every three seconds, which
+  threw away edits to the plan and emptied the list of recent events. Returning to
+  the page quickly could also show the workflow that was chosen before.
 - Fixed desktop control on real screens, found by new tests with a real X session
   and the real Wayland portal: dragging, focusing a window and typing text never
   worked on X11; a mouse action at the pointer's current place failed after four

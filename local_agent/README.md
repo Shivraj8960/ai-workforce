@@ -52,6 +52,30 @@ It does not attach to a personal browser profile. Host allowlists, public-IP
 checks, and explicit approvals restrict network actions. CAPTCHA and MFA
 challenges are not automated or bypassed.
 
+### Saved sign-ins
+
+Browser windows start signed out. To let an approved job work in your own account
+on a website, sign in yourself once:
+
+```sh
+python -m local_agent sign-in https://shop.example.com/login
+python -m local_agent sign-in --list
+python -m local_agent sign-in --remove shop.example.com
+```
+
+The first command opens a browser window. Sign in there, including any code the
+website asks for, and then confirm in the terminal. Use `--site example.com` when
+the sign-in page belongs to another address than the website. Only the cookies and
+stored data of that website are kept, for 30 days, in a private file under
+`~/.local/state/nex-ai-agent/sign-ins`. With a system keyring the file is encrypted
+with a key from the keyring. Without one, anyone who can read your files can use it.
+NEX AI learns the name of the website and the expiry date, and nothing else.
+
+A job uses a sign-in only if you choose it for that job, and every step that opens a
+page with it says so. At most 20 can be saved. Removing the computer in NEX AI
+deletes all of them. Some websites refuse automated browsers or ask for a new
+sign-in on every visit; those cannot be used this way.
+
 Linux desktop support uses an already-active X11 display. When the display is
 reachable, ImageMagick `import` enables bounded screen capture, `xprop` enables
 active-window inspection, `xdotool` enables bounded pointer/scroll and allowlisted

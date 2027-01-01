@@ -122,10 +122,10 @@ def computer(team, monkeypatch):  # noqa: F811
         def revoke(self, name):
             team(f"/computer/agent/devices/{device}/permissions/{name}", method="DELETE")
 
-        def begin(self, model, *, when="first", hosts=("shop.example.com",), goal="Find the opening hours", sign_ins=(), **body):
+        def begin(self, model, *, when="first", hosts=("shop.example.com",), goal="Find the opening hours", sign_ins=(), steps=(), **body):
             monkeypatch.setattr(providers, "generate", model)
             made = team("/workflows/analyze", {"objective": OBJECTIVE, "computer": {
-                "device_record_id": device, "hosts": list(hosts), "goal": goal, "when": when, "sign_ins": list(sign_ins)}, **body}, status=201)["workflow"]
+                "device_record_id": device, "hosts": list(hosts), "goal": goal, "when": when, "sign_ins": list(sign_ins), "steps": list(steps)}, **body}, status=201)["workflow"]
             team(f"/workflows/{made['id']}/approve")
             team(f"/workflows/{made['id']}/start")
             return made["id"]
