@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Security: a browser window that leaves the websites of a plan is closed, and the page
+  is checked again before an approved list of steps goes on in an open window.
+- Security: the approval view says when a step names a button or field by a hidden
+  test ID or CSS selector instead of a name that is visible on the page.
+- Security: clients in `NEX_APP_OAUTH_CLIENTS` are used only for the apps that NEX AI
+  lists. Another address can no longer ask for a sign-in in the operator's name.
 - The Computer Agent can work inside a workflow. The customer chooses a paired
   computer and the websites for the job. The agent writes an exact list of browser
   steps, and nothing happens until the customer approves that list. After every
