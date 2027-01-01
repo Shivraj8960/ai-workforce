@@ -149,6 +149,13 @@
                     ? " · Wayland actions require separate desktop-portal consent"
                     : ""}</div>
             <div class="computer-badges">${featureBadges || '<span class="computer-badge off">No capabilities reported</span>'}</div>
+            ${features.browser_sign_ins ? `<details class="computer-meta" data-device-sign-ins><summary>Saved website sign-ins: ${
+                (device.capabilities.sign_ins || []).map(item => esc(item.site)).join(", ") || "none"}</summary>
+                <p>To let approved jobs work in your own account on a website, sign in yourself on that computer. Run this there
+                    and use the browser window that opens:</p>
+                <p><code>python -m local_agent sign-in https://example.com</code></p>
+                <p>NEX AI never receives your password or the saved sign-in, only the website's name. A job uses it only if you
+                    choose it. To delete one: <code>python -m local_agent sign-in --remove example.com</code></p></details>` : ""}
             <div class="computer-meta">Grant only the abilities this device needs. Computer-use permissions can be revoked at any time.</div>
             <form class="computer-form" data-permission-form="${esc(id)}">
                 <label>Capability<select name="capability">${permissionOptions}</select></label>

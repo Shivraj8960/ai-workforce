@@ -219,6 +219,7 @@ function renderWorkforce(agentOnly = false) {
                             task.allowed_tools.filter(name => name.startsWith("app:"))
                                 .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}
                         ${task.computer ? `<p>Works in a browser on your computer, only on: ${task.computer.hosts.map(escapeHtml).join(", ")}.
+                            ${task.computer.sign_ins ? `It uses your saved sign-in for ${task.computer.sign_ins.map(escapeHtml).join(", ")}.` : ""}
                             It asks you before every list of steps.</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·

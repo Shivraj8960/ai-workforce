@@ -12,7 +12,7 @@ import pytest
 
 import main
 import providers
-from computer_agent.automation import AutomationStore
+from computer_agent.automation import AutomationStore, validate_parameters
 from computer_agent.device_registry import DeviceRegistry
 from test_workforce import team, wait_for_workflow  # noqa: F401 - shared fixture
 from workforce import computer_work, planning
@@ -122,10 +122,10 @@ def computer(team, monkeypatch):  # noqa: F811
         def revoke(self, name):
             team(f"/computer/agent/devices/{device}/permissions/{name}", method="DELETE")
 
-        def begin(self, model, *, when="first", hosts=("shop.example.com",), goal="Find the opening hours", **body):
+        def begin(self, model, *, when="first", hosts=("shop.example.com",), goal="Find the opening hours", sign_ins=(), **body):
             monkeypatch.setattr(providers, "generate", model)
             made = team("/workflows/analyze", {"objective": OBJECTIVE, "computer": {
-                "device_record_id": device, "hosts": list(hosts), "goal": goal, "when": when}, **body}, status=201)["workflow"]
+                "device_record_id": device, "hosts": list(hosts), "goal": goal, "when": when, "sign_ins": list(sign_ins)}, **body}, status=201)["workflow"]
             team(f"/workflows/{made['id']}/approve")
             team(f"/workflows/{made['id']}/start")
             return made["id"]
@@ -618,9 +618,11 @@ def test_only_the_computer_agent_gets_a_computer_and_a_replan_cannot_widen_it(te
     team(route + "/approve")
     with main.database().transaction() as conn:
         conn.execute("UPDATE workflows SET status='draft' WHERE id=?", (made["id"],))
-    changed = json.loads(json.dumps(plan))
-    changed["tasks"][0]["computer"] = {**grant, "hosts": ["example.com"]}
-    team(route + "/plan", changed, method="PUT", status=422)
+    signed_in(computer.id, "shop.example.com")
+    for wider in ({"hosts": ["example.com"]}, {"sign_ins": ["shop.example.com"]}):
+        changed = json.loads(json.dumps(plan))
+        changed["tasks"][0]["computer"] = {**grant, **wider}
+        team(route + "/plan", changed, method="PUT", status=422)
 
 
 def test_plans_without_a_computer_keep_their_digest():
@@ -633,7 +635,8 @@ def test_plans_without_a_computer_keep_their_digest():
 
 def test_computers_are_listed_with_what_is_missing(team, computer):
     entry = team.get("/workforce/computers")["computers"][0]
-    assert entry == {"id": computer.id, "name": "Laptop", "connected": True, "hosts": ["example.com"], "problem": None}
+    assert entry == {"id": computer.id, "name": "Laptop", "connected": True, "hosts": ["example.com"], "problem": None,
+                     "sign_ins": []}
     computer.revoke("browser.read")
     assert "browser.read" in team.get("/workforce/computers")["computers"][0]["problem"]
 
@@ -686,3 +689,87 @@ def test_the_dispatcher_sends_nothing_when_something_changed(team, computer, cha
         "a", computer.id, "browser_open", {"url": SHOP, "session_id": "a" * 32},
         workflow_id=item["workflow_id"], task_id=item["task_id"]))
     assert command["state"] == "refused" and reason in command["last_error"] and computer.site.commands == []
+
+
+def signed_in(device, *sites, days=10, feature=True):
+    main._device_registry.store_capabilities("a", device, {
+        "os": "Linux", "features": {"browser_automation": True, "browser_sign_ins": feature},
+        "sign_ins": [{"site": site, "expires_at": int(time.time()) + days * 86400} for site in sites]}, protocol_version=2)
+
+
+def test_a_saved_sign_in_is_used_only_where_the_customer_chose_it_and_shown_in_the_step(team, computer):
+    computer.allow("browser.navigate", "browser.read", hosts=["example.com", "other.test"])
+    signed_in(computer.id, "shop.example.com", "example.com", "mail.test")
+    computer.site.pages["https://other.test/"] = computer.site.pages[SHOP]
+    model = Model(steps(OPEN, {**OPEN, "url": "https://other.test/"}), answer())
+    workflow = computer.begin(model, hosts=["shop.example.com", "other.test"], sign_ins=["shop.example.com"])
+    item = computer.waiting()
+    assert [step["text"] for step in item["steps"]] == [
+        f"Open {SHOP}, signed in with your saved sign-in for shop.example.com", "Open https://other.test/"]
+    assert "open signed in to the customer's own account" in model.prompts[0]
+    computer.decide(item)
+    assert wait_for_workflow(team, workflow, "completed")
+    assert [values for action, values in computer.site.sent] == [
+        {"url": SHOP, "sign_in": "shop.example.com"}, {"url": "https://other.test/"}]
+    plan = team.get(f"/workflows/{workflow}")["workflow"]["plan"]
+    assert [task["computer"]["sign_ins"] for task in plan["tasks"] if task.get("computer")] == [["shop.example.com"]]
+
+
+def test_without_the_customers_choice_the_window_starts_signed_out(team, computer):
+    computer.allow("browser.navigate", "browser.read")
+    signed_in(computer.id, "shop.example.com")
+    model = Model(steps({**OPEN, "sign_in": "shop.example.com"}), steps(OPEN), answer())
+    workflow = computer.begin(model)
+    item = computer.waiting()
+    assert item["steps"][0]["text"] == f"Open {SHOP}" and "sign_in is not a field" in model.prompts[1]
+    computer.decide(item)
+    wait_for_workflow(team, workflow, "completed")
+    assert computer.site.sent == [("browser_open", {"url": SHOP})]
+
+
+@pytest.mark.parametrize("saved,choice,hosts,status", [
+    ({}, ["shop.example.com"], ["shop.example.com"], 422),
+    ({"sites": ["shop.example.com"], "days": -1}, ["shop.example.com"], ["shop.example.com"], 422),
+    ({"sites": ["shop.example.com"], "feature": False}, ["shop.example.com"], ["shop.example.com"], 422),
+    ({"sites": ["other.test"]}, ["other.test"], ["shop.example.com"], 422),
+    ({"sites": ["shop.example.com"]}, ["shop.example.com", "shop.example.com"], ["shop.example.com"], 422),
+])
+def test_an_unusable_sign_in_is_refused_before_anything_runs(team, computer, saved, choice, hosts, status):
+    computer.allow("browser.navigate", "browser.read")
+    signed_in(computer.id, *saved.pop("sites", []), **saved)
+    team("/workflows/analyze", {"objective": OBJECTIVE, "computer": {
+        "device_record_id": computer.id, "hosts": hosts, "goal": "Look", "sign_ins": choice}}, status=status)
+
+
+def test_a_removed_sign_in_stops_the_job(team, computer):
+    computer.allow("browser.navigate", "browser.read")
+    signed_in(computer.id, "shop.example.com")
+    listed = team.get("/workforce/computers")["computers"][0]["sign_ins"]
+    assert [item["site"] for item in listed] == ["shop.example.com"]
+    workflow = computer.begin(Model(steps(OPEN), answer()), sign_ins=["shop.example.com"])
+    computer.site.fail["browser_open"] = "There is no saved sign-in for shop.example.com on this computer"
+    computer.decide(computer.waiting())
+    signed_in(computer.id)
+    wait_for_workflow(team, workflow, "failed")
+
+
+def test_reports_from_a_computer_are_read_defensively():
+    def read(sign_ins, features=None):
+        return computer_work.saved_sign_ins(json.dumps({"features": features or {"browser_sign_ins": True}, "sign_ins": sign_ins}))
+    later = int(time.time()) + 100
+    assert read([{"site": "a.test", "expires_at": later, "state": "secret"}]) == [{"site": "a.test", "expires_at": later}]
+    for bad in (None, "x", [None], [{"site": "<b>", "expires_at": later}], [{"site": "a.test", "expires_at": "9"}],
+                [{"site": "a.test"}], {"site": "a.test"}):
+        assert read(bad) == []
+    assert computer_work.saved_sign_ins("no json") == computer_work.saved_sign_ins(None) == []
+
+
+def test_a_sign_in_belongs_to_the_opened_website():
+    good = {"url": "https://shop.example.com/", "session_id": "a" * 32, "sign_in": "example.com"}
+    assert validate_parameters("browser_open", good)[0] == good
+    for change in ({"url": "https://example.org/"}, {"url": "https://notexample.com/"}, {"sign_in": "com"},
+                   {"sign_in": None}, {"sign_in": "../example.com"}):
+        with pytest.raises(ValueError):
+            validate_parameters("browser_open", {**good, **change})
+    with pytest.raises(ValueError):
+        validate_parameters("browser_new_tab", good)

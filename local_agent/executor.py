@@ -12,6 +12,7 @@ from pathlib import Path
 from .browser_runtime import BrowserOperationError, BrowserRuntime
 from .desktop_runtime import DesktopRuntime
 from .file_store import FileOperationError, WorkspaceFiles
+from .sign_ins import SignIns
 
 
 APP_ALLOWLIST = {
@@ -29,7 +30,7 @@ class CommandExecutor:
         if root is None:
             root = Path.home() / ".local" / "state" / "nex-ai-agent" / "workspaces" / "unpaired"
         self.workspace_files = workspace_files or WorkspaceFiles(Path(root))
-        self.browser = browser or BrowserRuntime(self.workspace_files)
+        self.browser = browser or BrowserRuntime(self.workspace_files, SignIns.for_workspace(root))
         self.desktop = desktop or DesktopRuntime()
 
     async def execute(self, command):
@@ -171,6 +172,7 @@ def local_capabilities(execution_enabled=False):
                 shutil.which(app) for app in APP_ALLOWLIST
             ) and desktop["application_launch"]),
             "browser_automation": bool(execution_enabled and is_linux and browser_installed),
+            "browser_sign_ins": bool(execution_enabled and is_linux and browser_installed),
             "file_operations": bool(execution_enabled and is_linux),
             "screen_capture": bool(execution_enabled and is_linux and desktop["screen_capture"]),
             "mouse_control": bool(execution_enabled and is_linux and desktop["mouse_control"]),

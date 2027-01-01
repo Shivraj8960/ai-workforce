@@ -19,7 +19,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from pydantic import Field, StringConstraints, ValidationError, model_validator
+from pydantic import Field, StringConstraints, ValidationError, model_serializer, model_validator
 
 from accounts import Input
 from agent_executor import strip_handoff
@@ -50,13 +50,24 @@ class Grant(Input):
 
     device_record_id: str = Field(min_length=1, max_length=128)
     hosts: list[Host] = Field(min_length=1, max_length=10)
+    # Websites where the customer signed in on that computer, and lets this task use it.
+    sign_ins: list[Host] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
     def websites(self):
-        self.hosts = [host.rstrip(".") for host in self.hosts]
-        if len(set(self.hosts)) != len(self.hosts) or not all("." in h and _valid_host(h) for h in self.hosts):
-            raise ValueError("Name each website once, such as example.com")
+        for name in ("hosts", "sign_ins"):
+            value = [host.rstrip(".") for host in getattr(self, name)]
+            if len(set(value)) != len(value) or not all("." in host and _valid_host(host) for host in value):
+                raise ValueError("Name each website once, such as example.com")
+            setattr(self, name, value)
+        if not all(any(inside(host, [site]) or inside(site, [host]) for host in self.hosts) for site in self.sign_ins):
+            raise ValueError("A sign-in must belong to one of the websites of this job")
         return self
+
+    @model_serializer(mode="wrap")
+    def without_unused(self, handler):
+        """Plans approved before these fields existed must keep their digest."""
+        return {name: value for name, value in handler(self).items() if name != "sign_ins" or value}
 
 
 class Request(Grant):
@@ -73,6 +84,7 @@ class Step(Input):
     value: str | None = Field(default=None, max_length=2000)
     amount: int | None = Field(default=None, ge=-2000, le=2000)
     expect: Short | None = None
+    sign_in: Host | None = None  # Set by the system from the approved plan, never by the employee.
 
     @model_validator(mode="after")
     def fields_of_this_step(self):
@@ -81,6 +93,8 @@ class Step(Input):
         given = {name for name in ("url", "target", "value", "amount", "expect") if getattr(self, name) is not None}
         if given - {"expect"} != needed - {"expect"} or needed - given:
             raise ValueError(f"A {self.do} step has exactly: " + ", ".join(sorted(needed)) + "; expect is always allowed")
+        if self.sign_in and self.do != "open":
+            raise ValueError("Only an open step can use a sign-in")
         action, parameters = self.command(_SESSION)
         validate_parameters(action, parameters)
         if self.do == "fill" and _SENSITIVE_TEXT.search(self.target):
@@ -88,7 +102,7 @@ class Step(Input):
         return self
 
     def command(self, session):
-        fields = {"open": {"url": self.url}, "click": {"selector": self.target}, "submit": {"selector": self.target},
+        fields = {"open": {"url": self.url, **({"sign_in": self.sign_in} if self.sign_in else {})}, "click": {"selector": self.target}, "submit": {"selector": self.target},
                   "fill": {"selector": self.target, "value": self.value},
                   "select": {"selector": self.target, "value": self.value},
                   "scroll": {"delta_y": self.amount}, "read": {"mode": "structured"}}[self.do]
@@ -138,7 +152,8 @@ def describe(step):
         target = {"label": "the field labelled", "placeholder": "the field with the hint"}.get(
             kind, "the text") + f" “{name}”"
     return {
-        "open": lambda: f"Open {step['url']}",
+        "open": lambda: f"Open {step['url']}" + (
+            f", signed in with your saved sign-in for {step['sign_in']}" if step.get("sign_in") else ""),
         "click": lambda: f"Click {target}",
         "submit": lambda: f"Send the form with {target}",
         "fill": lambda: f"Type “{step['value']}” into {target}",
@@ -179,14 +194,34 @@ def allowed_kinds(conn, owner, grant):
     if missing:
         raise HTTPException(422, "This computer may not open " + ", ".join(missing)
                             + ". Add the website to its browser permission first.")
+    saved = {item["site"] for item in saved_sign_ins(device["capabilities_json"])}
+    missing = [site for site in grant.get("sign_ins", []) if site not in saved]
+    if missing:
+        raise HTTPException(422, "This computer has no saved sign-in for " + ", ".join(missing)
+                            + ". Sign in on it again, as the Devices page explains.")
     return [kind for kind, action in _ACTIONS.items() if CAPABILITIES[action][0] in permissions]
+
+
+def saved_sign_ins(capabilities_json):
+    """Names and expiry dates that the computer reported. What is saved never leaves the computer."""
+    try:
+        value = json.loads(capabilities_json or "{}")
+    except ValueError:
+        return []
+    if (value.get("features") or {}).get("browser_sign_ins") is not True or not isinstance(value.get("sign_ins"), list):
+        return []
+    return [{"site": item["site"], "expires_at": item["expires_at"]} for item in value["sign_ins"][:20]
+            if isinstance(item, dict) and _valid_host(item.get("site")) and type(item.get("expires_at")) is int
+            and item["expires_at"] > time.time()]
 
 
 def computers(conn, owner, connected):
     """Paired computers for the objective form, with the websites they may open."""
     found = []
     for row in conn.execute("""
-        SELECT d.id,d.device_name,p.scope_json FROM devices d LEFT JOIN automation_permissions p
+        SELECT d.id,d.device_name,p.scope_json,c.capabilities_json FROM devices d
+        LEFT JOIN device_capabilities c ON c.owner_id=d.owner_id AND c.device_record_id=d.id
+        LEFT JOIN automation_permissions p
           ON p.owner_id=d.owner_id AND p.device_record_id=d.id AND p.capability='browser.navigate' AND p.enabled=1
             AND (p.expires_at IS NULL OR p.expires_at>unixepoch())
         WHERE d.owner_id=? AND d.status='active' ORDER BY d.device_name,d.id
@@ -200,7 +235,7 @@ def computers(conn, owner, connected):
             except HTTPException as exc:
                 problem = exc.detail
         found.append({"id": row["id"], "name": row["device_name"], "connected": connected(row["id"]),
-                      "hosts": hosts, "problem": problem})
+                      "hosts": hosts, "problem": problem, "sign_ins": saved_sign_ins(row["capabilities_json"])})
     return found
 
 
@@ -440,6 +475,8 @@ class Work:
         }
         lines = [
             "Websites you may use: " + ", ".join(self.grant["hosts"]) + ". Nothing else opens.",
+            *(["Pages on " + ", ".join(self.grant["sign_ins"]) + " open signed in to the customer's own account. "
+               "Look at and change only what the task needs, and never sign out."] if self.grant.get("sign_ins") else []),
             "Return exactly one of these JSON objects:",
         ]
         if not final:
@@ -510,13 +547,20 @@ class Work:
         for number, step in enumerate(reply.steps, 1):
             if step.do not in kinds:
                 return None, f"Step {number}: the customer does not allow {step.do} steps on this computer."
+            if step.sign_in:
+                return None, f"Step {number}: sign_in is not a field that you can use."
             if step.do == "open":
                 has_window = True
                 if not inside(_host(step.url), self.grant["hosts"]):
                     return None, f"Step {number}: this website is not part of the plan."
+                step.sign_in = self.sign_in_for(step.url)
             elif not has_window:
                 return None, f"Step {number}: open a page first."
         return reply, None
+
+    def sign_in_for(self, url):
+        """The customer reads this in the step. The most exact website wins."""
+        return max((site for site in self.grant.get("sign_ins", []) if inside(_host(url), [site])), key=len, default=None)
 
     def propose(self, reply):
         steps = [step.model_dump(exclude_none=True) for step in reply.steps]

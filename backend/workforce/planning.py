@@ -527,7 +527,8 @@ def add_computer_task(plan, request, token_budget):
         assigned_to="Computer Agent",
         dependencies=[] if first else [task.key for task in plan.tasks if task.key not in needed][:16],
         priority="high" if first else "medium",
-        computer=computer_work.Grant(device_record_id=request.device_record_id, hosts=request.hosts), review=False,
+        computer=computer_work.Grant.model_validate(request.model_dump(include=set(computer_work.Grant.model_fields))),
+        review=False,
         completion_criteria=["Report only what the pages showed and which steps were really done."],
         # It reads pages and writes a new list of steps after each look.
         estimated_tokens=max(4096, min(20000, room)), estimated_seconds=300, retry_limit=1,

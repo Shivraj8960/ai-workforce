@@ -37,6 +37,10 @@
 .computer-option { border:1px solid #1c2634;border-radius:10px;padding:12px 14px;margin:4px 0 10px; }
 .computer-option summary { cursor:pointer; }
 .computer-option label { display:grid;gap:6px;margin-top:12px; }
+.computer-option fieldset { border:0;padding:0;margin:12px 0 0;min-width:0; }
+.computer-option legend { font-size:13px;padding:0; }
+.computer-option .computer-sign-in { display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px; }
+.computer-option .computer-sign-in input { width:auto;margin:0; }
 .computer-steps { display:grid;gap:10px;margin:12px 0;padding-left:24px;overflow-wrap:anywhere; }
 .computer-steps small { display:block;color:#aebdde;margin-top:2px; }
 .computer-steps .done::marker { color:#7fd6a2; }

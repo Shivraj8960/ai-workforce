@@ -16,6 +16,10 @@ function computerOption() {
             <label>Computer<select data-computer-id></select></label>
             <label>Websites for this job, separated by commas
                 <input data-computer-hosts maxlength="2000" autocomplete="off"></label>
+            <fieldset data-computer-sign-ins hidden><legend>Use your saved sign-in (optional)</legend>
+                <div data-computer-sign-in-list></div>
+                <p class="task-meta">Pages then open in your own account, and what they show goes to your AI provider.
+                    Without this, the Computer Agent starts signed out everywhere.</p></fieldset>
             <label>What should it do there?
                 <textarea data-computer-goal maxlength="2000" rows="2"
                     placeholder="For example: Find the opening hours on the contact page."></textarea></label>
@@ -43,8 +47,13 @@ async function setUpComputerOption(holder, signal) {
         select.innerHTML = '<option value="">Do not use a computer</option>' + ready.map(item =>
             `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}${item.connected ? "" : " (not connected now)"}</option>`).join("");
         select.addEventListener("change", () => {
-            holder.querySelector("[data-computer-hosts]").value =
-                (ready.find(item => item.id === select.value)?.hosts || []).join(", ");
+            const chosen = ready.find(item => item.id === select.value);
+            holder.querySelector("[data-computer-hosts]").value = (chosen?.hosts || []).join(", ");
+            const saved = chosen?.sign_ins || [];
+            holder.querySelector("[data-computer-sign-ins]").hidden = !saved.length;
+            holder.querySelector("[data-computer-sign-in-list]").innerHTML = saved.map(item =>
+                `<label class="computer-sign-in"><input type="checkbox" value="${escapeHtml(item.site)}"> ${escapeHtml(item.site)}
+                    <span class="task-meta">until ${escapeHtml(new Date(item.expires_at * 1000).toLocaleDateString())}</span></label>`).join("");
         });
         holder.querySelector("[data-computer-fields]").hidden = false;
     } catch (error) {
@@ -60,7 +69,8 @@ function readComputerOption(holder) {
     const goal = holder.querySelector("[data-computer-goal]").value.trim();
     if (!goal) throw new Error("Describe what the Computer Agent should do on your computer.");
     if (!hosts.length) throw new Error("Enter at least one website for the Computer Agent.");
-    return { device_record_id: id, hosts, goal, when: holder.querySelector("[data-computer-when]").value };
+    const signIns = [...holder.querySelectorAll("[data-computer-sign-in-list] input:checked")].map(item => item.value);
+    return { device_record_id: id, hosts, goal, sign_ins: signIns, when: holder.querySelector("[data-computer-when]").value };
 }
 
 function renderComputerSteps(item, { stop = false } = {}) {
