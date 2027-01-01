@@ -120,3 +120,9 @@ dialog.plan-builder[open] { display:flex;flex-direction:column;gap:12px; }
     .pb-gap,.pb-gap:last-child { min-height:30px;padding-top:6px; }
     .pb-gap span { width:auto; }
 }
+
+.wf-rating { display:inline-flex;gap:6px; }
+.wf-rating button { min-height:34px;padding:7px 10px;font-size:10px; }
+.wf-rating button[aria-pressed=true] { border-color:var(--accent);color:var(--accent); }
+.wf-score { margin:8px 0;display:flex;flex-wrap:wrap;align-items:center;gap:8px; }
+.wf-score p { margin:0; }

@@ -233,7 +233,8 @@ function renderWorkforce(agentOnly = false) {
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}
                     <a href="#" data-wf-download="${escapeHtml(file.download)}"
-                       data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a></div>`).join("");
+                       data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a>
+                    ${file.accepted ? employeeScores.buttons(file.task_id, file.good) : ""}</div>`).join("");
             const html = `
                 <article class="wf-task" data-wf-workflow="${escapeHtml(id)}">
                     <div class="wf-task-top"><div><h3>Plan review · ${escapeHtml(status)}</h3>
@@ -376,6 +377,7 @@ function renderWorkforce(agentOnly = false) {
                     <div class="wf-agent-head"><span class="wf-avatar">${escapeHtml(agent.name.slice(0, 1))}</span>
                         <div><h3>${escapeHtml(agent.name)}</h3><div class="task-meta">${escapeHtml(agent.specialty.replaceAll("_", " "))} · ${escapeHtml(agent.state)}</div></div>
                         <span class="badge">${agent.available ? "Available" : `${agent.workload} queued`}</span></div>
+                    ${employeeScores.line(agent.name)}
                     <p>${escapeHtml(agent.goal)}</p>
                     <div class="task-meta">${escapeHtml(agent.capabilities.join(" · "))}</div>
                     <div class="wf-metrics"><span>${agent.metrics.calls} calls</span><span>${agent.metrics.successful} completed</span>
@@ -406,6 +408,7 @@ function renderWorkforce(agentOnly = false) {
                         ${task.state === "assigned" && task.approval_status !== "awaiting_approval" ?
                             '<button class="wf-secondary" data-wf-task-action="execute">Run this task</button>' : ""}
                         <button class="wf-secondary" data-wf-messages>View handoffs and history</button>
+                        ${task.state === "completed" ? employeeScores.buttons(task.id, task.good) : ""}
                 </div></article>`).join("") : '<div class="task-meta">No tasks yet. Delegate a task above.</div>';
             await loadAutonomous(true);
             const select = document.getElementById("wfActivityAgent");
@@ -690,6 +693,7 @@ function renderWorkforce(agentOnly = false) {
         } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
     });
     void setUpComputerOption(document.getElementById("wfComputer"), stop.signal);
+    void employeeScores.load();
     display();
     timer = setInterval(() => { if (!current()) { clearInterval(timer); stop.abort(); return; } display(); }, 3000);
 }
@@ -732,6 +736,7 @@ async function renderAgentInterface(name) {
             api("/workforce/history"),
             api("/projects"),
             api(`/knowledge/agents/${encodedName}/memories`),
+            employeeScores.load(),
         ]);
         if (!identity.isConnected) return;
         const profile = snapshot.agents.find(agent => agent.name.toLocaleLowerCase() === name.toLocaleLowerCase());
@@ -746,6 +751,7 @@ async function renderAgentInterface(name) {
                 <span>${profile.metrics.calls} provider calls</span><span>${profile.metrics.successful} completed</span>
                 <span>${profile.metrics.input_tokens + profile.metrics.output_tokens} tokens</span>
                 <span>${profile.metrics.avg_ms} ms avg.</span></div>
+            ${employeeScores.line(profile.name, true)}
             <div class="wf-agent-info wf-gap">
                 <div><h3>Specialization</h3><p>${escapeHtml(profile.specialty.replaceAll("_", " "))}</p></div>
                 <div><h3>Role</h3><p>${escapeHtml(profile.role)}</p></div>
@@ -779,6 +785,7 @@ async function renderAgentInterface(name) {
                         ? '<button class="wf-secondary danger" data-agent-task-action="cancel">Cancel</button>' : ""}
                     ${task.approval_status === "awaiting_approval"
                         ? '<span class="task-meta">Waiting for approval</span>' : ""}
+                    ${task.state === "completed" ? employeeScores.buttons(task.id, task.good) : ""}
                 </div>
             </div>`).join("") : '<div class="task-meta">No work is currently assigned to this specialist.</div>';
         const calls = (activity.calls || []).slice(0, 6).map(item => `

@@ -19,6 +19,7 @@ REVISIONS = (
     "021_ai_spending.sql", "022_work_updates.sql",
     "023_two_step_sign_in.sql", "024_team_shares.sql",
     "025_legal_acceptances.sql", "026_support.sql",
+    "027_task_ratings.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -73,6 +74,7 @@ OWNED_TABLES = {
     24: ("team_shares",),
     25: ("legal_acceptances",),
     26: ("support_requests", "support_messages"),
+    27: ("task_ratings",),
 }
 # Accounting records outlive a deleted account, without its name or address. The ledgers cannot
 # be changed or shortened by anyone, and payment providers may still report a late refund.

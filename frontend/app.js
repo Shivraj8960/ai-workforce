@@ -2402,7 +2402,8 @@ async function renderDeliverables() {
                 <div class="task-meta">${escapeHtml(deliverable.created_at)} · ${escapeHtml(workflow.id)}</div></div>
                 <div class="wf-buttons"><button type="button" data-deliverable-preview="${escapeHtml(deliverable.download)}"
                     data-deliverable-name="${escapeHtml(deliverable.name || deliverable.format)}"
-                    data-deliverable-type="${escapeHtml(deliverable.content_type || "")}">Preview / download</button></div>
+                    data-deliverable-type="${escapeHtml(deliverable.content_type || "")}">Preview / download</button>
+                    ${deliverable.accepted ? employeeScores.buttons(deliverable.task_id, deliverable.good) : ""}</div>
             </article>`).join("") : '<p class="task-meta">No deliverables have been published by your workflows yet.</p>';
     } catch (error) {
         if (!signal.aborted) holder.textContent = error.message || "Deliverables are unavailable.";

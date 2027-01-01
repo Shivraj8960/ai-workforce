@@ -475,8 +475,9 @@ class Workforce(Owned):
     def snapshot(self):
         rows = self.conn.execute("""
             SELECT id,title,project_id,assigned_to,state,phase,progress,dependencies,
-                effective_approval AS approval_status,review,tool,started_at
-            FROM workflow_tasks WHERE owner_id=? ORDER BY queue_position
+                effective_approval AS approval_status,review,tool,started_at,
+                (SELECT good FROM task_ratings r WHERE r.owner_id=w.owner_id AND r.task_id=w.id) AS good
+            FROM workflow_tasks w WHERE owner_id=? ORDER BY queue_position
         """, (self.owner_id,))
         tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
         agents = self.profiles()

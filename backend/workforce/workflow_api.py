@@ -291,7 +291,8 @@ def router(repository, current_customer, database):
             Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             rows = workforce.conn.execute("""
                 SELECT d.id,d.task_id,d.agent,d.format,d.content_type,d.size,d.sha256,
-                    d.criteria_json,d.qa_json,d.accepted,d.created_at,d.file_id,f.name
+                    d.criteria_json,d.qa_json,d.accepted,d.created_at,d.file_id,f.name,
+                    (SELECT good FROM task_ratings r WHERE r.owner_id=d.owner_id AND r.task_id=d.task_id) AS good
                 FROM workflow_deliverables d JOIN customer_files f
                   ON f.owner_id=d.owner_id AND f.id=d.file_id
                 WHERE d.owner_id=? AND d.workflow_id=?

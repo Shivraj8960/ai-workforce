@@ -43,6 +43,9 @@
   Every answer has a reference, which customers see when something fails on the server.
 - Errors that were hidden so far are recorded. Platform administrators see them under Account,
   and `NEX_ALERT_EMAIL` gets an email about new ones.
+- **Scores for AI employees**: customers rate finished work as good or not good. Each employee gets a
+  score from these ratings, finished work, and work that the Reviewer accepted the first time.
+  There is no score before five jobs in 90 days, and outages do not count against an employee.
 - **Plan builder**: customers can change a plan before they approve it by dragging steps, employees
   and connections, with the mouse, a finger or the keyboard. The server checks every saved plan as
   before, and it still needs approval. A plan that changed in another window is not overwritten.
@@ -77,7 +80,8 @@
   every confirmed address when a mail server is configured.
 - Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion), 21
   (AI spending), 22 (emails about work), 23 (two-step sign-in), 24 (team
-  sharing), 25 (accepted terms) and 26 (requests for help). They need the documented offline migration.
+  sharing), 25 (accepted terms), 26 (requests for help) and
+  27 (ratings). They need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.

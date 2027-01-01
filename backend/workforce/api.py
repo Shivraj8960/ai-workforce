@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from accounts import Input
 from database.tasks import Tasks
+from . import scores
 from .store import Workforce
 from .workflow_api import router as workflow_router
 
@@ -52,6 +53,10 @@ class Agent(Settings):
 
 class Assignment(Input):
     assigned_to: Name | None = None
+
+
+class Rating(Input):
+    good: bool | None
 
 
 class Job(Assignment):
@@ -184,6 +189,17 @@ def router(repository, current_customer, database):
                 WHERE owner_id=? AND task_id=? ORDER BY id DESC LIMIT 100
             """, (workforce.owner_id, task.id))
             return {"task": task, "arguments": args, "messages": [dict(r) for r in rows][::-1]}
+
+    @api.get("/workforce/scores")
+    def employee_scores(customer=current):
+        with repository(Workforce, customer) as workforce:
+            return scores.overview(workforce.conn, workforce.owner_id)
+
+    @api.post("/tasks/{task_id}/rating")
+    def rate(task_id: str, body: Rating, customer=current):
+        with repository(Workforce, customer, write=True) as workforce:
+            scores.rate(workforce.conn, workforce.owner_id, task_id, body.good)
+            return {"task_id": task_id, "good": body.good}
 
     @api.post("/tasks/{task_id}/{action}")
     def control(task_id: str, action: Literal["pause", "resume", "cancel"], customer=current):

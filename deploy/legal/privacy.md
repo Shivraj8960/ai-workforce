@@ -18,7 +18,7 @@ can do about it.
 | Email address, and your password in a form that cannot be read back | To sign you in and to reach you about your account |
 | Secret of your authenticator app (encrypted) and recovery codes (not readable) | For two-step sign-in, if you turn it on |
 | Times of your sign-ins and security events, such as a wrong password | To protect your account |
-| Your projects, requests, plans, files, notes, memories and finished work | To do the work you ask for |
+| Your projects, requests, plans, files, notes, memories, finished work and your ratings of it | To do the work you ask for |
 | Which AI model did which work, its size and estimated cost | To show your usage and to keep spending limits |
 | Connected apps: address, sign-in (encrypted), permissions, and each request that needs your approval | To work in the apps you connect |
 | Your computers, if you pair any: name, system, permissions, approved steps and their results | To carry out the steps you approve |
