@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import platform
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ APP_ALLOWLIST = {
 }
 MAX_RESULT_BYTES = 48 * 1024
 MAX_COMMAND_SECONDS = 30
+logger = logging.getLogger("nex.local_agent")
 
 
 class CommandExecutor:
@@ -164,8 +166,8 @@ def local_capabilities(execution_enabled=False):
             from playwright.sync_api import sync_playwright
             with sync_playwright() as runtime:
                 browser_installed = Path(runtime.chromium.executable_path).is_file()
-        except Exception:
-            browser_installed = False
+        except Exception as exc:
+            logger.warning("The browser could not be looked up: %s", type(exc).__name__)
     return {
         "features": {
             "application_launch": bool(execution_enabled and is_linux and any(

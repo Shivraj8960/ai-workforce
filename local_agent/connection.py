@@ -109,7 +109,9 @@ class AgentConnection:
             sign_ins = []
             try:
                 from .executor import local_capabilities
-                local = local_capabilities(getattr(self.config, "execution_enabled", False))
+                # In a thread of its own: looking for the browser does not work inside a running event loop.
+                local = await asyncio.to_thread(
+                    local_capabilities, getattr(self.config, "execution_enabled", False))
                 capabilities["features"].update(local["features"])
                 capabilities["features"]["execution_enabled"] = local["execution_enabled"]
                 capabilities["display_server"] = local["display_server"]
@@ -120,8 +122,8 @@ class AgentConnection:
                 capabilities["browser_profile"] = local["browser_profile"]
                 if local["features"]["browser_sign_ins"] and (store := self._sign_ins()):
                     sign_ins = capabilities["sign_ins"] = store.list()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("The features of this computer could not be read: %s", type(exc).__name__)
 
             await self._send(websocket, {
                 "type": "agent_hello",
