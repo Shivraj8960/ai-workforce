@@ -93,10 +93,10 @@ def test_model_planner_sees_specialties_and_tools(team, monkeypatch):  # noqa: F
     team("/workflows/analyze", {"objective": "Build a website for a bakery"}, status=201)
     listed = json.loads(next(line for line in prompts[0].splitlines() if line.startswith("Available agents: "))[18:])
     assert listed["QA Engineer"] == {"specialty": "qa", "tools": []}
-    assert listed["Developer"]["tools"] == ["calculate"]
+    assert listed["Developer"]["tools"] == ["calculate", "ask_colleague"]
 
 
 def test_planner_without_a_roster_still_works():
     analysis = planning.analyze_objective("Write a market report")
     assert planning.build_plan("Write a market report", analysis, ["Writer"]).tasks[-1].assigned_to == "Writer"
-    assert set(agent_tools.TOOLS) == {"web_search", "open_page", "calculate", "statistics", "read_attachment"}
+    assert set(agent_tools.TOOLS) == {"web_search", "open_page", "calculate", "statistics", "read_attachment", "ask_colleague"}

@@ -233,8 +233,15 @@ def router(repository, current_customer):
 
     @api.post("/workflows/{workflow_id}/replan")
     def replan(workflow_id: str, customer=current):
+        with repository(Workforce, customer) as workforce:
+            workflows = Workflows(workforce.conn, workforce.owner_id)
+            plan = planning.Plan.model_validate(workflows.replannable(workflow_id)["plan"])
+            failures = workflows.failures(workflow_id)
+            roster = agent_tools.roster(workforce.conn, workforce.owner_id)
+        # A model may propose how to split the failed tasks. It is called outside the transaction.
+        suggestions = planning.suggest_steps(plan, failures, roster)
         with repository(Workforce, customer, write=True) as workforce:
-            return {"workflow": Workflows(workforce.conn, workforce.owner_id).request_replan(workflow_id)}
+            return {"workflow": Workflows(workforce.conn, workforce.owner_id).request_replan(workflow_id, suggestions)}
 
     @api.post("/workflows/{workflow_id}/{action}")
     def control(workflow_id: str, action: Literal["pause", "resume", "cancel"], customer=current):

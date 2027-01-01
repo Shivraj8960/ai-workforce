@@ -162,6 +162,20 @@ pinned public-address checks as source validation, with a 20 second and 1 MiB
 limit. Addresses that were opened are marked accessible in
 `source_validation`; the claims on them are never marked verified.
 
+`ask_colleague` runs one model call as another employee of the workspace, inside
+the token budget, tool budget and deadline of the task that asked. The colleague
+has no tools and cannot delegate further. If its provider is external, external
+sharing must be allowed.
+
+A replan keeps completed tasks. A failed task that was too large for one attempt
+(time, output or tool limit, or repeated corrections) gets a preparatory task,
+and its own estimate is divided between both. The failure reason is added to the
+retried task. Customers may edit the replan and add tasks without typed tools or
+files, using only tools the plan already grants; existing tasks cannot be
+removed. Approval shares the remaining token and cost budget between unfinished
+tasks. With `NEX_AI_PLAN_WITH_PROVIDER=true`, the planner model may propose one
+to three steps, which pass the same checks or are ignored.
+
 Files attached to a request may be UTF-8 text, PDF or Word (`.docx`), up to
 10 MiB each. Every task of that workflow may use `read_attachment`, which reads
 a file in parts or lists the places of given words. It reaches only the attached

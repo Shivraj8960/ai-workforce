@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A replan now changes the plan. A task that timed out, was cut off or kept
+  asking for tools gets a preparatory step and is retried with the reason.
+  Customers may add reading and thinking tasks to a replan, and an enabled model
+  planner may propose the steps. Everything still needs a new approval.
+- A replan shares only the tokens and cost that are left, and is refused when
+  the budget is used up.
+- Project Manager, Developer, Marketer and Sales can give a small subtask to a
+  colleague with `ask_colleague`. It is paid from their own task's budget.
 - Requests accept PDF and Word (.docx) attachments, and files may be up to
   10 MiB. Scanned, password-protected and damaged files are refused with the
   reason before a plan is made. Documents are read in a separate process with

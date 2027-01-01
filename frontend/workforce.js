@@ -195,6 +195,8 @@ function renderWorkforce(agentOnly = false) {
                         <p>${escapeHtml(task.assigned_to)} · ${escapeHtml(task.key)} · ${task.estimated_tokens} estimated tokens</p>
                         <p>${task.dependencies?.length ? `Depends on ${task.dependencies.map(escapeHtml).join(", ")}` : "Ready to begin"}
                             ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p>
+                        ${task.description?.includes("\n\nThe previous attempt failed: ") ? `<p>Previous attempt: ${
+                            escapeHtml(task.description.split("\n\nThe previous attempt failed: ").pop())}</p>` : ""}
                         ${task.allowed_tools?.length ? `<p>May use on its own, read only: ${
                             task.allowed_tools.map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `

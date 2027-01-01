@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 from fastapi import HTTPException
 
+from agent_executor import strip_handoff
 from database import identity
 from database.repositories import Conflict, Customers
 from database.tasks import Tasks
@@ -196,12 +197,14 @@ class Execution:
                     except Exception:
                         return {"status": "failed", "result": "Tool failed or unavailable."}
                     return {"status": "completed", "provider": "tool:" + tool, "result": result}
-                if review and not self.work.external_context_allowed:
+                # A colleague's provider may differ from the one that was cleared for this task.
+                if ((review or agent["name"] != self.work.profile["name"])
+                        and not self.work.external_context_allowed):
                     from knowledge import _llm_is_local
                     if not _llm_is_local(agent):
                         return {
                             "status": "failed",
-                            "result": "External review was blocked because private-context sharing is not authorized.",
+                            "result": "An external AI provider was blocked because private-context sharing is not authorized.",
                             "failure_analysis": {"failure_type": "external_context_not_authorized"},
                         }
                 return self.invoke(agent["name"], self.task.title, description, context, {
@@ -452,7 +455,8 @@ class Execution:
         if problem:
             return {"status": "failed", "result": "Deliverable did not pass format QA. " + problem,
                     "failure_analysis": {"failure_type": "deliverable_qa"}}
-        return {"status": "failed", "result": "Review correction limit reached."}
+        return {"status": "failed", "result": "Review correction limit reached.",
+                "failure_analysis": {"failure_type": "review_limit"}}
 
     def draft(self, author, description, context):
         """Let the author use its granted tools until it gives a final answer."""
@@ -547,7 +551,8 @@ class Execution:
                 except agent_tools.ToolError as exc:
                     return {"status": "failed", "result": str(exc)}
 
-            answer = self.bounded(run, stop, deadline, [0])
+            # A subtask is a model call, which does its own budgeting, waiting and retries.
+            answer = self.delegate(args) if name == "ask_colleague" else self.bounded(run, stop, deadline, [0])
             result = answer["result"]
             if answer["status"] == "completed":
                 outcome = "completed"
@@ -560,6 +565,29 @@ class Execution:
                 **({} if outcome == "completed" else {"reason": result[:300]}),
             }, self.task.id)
         return {"tool": name, "input": args, "outcome": outcome, "result": result}
+
+    def delegate(self, args):
+        """Run a subtask by another employee inside this task's budget and deadline."""
+        author = self.work.profile["name"]
+        with self.current() as repo:
+            names = [row[0] for row in repo.conn.execute("""
+                SELECT name FROM agents WHERE owner_id=? AND paused=0 AND name<>? AND specialty<>'reviewer'
+                ORDER BY name
+            """, (self.owner, author))]
+            if args["agent"] not in names:
+                raise agent_tools.ToolError("No such available employee. Choose one of: " + ", ".join(names))
+            colleague = repo.agent(args["agent"])
+            repo.message(self.task.id, author, colleague["name"], "assignment", args["task"], self.claim.run_id)
+        answer = self.call(
+            {**colleague, "instructions": colleague["instructions"] + "\nA colleague needs this subtask for a larger "
+             "task. Answer it completely and briefly. You have no tools. Say what you could not check."},
+            args["task"], "",
+        )
+        if answer["status"] == "completed":
+            answer["result"] = (strip_handoff(answer["result"]).strip() or "No answer.")[:agent_tools.RESULT_CHARS]
+            with self.current() as repo:
+                repo.message(self.task.id, colleague["name"], author, "result", answer["result"], self.claim.run_id)
+        return answer
 
     def package(self, output, sources):
         """Build accepted files under the task deadline, outside any transaction."""

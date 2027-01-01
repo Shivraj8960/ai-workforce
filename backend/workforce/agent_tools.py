@@ -47,6 +47,11 @@ class Attachment(Input):
     find: str = Field(default="", max_length=100)
 
 
+class Delegation(Input):
+    agent: str = Field(min_length=1, max_length=100)
+    task: str = Field(min_length=1, max_length=4000)
+
+
 class Calculation(Input):
     expression: str = Field(min_length=1, max_length=1024)
 
@@ -77,6 +82,10 @@ TOOLS = {
                      "project_manager", "marketer", "sales"), False,
         'reads a file the customer attached, in parts. Input: {"name": "exact file name", "part": 1}. '
         'Add "find": "words" to list the places of these words in a long file instead.'),
+    "ask_colleague": AgentTool(
+        Delegation, ("project_manager", "developer", "marketer", "sales"), False,
+        'gives a small writing or thinking subtask to another employee, paid from your own token budget. '
+        'Input: {"agent": "exact employee name", "task": "complete instructions with all needed facts"}.'),
     "statistics": AgentTool(
         tools.Numbers, ("analyst", "marketer"), False,
         'count, minimum, maximum, mean and median. Input: {"values": [3, 5, 8]}.'),
