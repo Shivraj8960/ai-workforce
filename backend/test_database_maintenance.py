@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 16
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -559,3 +559,25 @@ def test_revision15_raises_the_file_limit_and_keeps_linked_files(tmp_path, monke
     for value in ("zeroblob(10485761)", "'text'"):
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"), Database(upgraded).transaction() as conn:
             conn.execute(f"UPDATE customer_files SET content={value}")
+
+
+def test_revision16_adds_connected_apps_and_keeps_everything_else(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v15.db", tmp_path / "v15.snapshot"
+    with monkeypatch.context() as v15:
+        v15.setattr(schema, "REVISIONS", schema.REVISIONS[:15])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            Customers(conn).create("a", "a@test.invalid", "unused")
+            conn.execute("INSERT INTO customer_files(id,owner_id,name,content) VALUES ('f','a','f.txt',?)", (b"kept",))
+            old = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+    backup(source, snapshot)
+    upgraded = tmp_path / "v16.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        new = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+        assert old.items() <= new.items()
+        assert {"app_connections", "app_tools", "app_sign_ins", "app_actions"} <= set(new)
+        assert conn.execute("SELECT content FROM customer_files").fetchone()[0] == b"kept"
+        conn.execute("""INSERT INTO app_connections(id,owner_id,name,host,auth,key_version,ciphertext)
+            VALUES (?,'a','crm','crm.example.com','none',1,zeroblob(40))""", ("CON-" + "0" * 32,))
+        schema.verify_integrity(conn)

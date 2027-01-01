@@ -57,9 +57,9 @@ def _decode_key(value):
     return key
 
 
-def encrypt(owner_id, provider, secret):
+def encrypt(owner_id, provider, secret, *, limit=8192):
     if (not isinstance(owner_id, str) or not owner_id or not isinstance(provider, str)
-            or not provider or not isinstance(secret, str) or not 16 <= len(secret) <= 8192
+            or not provider or not isinstance(secret, str) or not 16 <= len(secret) <= limit
             or not secret.isascii() or any(character.isspace() for character in secret)):
         raise CredentialStorageError("invalid_credential")
     AESGCM, keys, version = _keyring()
@@ -72,10 +72,10 @@ def encrypt(owner_id, provider, secret):
     return version, nonce + encrypted
 
 
-def decrypt(owner_id, provider, version, ciphertext):
+def decrypt(owner_id, provider, version, ciphertext, *, limit=8192):
     if (not isinstance(owner_id, str) or not owner_id or not isinstance(provider, str)
             or type(version) is not int or not isinstance(ciphertext, (bytes, bytearray))
-            or not 29 <= len(ciphertext) <= 8192):
+            or not 29 <= len(ciphertext) <= limit):
         raise CredentialStorageError("credential_unavailable")
     AESGCM, keys, _active = _keyring()
     key = keys.get(version)

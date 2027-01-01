@@ -205,8 +205,12 @@ function renderWorkforce(agentOnly = false) {
                             ${task.tool ? ` · authorized tool: ${escapeHtml(task.tool)}` : ""}</p>
                         ${task.description?.includes("\n\nThe previous attempt failed: ") ? `<p>Previous attempt: ${
                             escapeHtml(task.description.split("\n\nThe previous attempt failed: ").pop())}</p>` : ""}
-                        ${task.allowed_tools?.length ? `<p>May use on its own, read only: ${
-                            task.allowed_tools.map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}</div></div>`).join("");
+                        ${task.allowed_tools?.some(name => !name.startsWith("app:")) ? `<p>May use on its own, read only: ${
+                            task.allowed_tools.filter(name => !name.startsWith("app:"))
+                                .map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}
+                        ${task.allowed_tools?.some(name => name.startsWith("app:")) ? `<p>May use your connected apps, with the permissions you set: ${
+                            task.allowed_tools.filter(name => name.startsWith("app:"))
+                                .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added connected apps (`NEX_APP_CONNECTIONS`, off by default) through the Model
+  Context Protocol, with entries for Gmail, Google Calendar, Sheets, Drive, Docs
+  and GitHub. Customers sign in with the browser or a token and decide for each
+  tool whether employees may use it. Every other change waits in the approval
+  center with its exact content and is sent once.
+- Added SQLite schema revision 16 for connected apps. It needs the documented
+  offline migration.
 - Added an optional, isolated code runner (`NEX_CODE_RUNNER`, off by default).
   Tests in ZIP projects run in a container without network before delivery,
   failures return to the Developer, and the file list shows the outcome.

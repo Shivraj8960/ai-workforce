@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 15 was rehearsed against temporary synthetic databases only;
+Schema revision 16 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -173,6 +173,22 @@ the author with their output, and a project whose tests still fail is not
 delivered. Each ZIP records whether its tests passed, were missing or could not
 run, for example because they need a package the sandbox lacks. Analyst, Developer
 and QA may also use the `run_code` tool for short scripts.
+
+With `NEX_APP_CONNECTIONS=enabled`, a customer can connect business apps that
+offer the Model Context Protocol over https (revision 2026-07-28, or the older
+revisions with a handshake). `app_connections` stores the address and every
+credential only as ciphertext bound to the customer and the connection, with the
+key described under AI credentials; the API never returns them. Requests go to
+the checked public address, on port 443, without following redirects.
+
+Each tool starts as `off`. The customer sets it to `read` (runs during a task) or
+`approve`. What an app says about its own tools is shown, but never grants
+anything, and a tool whose definition changed is switched off again. An employee
+reaches an app only if the approved plan grants `app:<name>` to the task. A call
+to an `approve` tool is not sent: `app_actions` records the exact request, which
+a trigger keeps unchanged. Approving it in the approval center sends that request
+once. Requests expire after seven days. If the connection breaks after sending,
+the outcome is recorded as unknown and nothing is repeated.
 
 A replan keeps completed tasks. A failed task that was too large for one attempt
 (time, output or tool limit, or repeated corrections) gets a preparatory task,

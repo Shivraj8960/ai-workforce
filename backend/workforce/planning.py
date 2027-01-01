@@ -14,7 +14,7 @@ from pydantic import Field, StringConstraints, model_validator
 from accounts import Input
 from source_validator import extract_urls
 
-from . import agent_tools, tools
+from . import agent_tools, connections, tools
 from .artifacts import unfence
 
 
@@ -85,8 +85,9 @@ class PlanTask(Input):
     priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     tool: str | None = Field(default=None, min_length=1, max_length=40)
     arguments: dict = Field(default_factory=dict)
-    # Read-only tools the agent may call for itself. Approving the plan grants them.
-    allowed_tools: list[str] = Field(default_factory=list, max_length=8)
+    # Tools the agent may call for itself. Approving the plan grants them. They only read;
+    # a change in a connected app (app:<name>) is written down for a separate approval.
+    allowed_tools: list[str] = Field(default_factory=list, max_length=12)
     review: bool = True
     completion_criteria: list[BoundedText] = Field(min_length=1, max_length=12)
     deliverables: list[Deliverable] = Field(default_factory=list, max_length=8)
@@ -233,7 +234,10 @@ def _default_grants(objective, agent, roster):
     names = (roster or {}).get(agent, {}).get("tools", [])
     if "web_search" not in names and not extract_urls(objective):
         names = [name for name in names if name != "open_page"]
-    return list(names)
+    # An app holds private data, so it is only planned in when the customer names it.
+    words = " " + " ".join(re.findall(r"[a-z0-9]+", objective.casefold())) + " "
+    return [name for name in names if not connections.grant(name)
+            or f" {connections.grant(name).replace('-', ' ')} " in words][:11]
 
 
 def build_plan(objective, analysis, agent_names, roster=None):
@@ -288,7 +292,7 @@ def build_plan(objective, analysis, agent_names, roster=None):
         } for fmt in files]
         allowed_tools = _default_grants(objective, agent, roster)
         estimate = min(200000, max(2048, analysis["estimated_tokens"] // len(specs)))
-        if any(agent_tools.TOOLS[name].web for name in allowed_tools):
+        if any(agent_tools.lookup(name).web or connections.grant(name) for name in allowed_tools):
             # Reading pages costs input tokens on every later turn.
             estimate = min(200000, estimate * 2)
         tasks.append({
@@ -363,7 +367,10 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
         "Priorities: low,medium,high,urgent. retry_limit is at most 3. The estimated_tokens "
         f"of all tasks together stay at or below {token_budget}. allowed_tools lists the "
         "read-only tools an agent may use for itself during a task; choose only from that "
-        "agent's own list below, only where the task needs them, else []. Choose each agent "
+        "agent's own list below, only where the task needs them, else []. A name such as "
+        "app:crm is an app the customer connected; list it only when the objective needs that "
+        "app. Only a task that no other task depends on can ask for changes in an app, and each "
+        "change waits for a separate customer approval. Choose each agent "
         "by specialty: developers write code, websites and zip projects.\n"
         f"Available agents: {json.dumps(agents, ensure_ascii=False)}\n"
         f"Deterministic analysis: {json.dumps(analysis, ensure_ascii=False)}\n"
@@ -405,7 +412,7 @@ class Step(Input):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     description: str = Field(min_length=1, max_length=4000)
     assigned_to: str = Field(min_length=1, max_length=100)
-    allowed_tools: list[str] = Field(default_factory=list, max_length=8)
+    allowed_tools: list[str] = Field(default_factory=list, max_length=12)
 
 
 class Steps(Input):
@@ -551,6 +558,7 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
         if not re.fullmatch(r"[\w -]{1,120}\." + re.escape(deliverable.format), deliverable.name):
             raise HTTPException(422, "Unsafe deliverable filename")
     external_allowed = agent_tools.external_allowed(conn, owner)
+    apps = connections.Connections(conn, owner).usable()
     for task in plan.tasks:
         specialty = agents.get(task.assigned_to.casefold())
         if specialty is None:
@@ -559,9 +567,12 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
             if len(task.allowed_tools) != len(set(task.allowed_tools)):
                 raise HTTPException(422, "Agent tools must be unique")
             for name in task.allowed_tools:
-                if name not in agent_tools.TOOLS or specialty not in agent_tools.TOOLS[name].specialists:
+                tool = agent_tools.lookup(name)
+                if not tool or specialty not in tool.specialists:
                     raise HTTPException(403, "Plan contains an unauthorized tool")
                 reason = agent_tools.unavailable(name, external_allowed)
+                if not reason and connections.grant(name) and connections.grant(name) not in apps:
+                    reason = "This app is not connected, or none of its tools are switched on."
                 if reason:
                     raise HTTPException(422, f"{reason} Remove {name} from the plan or change the setting.")
         if task.tool:

@@ -16,7 +16,7 @@ import accounts
 from accounts import Input
 from billing import consume_entitlement
 from database import identity
-from . import agent_tools, planning
+from . import agent_tools, connections, planning
 import providers
 from .attachments import AttachmentError, text_of
 from .store import Workforce
@@ -67,7 +67,7 @@ def _add_attachment_tasks(plan, attachments, agent_names):
         task.model_copy(update={
             "dependencies": task.dependencies or attachment_keys,
             "allowed_tools": task.allowed_tools if task.tool or "read_attachment" in task.allowed_tools
-            else [*task.allowed_tools, "read_attachment"],
+            else [*task.allowed_tools[:11], "read_attachment"],
         })
         for task in plan.tasks
     ]
@@ -375,6 +375,8 @@ def router(repository, current_customer):
                 ORDER BY rowid DESC LIMIT 50
             """, (workforce.owner_id,))
             result = [dict(r, kind="plan") for r in plans]
+            result += [{**item, "kind": "app", "title": f"{item['agent']} wants to use {item['app']}"} for item in connections.Actions(
+                workforce.conn, workforce.owner_id).list(waiting=True)]
             for row in tasks:
                 item = dict(row, kind="tool")
                 item["arguments"] = json.loads(item["arguments"])

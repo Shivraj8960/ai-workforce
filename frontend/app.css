@@ -797,6 +797,13 @@ label { color: var(--text-soft); }
 }
 .model-cache-option input { margin-top: 3px; accent-color: var(--accent); }
 .model-policy-form button,.model-credential-form button { min-height: 37px; }
+.connection-tools > summary { cursor: pointer; margin: 8px 0; color: var(--text-soft); font-size: 11px; }
+.connection-tool { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 14px; padding: 9px 0; border-top: 1px solid var(--line-strong); font-size: 11px; overflow-wrap: anywhere; }
+.connection-tool > div { flex: 1 1 260px; min-width: 0; }
+.connection-tool .task-meta { display: block; }
+.connection-tool select { min-height: 34px; border: 1px solid var(--line-strong); border-radius: 9px; padding: 6px 9px; background: #0b131d; color: var(--text); font-size: 11px; }
+#appWorkspace { display: grid; gap: 16px; }
+#appMessage a { color: var(--accent); font-weight: 600; }
 .model-message { display: block; min-height: 1.25em; color: var(--text-muted); font-size: 10px; overflow-wrap: anywhere; }
 .model-agent-card { margin: 12px 0; border: 1px solid var(--line); border-radius: 16px; padding: 18px; background: var(--surface); }
 .model-agent-list { display: grid; gap: 8px; }

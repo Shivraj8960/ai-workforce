@@ -82,7 +82,8 @@ function renderCommandApprovals(approvals) {
                 <div class="task-meta">${escapeHtml(plan ? item.status : item.tool || "Typed tool request")}
                     · ${escapeHtml(plan ? item.updated_at : item.project_id || "Waiting for your review")}</div>
                 <button type="button" class="agent-open" data-approval-open="${escapeHtml(item.id)}"
-                    data-approval-kind="${plan ? "plan" : "tool"}">${plan ? "Review plan" : "Open task"} →</button>
+                    data-approval-kind="${plan ? "plan" : item.kind === "app" ? "app" : "tool"}">${
+                        plan ? "Review plan" : item.kind === "app" ? "Review request" : "Open task"} →</button>
             </div>`;
         }).join("")
         : '<div class="task-meta">Nothing is waiting for approval. Draft plans and sensitive actions remain paused until you review them.</div>';
@@ -307,7 +308,8 @@ function setupWorkspaceChrome() {
                 key: `approval:${item.kind}:${item.id}:${item.status || item.approval_status || ""}`,
                 id: item.id,
                 view: item.kind === "plan" ? "Workforce" : "Approvals",
-                title: item.kind === "plan" ? "Workflow plan needs review" : "A tool action needs your approval",
+                title: item.kind === "plan" ? "Workflow plan needs review"
+                    : item.kind === "app" ? "A change in a connected app needs your approval" : "A tool action needs your approval",
                 detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.tool || "typed action"}`,
                 when: item.updated_at || "Approval pending",
             }));
@@ -708,6 +710,10 @@ function formatExecutionResult(value) {
                 approvals.addEventListener("click", event => {
                     const button = event.target.closest("[data-approval-open]");
                     if (!button) return;
+                    if (button.dataset.approvalKind === "app") {
+                        openNavigation("Approvals");
+                        return;
+                    }
                     if (button.dataset.approvalKind === "plan") {
                         window.nexOpenWorkflowId = button.dataset.approvalOpen;
                     } else {
@@ -737,6 +743,8 @@ function formatExecutionResult(value) {
                     renderAgents();
                 } else if (item.textContent.trim() === "AI Models") {
                     renderModels();
+                } else if (item.textContent.trim() === "Connected apps") {
+                    renderConnections();
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
@@ -2158,6 +2166,7 @@ async function renderApprovals() {
         <section class="card"><div class="card-header"><div><h2>Items requiring your attention</h2>
             <span class="task-meta">Approving an item authorizes only the server-recorded request shown below.</span></div>
             <button class="wf-secondary" id="approvalRefresh">Refresh</button></div>
+            <p class="model-message" id="approvalMessage" role="status" aria-live="polite"></p>
             <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>`;
     const holder = document.getElementById("approvalWorkspace");
     const count = document.getElementById("approvalSummary");
@@ -2174,6 +2183,7 @@ async function renderApprovals() {
                 ["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(command.state));
             count.innerHTML = `<div class="card"><div class="stat-label">Plans to review</div><div class="stat-value">${approvals.filter(item => item.kind === "plan").length}</div></div>
                 <div class="card"><div class="stat-label">Tool requests</div><div class="stat-value">${approvals.filter(item => item.kind === "tool").length}</div></div>
+                <div class="card"><div class="stat-label">App changes</div><div class="stat-value">${approvals.filter(item => item.kind === "app").length}</div></div>
                 <div class="card"><div class="stat-label">Local actions</div><div class="stat-value">${commands.length}</div></div>`;
             const rows = [
                 ...approvals.map(item => ({ ...item, source: "workflow" })),
@@ -2186,6 +2196,18 @@ async function renderApprovals() {
                         <span class="badge">Plan review</span></div>
                         <p class="task-meta">Execution remains paused until you inspect and approve the exact plan.</p>
                         <button class="wf-secondary" type="button" data-approval-plan="${escapeHtml(item.id)}">Review plan</button></article>`;
+                }
+                if (item.kind === "app") {
+                    return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.app)} · ${escapeHtml(item.tool)}</h3>
+                        <span class="task-meta">${escapeHtml(item.host)} · asked by ${escapeHtml(item.agent)} · ${escapeHtml(item.workflow_id)}
+                            · until ${escapeHtml(new Date(item.expires_at * 1000).toLocaleString())}</span></div>
+                        <span class="badge">App change</span></div>
+                        <p class="task-meta">Nothing was sent yet. Approving sends exactly this to the app, once.</p>
+                        <pre class="computer-result">${escapeHtml(JSON.stringify(item.arguments, null, 2))}</pre>
+                        <div class="wf-buttons"><button type="button" data-approval-app="approve" data-approval-id="${escapeHtml(item.id)}"
+                            data-approval-digest="${escapeHtml(item.digest)}">Approve and send</button>
+                        <button type="button" class="wf-secondary danger" data-approval-app="reject" data-approval-id="${escapeHtml(item.id)}"
+                            data-approval-digest="${escapeHtml(item.digest)}">Reject</button></div></article>`;
                 }
                 if (item.source === "workflow") {
                     return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.title)}</h3>
@@ -2221,6 +2243,27 @@ async function renderApprovals() {
         const plan = event.target.closest("[data-approval-plan]");
         const task = event.target.closest("[data-approval-task]");
         const computer = event.target.closest("[data-approval-computer]");
+        const change = event.target.closest("[data-approval-app]");
+        if (change) {
+            const message = document.getElementById("approvalMessage");
+            const article = change.closest("article");
+            article.querySelectorAll("button").forEach(button => { button.disabled = true; });
+            message.textContent = change.dataset.approvalApp === "approve" ? "Sending to the app…" : "Rejecting…";
+            let text;
+            try {
+                const done = await api(`/connections/actions/${encodeURIComponent(change.dataset.approvalId)}/${change.dataset.approvalApp}`, {
+                    method: "POST", body: { digest: change.dataset.approvalDigest },
+                });
+                text = done.status === "rejected" ? "Rejected. Nothing was sent."
+                    : done.status === "completed" ? `Done. The app answered: ${done.result}`
+                        : done.status === "unknown" ? `It is not known whether the app did this. ${done.result}`
+                            : done.status === "pending" ? `Not sent, still waiting. ${done.result}` : `The app did not do it. ${done.result}`;
+            } catch (error) { text = error.message; }
+            if (signal.aborted) return;
+            await load();
+            message.textContent = text.slice(0, 1500);
+            return;
+        }
         if (plan) {
             window.nexOpenWorkflowId = plan.dataset.approvalPlan;
             openNavigation("Workforce");

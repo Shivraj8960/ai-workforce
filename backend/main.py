@@ -8,6 +8,8 @@ import workspace
 from knowledge import router as knowledge_router
 from workforce import api as workforce_api
 from model_api import router as model_router
+from workforce.app_sign_in import CLIENT_PATH
+from workforce.connection_api import router as connection_router
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
 from workforce.worker import WorkflowWorker
@@ -152,7 +154,7 @@ async def api_key_auth(request: Request, call_next):
         if limited is not None:
             return limited
 
-    if mode == "development" or path in accounts.PUBLIC_AUTH:
+    if mode == "development" or path in accounts.PUBLIC_AUTH or path == CLIENT_PATH:
         return await call_next(request)
     if path not in {"/", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
         # Protected routes independently authenticate the current DB session.
@@ -1470,6 +1472,7 @@ app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer))
 app.include_router(model_router(database, get_current_customer, repository))
+app.include_router(connection_router(database, get_current_customer, repository))
 app.include_router(knowledge_router(database, get_current_customer))
 app.include_router(phase4_agent.router)
 app.include_router(computer_agent_router(

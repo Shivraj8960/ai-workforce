@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from providers import ENDPOINTS
+from workforce.app_sign_in import registered_clients
 from workforce.code_runner import RUNNERS
 from workforce.web_search import PROVIDERS as SEARCH_PROVIDERS
 
@@ -195,6 +196,15 @@ def _validate_code_runner(env):
         raise ConfigurationError("NEX_CODE_RUNNER_SOCKET must be a short absolute path")
 
 
+def _validate_app_connections(env):
+    if env.get("NEX_APP_CONNECTIONS", "").strip().lower() not in {"", "disabled", "enabled"}:
+        raise ConfigurationError("NEX_APP_CONNECTIONS must be disabled or enabled")
+    try:
+        registered_clients(env.get("NEX_APP_OAUTH_CLIENTS", ""))
+    except ValueError:
+        raise ConfigurationError("NEX_APP_OAUTH_CLIENTS must map sign-in servers to client_id and client_secret") from None
+
+
 def validate_startup_config(env=None, *, database_path=None):
     """Validate settings before startup touches a database or starts a worker."""
     env = os.environ if env is None else env
@@ -281,6 +291,7 @@ def validate_startup_config(env=None, *, database_path=None):
     max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 15 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
     _validate_search(env)
     _validate_code_runner(env)
+    _validate_app_connections(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:
         raise ConfigurationError("NEX_BILLING_PROVIDER is unsupported")
