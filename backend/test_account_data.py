@@ -135,7 +135,7 @@ def test_every_table_with_an_owner_is_known():
             ("automation_permissions", "granted_by"), ("knowledge_permissions", "granted_by"),  # Always the owner.
             ("billing_refunds", "requested_by"),  # Accounting.
             ("billing_notifications", "recipient_id"), ("organization_invites", "accepted_by"),
-            ("organization_members", "member_id"),
+            ("organization_members", "member_id"), ("ai_spending", "member_id"),
         }
 
 

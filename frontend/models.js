@@ -26,6 +26,17 @@ function modelPrice(value) {
         : "Unknown";
 }
 
+function dollars(micros) {
+    // An amount below a cent is not nothing.
+    if (micros > 0 && micros < 10000) return "under $0.01";
+    return (micros / 1000000).toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+
+// Micro-dollars from what a person typed, or null for an empty field.
+function limitFrom(input) {
+    return input.value.trim() === "" ? null : Math.round(Number(input.value) * 1000000);
+}
+
 function modelStatus(value) {
     return String(value || "unverified").replaceAll("_", " ");
 }
@@ -42,6 +53,20 @@ async function renderModels() {
             </div>
             <div class="status"><span class="dot online"></span>Authenticated workspace</div>
         </header>
+        <section class="card model-spending-card" aria-labelledby="modelSpendingTitle">
+            <div class="card-header"><div><h2 id="modelSpendingTitle">Monthly AI spending</h2>
+                <span class="task-meta">Estimated from the prices of the models. A month starts on its first day, in UTC.</span>
+            </div></div>
+            <div id="modelSpending"><span class="task-meta">Loading spending…</span></div>
+            <form id="modelSpendingForm" class="model-policy-form" hidden>
+                <label>Your monthly limit in US dollars
+                    <input name="limit" type="number" min="0" max="1000000" step="0.01" inputmode="decimal"
+                        placeholder="No limit">
+                </label>
+                <button type="submit">Save limit</button>
+                <span class="model-message" id="modelSpendingMessage" role="status" aria-live="polite"></span>
+            </form>
+        </section>
         <section class="card model-policy-card">
             <div class="card-header">
                 <div><h2>Routing policy</h2>
@@ -138,13 +163,15 @@ async function renderModels() {
     };
 
     const load = async () => {
-        const [data, usage, evaluations, agents] = await Promise.all([
+        const [data, usage, evaluations, agents, spending] = await Promise.all([
             api("/models"),
             api("/models/usage"),
             api("/models/evaluations"),
             api("/agents"),
+            api("/models/spending"),
         ]);
         registry = data;
+        renderSpending(spending);
         const preferences = data.preferences || {};
         policyForm.elements.execution_mode.value = preferences.execution_mode || "auto";
         policyForm.elements.response_cache_enabled.checked = Boolean(preferences.response_cache_enabled);
@@ -169,6 +196,17 @@ async function renderModels() {
         renderModelUsage(usage, evaluations);
     };
 
+    document.getElementById("modelSpendingForm").addEventListener("submit", async event => {
+        event.preventDefault();
+        const message = document.getElementById("modelSpendingMessage");
+        const limit = limitFrom(event.target.elements.limit);
+        try {
+            renderSpending(await api("/models/spending", { method: "PUT", body: { limit_micros: limit } }));
+            message.textContent = limit === null ? "Limit removed." : "Limit saved.";
+        } catch (error) {
+            message.textContent = error.message || "The limit could not be saved.";
+        }
+    });
     policyForm.elements.execution_mode.addEventListener("change", applyModeVisibility);
     policyForm.elements.manual_provider.addEventListener("change", populateManualModels);
     policyForm.addEventListener("submit", async event => {
@@ -383,6 +421,48 @@ function renderModelAgents(holder, agents, preferences, models) {
             <span class="model-message" role="status" aria-live="polite"></span>
         </div>`;
     }).join("") : '<span class="task-meta">No agents are available.</span>';
+}
+
+function renderSpending(data) {
+    const holder = document.getElementById("modelSpending");
+    const form = document.getElementById("modelSpendingForm");
+    if (!holder || !form) return;
+    // The limit with the least room left decides when work stops.
+    const limits = [
+        [data.limit_micros, data.spent_micros, "Your limit"],
+        [data.platform_limit_micros, data.platform_spent_micros, "Limit of this service"],
+    ].filter(([limit]) => limit != null).sort((a, b) => (a[0] - a[1]) - (b[0] - b[1]));
+    const notes = [];
+    if (data.state === "reached") {
+        notes.push("The limit is reached. New AI work stops until next month, or until the limit is raised.");
+    } else if (data.state === "near") {
+        notes.push("The limit is almost reached. New AI work stops when it is.");
+    }
+    if (data.held_micros) notes.push(`${dollars(data.held_micros)} of this is set aside for work that is running.`);
+    if (data.unknown_cost_calls) {
+        notes.push(data.unknown_cost_calls === 1 ? "1 call is not included, because its price is not known."
+            : `${data.unknown_cost_calls.toLocaleString()} calls are not included, because their price is not known.`);
+    }
+    if (data.team && !data.can_change) {
+        notes.push("Your team shares one limit. The people who manage its billing can change it.");
+    }
+    if (data.unpriced.length) {
+        notes.push(`${data.limited ? "Cannot be used while a limit is set" : "With a limit, these cannot be used"}, because no price is configured: ${data.unpriced.join(", ")}.`);
+    }
+    const stats = [[dollars(data.spent_micros), data.team && !data.can_change ? "Your share this month" : "Spent this month"],
+        ...limits.map(([limit, , name]) => [dollars(limit), name])];
+    if (limits.length) stats.push([dollars(Math.max(0, limits[0][0] - limits[0][1])), "Left"]);
+    holder.innerHTML = `
+        <div class="model-usage-summary">
+            ${stats.map(([value, name]) =>
+                `<div class="model-usage-stat"><strong>${modelText(value)}</strong><span>${modelText(name)}</span></div>`).join("")}
+        </div>
+        ${limits.length ? `<progress class="model-spending-bar" data-state="${modelText(data.state)}"
+            aria-label="Used part of the limit" max="${Math.max(1, limits[0][0])}"
+            value="${limits[0][0] ? Math.min(limits[0][0], limits[0][1]) : 1}"></progress>` : ""}
+        ${notes.map(note => `<p class="task-meta">${modelText(note)}</p>`).join("")}`;
+    form.hidden = !data.can_change;
+    form.elements.limit.value = data.limit_micros == null ? "" : data.limit_micros / 1000000;
 }
 
 function renderModelUsage(usage, evaluations) {

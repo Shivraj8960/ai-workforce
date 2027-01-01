@@ -41,8 +41,13 @@
   overwritten, and only payment records stay, without name and address. Platform
   administrators can do the same for a deactivated account.
 - Deleted content is overwritten in the database file from now on.
-- Added SQLite schema revisions 19 (recordings and rules) and 20 (account deletion). They
-  need the documented offline migration.
+- AI spending can be limited for each customer and month. Customers set their own limit
+  under AI Models, and the operator can set one for calls with the operator's keys
+  (`NEX_AI_MONTHLY_LIMIT_USD`, or for one customer under Account). Every AI call counts,
+  the billing contacts are warned at 80 percent, and work stops before a call would pass
+  the limit. Without a limit nothing changes.
+- Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion) and 21
+  (AI spending). They need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.

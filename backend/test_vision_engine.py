@@ -179,7 +179,7 @@ def claude_answer(elements, stop_reason="end_turn", text=None):
     return {
         "id": "msg_1", "type": "message", "role": "assistant", "model": "test",
         "stop_reason": stop_reason, "stop_sequence": None,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "usage": {"input_tokens": 11, "output_tokens": 7},
         "content": [
             {"type": "thinking", "thinking": "", "signature": "s"},
             {"type": "text", "text": json.dumps({"elements": elements}) if text is None else text},
@@ -192,6 +192,7 @@ def openai_answer(content):
         "id": "1", "object": "chat.completion", "created": 1, "model": "test",
         "choices": [{"index": 0, "finish_reason": "stop",
                      "message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
     }
 
 
@@ -368,6 +369,20 @@ class AnthropicProviderTests(unittest.TestCase):
 
 
 class RemoteProviderErrorTests(unittest.TestCase):
+    def test_the_tokens_of_a_call_are_known_afterwards(self):
+        screen = screenshot_bytes()
+        for name, answer in (("openai", openai_answer('{"elements":[]}')), ("anthropic", claude_answer([]))):
+            with self.subTest(provider=name), provider_server(name, answer):
+                provider = create_vision_provider(name)
+                self.assertIsNone(provider.used)
+                provider.analyze(screen, 64, 48)
+                self.assertEqual((provider.used, provider.refused), ((11, 7), False))
+            with self.subTest(provider=name, status=429), provider_server(name, {}, status=429):
+                provider = create_vision_provider(name)
+                with self.assertRaises(RuntimeError):
+                    provider.analyze(screen, 64, 48)
+                self.assertEqual((provider.used, provider.refused), (None, True))
+
     def test_service_errors_become_one_safe_error_without_a_retry(self):
         for provider in ("openai", "anthropic"):
             for status in (400, 401, 403, 404, 413, 429, 500, 529):

@@ -73,7 +73,7 @@ Keep that log at least as long as the backups.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 20 was rehearsed against temporary synthetic databases only;
+Schema revision 21 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -326,6 +326,43 @@ authorization. The separate schema-10 intent ledger remains synthetic,
 digest-only, and structurally constrained to `not_submitted` with zero network
 attempts. `NEX_BILLING_LIVE_ENABLED=true` and
 `NEX_BILLING_PROVIDER=stripe|razorpay` are rejected at startup.
+
+### Monthly spending limit
+
+Every call to an AI service is written to `ai_spending`: tasks and reviews, the
+planner, model evaluations, screen analysis of the Computer Agent, and embeddings.
+Before the call its highest expected cost is held in the same transaction that
+checks the limits. Afterwards the real cost replaces it. If the server stops in the
+middle, or a service breaks off without reporting usage, the held cost stays.
+Refused calls, and calls that never left the server, count as zero.
+
+There are two limits for each account, per calendar month in UTC. The lower one that
+applies stops the work:
+
+- The customer's own limit, set under AI Models. It covers all calls.
+- The operator's limit. It covers only calls with the operator's keys.
+  `NEX_AI_MONTHLY_LIMIT_USD` is the standard for every customer, and a platform
+  administrator can set another one for a customer under Account.
+
+A team shares the limits of its owner. Its billing administrators can change the
+customer's limit; other members see only their own spending. The people who manage
+billing get one notice at 80 percent and one when work is stopped.
+
+Costs are estimates from configured prices. While a limit applies, a model without a
+price is refused, except a model on this server. Set a standard limit only together with
+prices in `NEX_AI_MODEL_METADATA`, in millionths of a dollar for a million tokens. A
+price of $2.50 is 2500000. The list also takes the models in `NEX_VISION_MODEL`
+and `NEX_EMBEDDING_MODEL`; an embedding model needs only the input price:
+
+```
+NEX_AI_MODEL_METADATA=[{"provider":"openai","model":"MODEL","input_price_micros_per_million":2500000,"output_price_micros_per_million":10000000}]
+```
+
+The AI Models page lists what has no price. Long inputs in some languages have more
+tokens than the estimate before the call, and a broken-off call may be repeated once, so
+the last call of a month can pass a limit slightly. Web searches, connected apps and
+fees of a provider outside its token prices are not counted. Also set a budget at each AI
+provider itself.
 
 ## Knowledge, memory and embeddings
 

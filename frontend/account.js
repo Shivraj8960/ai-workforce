@@ -297,6 +297,8 @@ function addCustomerAdmin(container) {
             <label>Action<select name="action" required></select></label>
             <label hidden>Email address of the account to delete<input type="email" name="email"
                 autocomplete="off"></label>
+            <label hidden>Monthly AI limit in US dollars<input type="number" name="limit" min="0" max="1000000"
+                step="0.01" inputmode="decimal"></label>
             <label>Your current password<input type="password" name="current_password"
                 required autocomplete="current-password"></label>
             <button>Apply change</button>
@@ -304,13 +306,20 @@ function addCustomerAdmin(container) {
         <p class="feedback" role="status"></p>`;
     container.append(card);
     const form = card.querySelector("form");
-    const { target, action, email, current_password: password } = form.elements;
-    const askAddress = () => {
+    const { target, action, email, limit, current_password: password } = form.elements;
+    let accounts = [], defaultLimit = null;
+    const askDetails = () => {
         email.required = action.value === "delete";
         email.parentElement.hidden = !email.required;
         email.value = "";
+        limit.parentElement.hidden = action.value !== "ai-limit";
+        const account = accounts.find(row => row.id === target.value);
+        if (limit.parentElement.hidden || !account) return;
+        limit.placeholder = defaultLimit === null ? "No limit" : `Standard limit: ${dollars(defaultLimit)}`;
+        limit.value = account.ai_limit_micros === null ? "" : account.ai_limit_micros / 1000000;
+        notice.textContent = `${account.email} used ${dollars(account.ai_spent_micros)} of AI with your keys this month.`;
     };
-    action.onchange = askAddress;
+    action.onchange = askDetails;
     const notice = card.querySelector(".feedback");
     const first = card.querySelector("#loadAccounts");
     const previous = card.querySelector("#previousAccounts");
@@ -327,22 +336,25 @@ function addCustomerAdmin(container) {
             previous.disabled = offset === 0;
             next.disabled = !data.has_more;
             previous.parentElement.hidden = previous.disabled && next.disabled;
-            const accounts = data.customers.filter(account => account.role !== "platform_admin");
+            defaultLimit = data.default_ai_limit_micros;
+            accounts = data.customers.filter(account => account.role !== "platform_admin");
             target.replaceChildren(new Option("Select an account", ""));
             for (const account of accounts) {
                 const status = account.is_active ? (account.email_verified ? "verified" : "unverified") : "inactive";
                 target.add(new Option(`${account.email} · ${account.role.replaceAll("_", " ")} · ${status}`, account.id));
             }
             action.replaceChildren();
-            askAddress();
+            askDetails();
             target.onchange = () => {
                 password.value = "";
                 action.replaceChildren(new Option("Select an action", ""));
                 const account = accounts.find(row => row.id === target.value);
-                askAddress();
+                askDetails();
+                notice.textContent = "";
                 if (!account) return;
                 if (!account.is_active) action.add(new Option("Delete permanently", "delete"));
                 action.add(account.is_active ? new Option("Deactivate", "disable") : new Option("Activate", "enable"));
+                if (account.is_active) action.add(new Option("Set monthly AI limit", "ai-limit"));
                 if (account.role === "workspace_admin") {
                     action.add(new Option("Remove workspace administrator role", "customer"));
                 } else if (account.is_active && account.email_verified) {
@@ -366,8 +378,9 @@ function addCustomerAdmin(container) {
         const status = ["enable", "disable"].includes(action.value);
         const erase = action.value === "delete";
         if (erase && !confirm("Delete this account and everything in it? This cannot be undone.")) return;
-        const operation = erase ? "delete" : status ? "status" : "role";
-        const change = erase ? { email: email.value } : status ? { active: action.value === "enable" } : { role: action.value };
+        const spending = action.value === "ai-limit";
+        const operation = spending ? "ai-limit" : erase ? "delete" : status ? "status" : "role";
+        const change = spending ? { limit_micros: limitFrom(limit) } : erase ? { email: email.value } : status ? { active: action.value === "enable" } : { role: action.value };
         const path = `/admin/customers/${encodeURIComponent(target.value)}/${operation}`;
         const button = form.querySelector("button");
         const hasMore = !next.disabled;

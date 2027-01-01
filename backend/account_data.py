@@ -166,6 +166,8 @@ def delete(db, owner, email, authorize):
             # Traces in the teams of other customers.
             conn.execute("DELETE FROM organization_members WHERE member_id=?", (owner,))
             conn.execute("DELETE FROM billing_notifications WHERE recipient_id=?", (owner,))
+            # The team still paid for these calls, so its total stays.
+            conn.execute("UPDATE ai_spending SET member_id=owner_id WHERE member_id=?", (owner,))
             conn.execute("DELETE FROM organization_invites WHERE email=? COLLATE NOCASE OR accepted_by=?",
                          (account["email"], owner))
             conn.execute("""
