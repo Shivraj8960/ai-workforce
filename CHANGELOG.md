@@ -43,6 +43,10 @@
   Every answer has a reference, which customers see when something fails on the server.
 - Errors that were hidden so far are recorded. Platform administrators see them under Account,
   and `NEX_ALERT_EMAIL` gets an email about new ones.
+- **Plan builder**: customers can change a plan before they approve it by dragging steps, employees
+  and connections, with the mouse, a finger or the keyboard. The server checks every saved plan as
+  before, and it still needs approval. A plan that changed in another window is not overwritten.
+- Fixed: labels and messages of many forms were hardly readable in the light theme.
 - **Help** lets customers ask the operator and read the answers in the app. Emails only say that
   there is news.
 - **Platform** shows platform administrators the use of the whole platform, failing AI providers,

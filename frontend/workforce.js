@@ -249,6 +249,7 @@ function renderWorkforce(agentOnly = false) {
                     ${attachmentRows ? `<h3>Attached workspace files</h3>${attachmentRows}
                         <p class="task-meta">File contents are shared with local models, or with external providers only when workspace privacy settings explicitly allow it.</p>` : ""}
                     <h3>Workflow plan</h3><div class="workflow-timeline">${planSteps}</div>
+                    ${draft ? '<button class="wf-secondary wf-build" data-wf-build>Open the plan builder</button>' : ""}
                     <details class="wf-plan-advanced"><summary>Inspect or edit the exact plan JSON</summary>
                         <label class="wf-form">Reviewable plan JSON<textarea id="wfPlanJson" rows="14">${planText}</textarea></label>
                     </details>
@@ -630,6 +631,17 @@ function renderWorkforce(agentOnly = false) {
                 await loadAutonomous();
                 say(document.getElementById("wfObjectiveMessage"),
                     "Stopped. The step that was under way may have happened. Resume to let the agent look again, or cancel.");
+                return;
+            }
+            const build = event.target.closest("[data-wf-build]");
+            if (build) {
+                build.disabled = true;
+                try {
+                    await openPlanBuilder(selectedWorkflow, { signal: stop.signal, onSaved: async () => {
+                        await loadAutonomous();
+                        say(document.getElementById("wfObjectiveMessage"), "Plan saved. Approval is still required.");
+                    } });
+                } finally { build.disabled = false; }
                 return;
             }
             if (event.target.closest("[data-wf-automate]")) {

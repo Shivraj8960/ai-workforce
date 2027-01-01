@@ -117,7 +117,9 @@ const customerSession = (() => {
         }
         // Numbers and switches only. Addresses end up in the logs of web servers.
         for (const [name, value] of Object.entries(query || {})) {
-            if (method !== "GET" || !queries[path]?.includes(name)
+            const listed = method === "GET" ? queries[path]?.includes(name)
+                : method === "PUT" && name === "version" && /^\/workflows\/[^/]+\/plan$/.test(path);
+            if (!listed
                 || !(typeof value === "boolean" || Number.isSafeInteger(value) && value >= 0)) {
                 throw new Error("Invalid query.");
             }

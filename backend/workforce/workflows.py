@@ -129,10 +129,12 @@ class Workflows(Owned):
         self.event(workflow_id, "plan.updated", {"status": status, "task_count": len(candidate.tasks)})
         return self._row(workflow_id)
 
-    def update_plan(self, workflow_id, candidate):
+    def update_plan(self, workflow_id, candidate, version=None):
         row = self._row(workflow_id)
         if row["status"] not in ("draft", "needs_clarification"):
             raise Conflict("An approved workflow plan is immutable")
+        if version is not None and version != row["version"]:
+            raise Conflict("This plan was changed somewhere else in the meantime. Open it again to see the new plan.")
         plan = planning.validate_plan(self.conn, self.owner_id, row, candidate)
         prior = self.conn.execute("""
             SELECT idempotency_key,tool,arguments,token_budget,status

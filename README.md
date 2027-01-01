@@ -12,7 +12,8 @@ not even the release candidate `v1.0.0-rc.1`. Changes since then are in the
 
 - **Work in steps the customer approves.** Eleven built-in employees research, write, analyse,
   plan, build and review. Results are Markdown, text, PDF, CSV, JSON, HTML, Python, JavaScript
-  or ZIP files. Work can be paused, cancelled and planned again.
+  or ZIP files. Plans can be rearranged by dragging before approval. Work can be paused,
+  cancelled and planned again.
 - **Uses what it is given.** PDF, Word and text files, a searchable knowledge base, and web
   search if the operator sets it up.
 - **Connects business apps.** Gmail, Google Calendar, Sheets, Drive and Docs, GitHub, HubSpot

@@ -238,11 +238,25 @@ def router(repository, current_customer, database):
                 workflow_id, body.objective, analysis, plan
             )}
 
+    @api.get("/workforce/plan-options")
+    def plan_options(customer=current):
+        """What a plan edited by hand may use today: employees and the tools each of them may hold."""
+        with repository(Workforce, customer) as workforce:
+            roster = agent_tools.roster(workforce.conn, workforce.owner_id)
+        attachments = agent_tools.lookup("read_attachment").specialists
+        return {
+            "agents": [{"name": name, **agent, "reads_attachments": agent["specialty"] in attachments}
+                       for name, agent in roster.items()],
+            "formats": [extension for extension, _ in planning.DELIVERABLE_TYPES.values()],
+            "max_tasks": planning.MAX_TASKS,
+        }
+
     @api.put("/workflows/{workflow_id}/plan")
-    def edit_plan(workflow_id: str, body: planning.Plan, customer=current):
+    def edit_plan(workflow_id: str, body: planning.Plan, version: int | None = Query(default=None, ge=1),
+                  customer=current):
         with repository(Workforce, customer, write=True) as workforce:
             workflow = Workflows(workforce.conn, workforce.owner_id)
-            return {"workflow": workflow.update_plan(workflow_id, body)}
+            return {"workflow": workflow.update_plan(workflow_id, body, version)}
 
     @api.post("/workflows/{workflow_id}/approve")
     def approve_plan(workflow_id: str, customer=current):
