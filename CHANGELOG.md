@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added an optional, isolated code runner (`NEX_CODE_RUNNER`, off by default).
+  Tests in ZIP projects run in a container without network before delivery,
+  failures return to the Developer, and the file list shows the outcome.
+  Analyst, Developer and QA get a `run_code` tool. The backend itself never
+  runs generated code and needs no Docker access.
 - A replan now changes the plan. A task that timed out, was cut off or kept
   asking for tools gets a preparatory step and is retried with the reason.
   Customers may add reading and thinking tasks to a replan, and an enabled model

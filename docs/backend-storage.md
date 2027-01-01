@@ -167,6 +167,13 @@ the token budget, tool budget and deadline of the task that asked. The colleague
 has no tools and cannot delegate further. If its provider is external, external
 sharing must be allowed.
 
+With `NEX_CODE_RUNNER=local`, the tests inside a ZIP project run in the isolated
+runner described in `deploy/README.md` before the review. Failing tests return to
+the author with their output, and a project whose tests still fail is not
+delivered. Each ZIP records whether its tests passed, were missing or could not
+run, for example because they need a package the sandbox lacks. Analyst, Developer
+and QA may also use the `run_code` tool for short scripts.
+
 A replan keeps completed tasks. A failed task that was too large for one attempt
 (time, output or tool limit, or repeated corrections) gets a preparatory task,
 and its own estimate is divided between both. The failure reason is added to the

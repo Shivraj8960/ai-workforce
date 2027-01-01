@@ -240,6 +240,33 @@ Use the command sequence in [the release runbook](../docs/release-runbook.md).
 Its startup, deployment, restart, rollback, and database commands are operator
 instructions only; they were not run against an installed service or database.
 
+### Optional code runner
+
+The Developer employee can have the tests of its projects run before delivery,
+and analysts can run short scripts. This is off by default
+(`NEX_CODE_RUNNER=disabled`). Generated code never runs in the backend: a
+separate service starts one throwaway container for each job, without network,
+host files, capabilities or extra packages, as an unprivileged user on a
+read-only file system, limited to 512 MiB, one CPU, 128 processes and 60 seconds.
+
+Access to Docker equals root on the host. Only `nex-ai-runner` gets it. Never add
+the backend user to the `docker` group. It needs a server with Docker, which
+shared web hosting does not offer. After approval, as an operator:
+
+    sudo docker build -t nex-code-sandbox:1 /opt/nex-ai/current/deploy/code_runner
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin nex-ai-runner
+    sudo usermod -aG nex-ai-runner nex-ai
+    sudo cp /opt/nex-ai/current/deploy/code_runner/nex-ai-code-runner.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now nex-ai-code-runner.service
+
+Then set `NEX_CODE_RUNNER=local` in `/etc/nex-ai/nex-ai.env` and restart
+`nex-ai.service`. Containers share the host's kernel. Where untrusted customers
+use the platform, install gVisor and add `--runtime runsc` to `ExecStart`, and
+rebuild the image regularly for security updates. If the runner is down, files
+are still delivered, marked as not tested. A hosted sandbox can replace it by
+adding one function to `backend/workforce/code_runner.py`.
+
 ### View Logs
 
 Show recent backend logs:

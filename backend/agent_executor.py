@@ -99,8 +99,8 @@ AGENT_CONFIG = {
             "acceptance checks you were given. Write finished code without placeholders, "
             "TODOs or invented APIs. Make websites responsive, accessible and usable "
             "without external services unless the task asks for them. Validate input, "
-            "handle errors, and never put secrets or credentials in code. You cannot run "
-            "code here, so never claim that it was run or tested."
+            "handle errors, and never put secrets or credentials in code. Unless a tool "
+            "lets you run code, you cannot, so never claim that it was run or tested."
         ),
         "output": (
             "Return the complete files, then short notes on how to open or run them, "

@@ -11,12 +11,13 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Literal
 
 from pydantic import Field, ValidationError
 
 from accounts import Input
 from source_validator import extract_urls, fetch_public_page
-from . import tools, web_search
+from . import code_runner, tools, web_search
 from .attachments import AttachmentError, text_of
 from .artifacts import unfence
 
@@ -50,6 +51,11 @@ class Attachment(Input):
 class Delegation(Input):
     agent: str = Field(min_length=1, max_length=100)
     task: str = Field(min_length=1, max_length=4000)
+
+
+class Code(Input):
+    language: Literal["python", "node"]
+    code: str = Field(min_length=1, max_length=30000)
 
 
 class Calculation(Input):
@@ -86,6 +92,10 @@ TOOLS = {
         Delegation, ("project_manager", "developer", "marketer", "sales"), False,
         'gives a small writing or thinking subtask to another employee, paid from your own token budget. '
         'Input: {"agent": "exact employee name", "task": "complete instructions with all needed facts"}.'),
+    "run_code": AgentTool(
+        Code, ("analyst", "developer", "qa"), False,
+        "runs one short script in an isolated sandbox without internet, files or extra packages, and returns what "
+        'it prints. Input: {"language": "python" or "node", "code": "print(1 + 1)"}.'),
     "statistics": AgentTool(
         tools.Numbers, ("analyst", "marketer"), False,
         'count, minimum, maximum, mean and median. Input: {"values": [3, 5, 8]}.'),
@@ -102,6 +112,8 @@ def unavailable(name, external_allowed, local_model=True):
         return "Attached files may not be shared with an external AI provider. See the Knowledge settings."
     if TOOLS[name].web and not external_allowed:
         return "Web tools need external sharing to be allowed in the Knowledge settings."
+    if name == "run_code" and not code_runner.enabled():
+        return "Running code is switched off on this server."
     if name == "web_search" and not web_search.provider():
         return "Web search is not set up on this server."
     return None
@@ -303,6 +315,17 @@ class Session:
             for match in itertools.islice(re.finditer(re.escape(find), text, re.IGNORECASE), 12)
         ]
         return f"{name}: places of the words\n" + "\n".join(places or ["None found."])
+
+    def _run_code(self, args):
+        language = args["language"]
+        try:
+            status, output = code_runner.run(language, {"main." + {"python": "py", "node": "js"}[language]: args["code"]})
+        except code_runner.RunnerError as exc:
+            raise ToolError(str(exc)) from None
+        summary = {"passed": "The script finished.", "failed": "The script ended with an error."}.get(
+            status, "The script took too long and was stopped.")
+        return summary + "\n" + (output[:RESULT_CHARS // 2] + "\n[shortened]\n" + output[-RESULT_CHARS // 2:]
+                                 if len(output) > RESULT_CHARS else output)
 
     def _calculate(self, args):
         try:

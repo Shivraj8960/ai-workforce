@@ -1,4 +1,12 @@
 /* Workforce UI uses only tenant-session routes and server-returned state. */
+// What the sandbox said about the tests inside a project archive.
+function testLabel(file) {
+    const run = (file.qa || []).find(item => item.check === "automated_tests");
+    if (!run) return "";
+    return run.status === "passed" ? " automated tests passed ·"
+        : run.status === "not_included" ? " no automated tests ·" : " tests not run ·";
+}
+
 function renderWorkforce(agentOnly = false) {
     const main = document.querySelector(".main");
     if (!main || !customerSession.active()) return;
@@ -201,7 +209,7 @@ function renderWorkforce(agentOnly = false) {
                             task.allowed_tools.map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
-                    ${file.accepted ? "QA accepted" : "pending review"} · SHA-256 ${escapeHtml(file.sha256)}
+                    ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}
                     <a href="#" data-wf-download="${escapeHtml(file.download)}"
                        data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a></div>`).join("");
             document.getElementById("wfAutonomousDetail").innerHTML = `

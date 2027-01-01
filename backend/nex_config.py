@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from providers import ENDPOINTS
+from workforce.code_runner import RUNNERS
 from workforce.web_search import PROVIDERS as SEARCH_PROVIDERS
 
 
@@ -185,6 +186,15 @@ def _validate_search(env):
         raise ConfigurationError("NEX_SEARCH_API_KEY contains invalid characters")
 
 
+def _validate_code_runner(env):
+    runner = env.get("NEX_CODE_RUNNER", "").strip().lower()
+    if runner not in {"", "disabled", *RUNNERS}:
+        raise ConfigurationError("NEX_CODE_RUNNER must be disabled or local")
+    path = env.get("NEX_CODE_RUNNER_SOCKET", "").strip()
+    if path and (not Path(path).is_absolute() or len(path) > 100):
+        raise ConfigurationError("NEX_CODE_RUNNER_SOCKET must be a short absolute path")
+
+
 def validate_startup_config(env=None, *, database_path=None):
     """Validate settings before startup touches a database or starts a worker."""
     env = os.environ if env is None else env
@@ -270,6 +280,7 @@ def validate_startup_config(env=None, *, database_path=None):
     max_concurrent_workflows = _integer(env, "NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
     max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 15 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
     _validate_search(env)
+    _validate_code_runner(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:
         raise ConfigurationError("NEX_BILLING_PROVIDER is unsupported")

@@ -43,7 +43,7 @@ class ArtifactError(ValueError):
     """The reply cannot be published. The message is safe for customers and authors."""
 
 
-def instructions(specs):
+def instructions(specs, tested=False):
     """Output contract for the authoring agent. The reviewer never receives it."""
     lines = [
         "", "", "Write every required file in full, before any summary or handoff, exactly like this:",
@@ -56,6 +56,11 @@ def instructions(specs):
         if spec["format"] == "pdf":
             lines.append(f"- {name}: write Markdown. The server converts it to PDF.")
         elif spec["format"] == "zip":
+            if tested:
+                lines.append(
+                    f"- Include automated tests in {name}: test_*.py for pytest, or *.test.js for node --test. They "
+                    "run before delivery in a sandbox without internet or extra packages, so test the logic "
+                    "without third-party packages, servers or browsers. Plain pages without logic need no tests.")
             lines.append(f"- {name}: write one FILE block for each file inside the archive, named "
                          f"{name}/<relative path>, for example {name}/index.html.")
         else:
