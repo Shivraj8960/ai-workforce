@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 14
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 15
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -528,3 +528,34 @@ def test_revision14_adds_employees_without_touching_custom_ones(tmp_path, monkey
     for value in ("", "Developer", "x; drop", "a" * 33):
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"), Database(upgraded).transaction() as conn:
             conn.execute("UPDATE agents SET specialty=? WHERE owner_id='c' AND name='Writer'", (value,))
+
+
+def test_revision15_raises_the_file_limit_and_keeps_linked_files(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v14.db", tmp_path / "v14.snapshot"
+    with monkeypatch.context() as v14:
+        v14.setattr(schema, "REVISIONS", schema.REVISIONS[:14])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            Customers(conn).create("a", "a@test.invalid", "unused")
+            for name, content in (("one.bin", bytes(range(256))), ("full.bin", b"x" * 1048576)):
+                conn.execute("INSERT INTO customer_files(id,owner_id,name,content) VALUES (?,'a',?,?)",
+                             (name, name, content))
+            conn.execute("""INSERT INTO workflows(id,owner_id,objective,analysis_json,plan_json,deadline_at)
+                VALUES ('w','a','x','{}','{}',1)""")
+            Tasks(conn, "a").create(Task(id="t", title="T", owner_id="a"))
+            conn.execute("""INSERT INTO workflow_deliverables(
+                    id,owner_id,workflow_id,task_id,file_id,agent,format,content_type,size,sha256,criteria_json)
+                VALUES ('d','a','w','t','one.bin','Writer','zip','application/zip',256,?,'[]')""", ("0" * 64,))
+            rows = "SELECT id,owner_id,name,content,created_at FROM customer_files ORDER BY id"
+            before = [tuple(row) for row in conn.execute(rows)]
+    backup(source, snapshot)
+    upgraded = tmp_path / "v15.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        assert [tuple(row) for row in conn.execute(rows)] == before
+        assert conn.execute("SELECT file_id FROM workflow_deliverables").fetchone()[0] == "one.bin"
+        conn.execute("UPDATE customer_files SET content=zeroblob(10485760) WHERE id='one.bin'")
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    for value in ("zeroblob(10485761)", "'text'"):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"), Database(upgraded).transaction() as conn:
+            conn.execute(f"UPDATE customer_files SET content={value}")

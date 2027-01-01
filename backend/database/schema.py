@@ -13,6 +13,7 @@ REVISIONS = (
     "009_billing.sql", "010_synthetic_payment_intents.sql",
     "011_phase4_agent.sql", "012_provider_operation_events.sql",
     "013_html_deliverables.sql", "014_more_employees.sql",
+    "015_larger_files.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -55,6 +56,7 @@ OWNED_TABLES = {
     12: ("billing_provider_operation_events",),
     13: ("workflow_deliverables",),  # Rebuilt, so its owner trigger is reinstalled.
     14: (),
+    15: (),
 }
 
 

@@ -6,6 +6,7 @@ works, and only the model's own reply is ever read as a request. Results go back
 as quoted data and can never add a grant, an address or a request of their own.
 """
 
+import itertools
 import json
 import re
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from pydantic import Field, ValidationError
 from accounts import Input
 from source_validator import extract_urls, fetch_public_page
 from . import tools, web_search
+from .attachments import AttachmentError, text_of
 from .artifacts import unfence
 
 
@@ -37,6 +39,12 @@ class Query(Input):
 class OpenPage(Input):
     url: str = Field(min_length=8, max_length=1024)
     part: int = Field(default=1, ge=1, le=50)
+
+
+class Attachment(Input):
+    name: str = Field(min_length=1, max_length=150)
+    part: int = Field(default=1, ge=1, le=80)
+    find: str = Field(default="", max_length=100)
 
 
 class Calculation(Input):
@@ -64,6 +72,11 @@ TOOLS = {
         Calculation, (
             "analyst", "executor", "developer", "project_manager", "marketer", "sales"), False,
         'exact arithmetic with + - * / // % and brackets. Input: {"expression": "(1200 - 950) / 950 * 100"}.'),
+    "read_attachment": AgentTool(
+        Attachment, ("researcher", "analyst", "writer", "designer", "executor", "reviewer", "developer", "qa",
+                     "project_manager", "marketer", "sales"), False,
+        'reads a file the customer attached, in parts. Input: {"name": "exact file name", "part": 1}. '
+        'Add "find": "words" to list the places of these words in a long file instead.'),
     "statistics": AgentTool(
         tools.Numbers, ("analyst", "marketer"), False,
         'count, minimum, maximum, mean and median. Input: {"values": [3, 5, 8]}.'),
@@ -74,8 +87,10 @@ class ToolError(ValueError):
     """The message is a fixed string that is safe for the agent and the customer."""
 
 
-def unavailable(name, external_allowed):
+def unavailable(name, external_allowed, local_model=True):
     """Why a granted tool cannot run right now, or None."""
+    if name == "read_attachment" and not (external_allowed or local_model):
+        return "Attached files may not be shared with an external AI provider. See the Knowledge settings."
     if TOOLS[name].web and not external_allowed:
         return "Web tools need external sharing to be allowed in the Knowledge settings."
     if name == "web_search" and not web_search.provider():
@@ -96,7 +111,9 @@ def roster(conn, owner):
     return {
         row["name"]: {"specialty": row["specialty"], "tools": [
             name for name, tool in TOOLS.items()
-            if row["specialty"] in tool.specialists and not unavailable(name, allowed)]}
+            # Attachments are granted by the plan itself, to workflows that have any.
+            if row["specialty"] in tool.specialists and name != "read_attachment"
+            and not unavailable(name, allowed)]}
         for row in conn.execute("SELECT name,specialty FROM agents WHERE owner_id=? ORDER BY name", (owner,))
     }
 
@@ -195,7 +212,10 @@ def page_text(html):
 class Session:
     """State of one task run: which addresses were seen and which pages were opened."""
 
-    def __init__(self, objective):
+    def __init__(self, objective, attachments=(), load=None):
+        self.attachments = {item["name"]: item["id"] for item in attachments}
+        self.load = load
+        self.files = {}
         self.known = {}
         self.pages = {}
         for url in extract_urls(objective):
@@ -244,11 +264,36 @@ class Session:
             if not text:
                 raise ToolError("This page has no readable text.")
             self.pages[url] = text
-        text, part = self.pages[url], args["part"]
+        return self._part(url, self.pages[url], args["part"])
+
+    @staticmethod
+    def _part(source, text, part):
         parts = -(-len(text) // RESULT_CHARS)
         if part > parts:
-            raise ToolError(f"This page has only {parts} part(s).")
-        return f"{url} (part {part} of {parts})\n" + text[(part - 1) * RESULT_CHARS:part * RESULT_CHARS]
+            raise ToolError(f"This source has only {parts} part(s).")
+        return f"{source} (part {part} of {parts})\n" + text[(part - 1) * RESULT_CHARS:part * RESULT_CHARS]
+
+    def _read_attachment(self, args):
+        name = args["name"]
+        if name not in self.attachments:
+            raise ToolError("No such attachment. Attached files: " + (", ".join(self.attachments) or "none"))
+        if name not in self.files:
+            row = self.load(self.attachments[name])
+            if not row:
+                raise ToolError("This attachment was deleted from the workspace.")
+            try:
+                self.files[name] = text_of(*row)
+            except AttachmentError as exc:
+                raise ToolError(str(exc)) from None
+        text, find = self.files[name], args["find"].strip()
+        if not find:
+            return self._part(name, text, args["part"])
+        places = [
+            f"Part {match.start() // RESULT_CHARS + 1}: …"
+            + " ".join(text[max(0, match.start() - 150):match.end() + 150].split()) + "…"
+            for match in itertools.islice(re.finditer(re.escape(find), text, re.IGNORECASE), 12)
+        ]
+        return f"{name}: places of the words\n" + "\n".join(places or ["None found."])
 
     def _calculate(self, args):
         try:

@@ -122,6 +122,7 @@ def _check_storage(run_dir, db_path, check):
         12: "name='billing_provider_operation_events'",
         13: "name='workflow_deliverables' AND instr(sql,'html')>0",
         14: "name='agents' AND instr(sql,'GLOB')>0",
+        15: "name='customer_files' AND instr(sql,'10485760')>0",
     }
     check(
         current == len(schema.REVISIONS)

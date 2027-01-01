@@ -18,6 +18,7 @@ from starlette.staticfiles import StaticFiles
 
 import main
 from database.repositories import Customers
+from test_attachments import pdf
 
 
 def _launch_chromium(playwright):
@@ -728,10 +729,10 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             page.locator('.nav-item[data-view="Dashboard"]').click()
             expect(page.locator("#ccObjective")).to_be_visible()
             page.locator("#ccAttachments").set_input_files({
-                "name": "brief.md", "mimeType": "text/markdown",
-                "buffer": b"Customer-approved synthetic brief.",
+                "name": "brief.pdf", "mimeType": "application/pdf",
+                "buffer": pdf("Customer-approved synthetic brief."),
             })
-            expect(page.locator("#ccAttachmentList")).to_contain_text("brief.md")
+            expect(page.locator("#ccAttachmentList")).to_contain_text("brief.pdf")
             expect(page.locator("#ccAttachmentList input[type=checkbox]")).to_be_checked()
             page.locator("#ccObjective").fill(
                 "Write a concise report for the board based on the attached evidence."
@@ -739,7 +740,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             page.locator("#ccSubmit").click()
             detail = page.locator("#wfAutonomousDetail")
             expect(detail).to_contain_text("Plan review · draft")
-            expect(detail).to_contain_text("brief.md")
+            expect(detail).to_contain_text("brief.pdf")
 
             page.locator('.nav-item[data-view="Approvals"]').click()
             expect(page.locator("#approvalWorkspace")).to_contain_text("Plan review")
@@ -751,7 +752,7 @@ def test_task7_shell_projects_approvals_attachments_and_deliverables(
             expect(detail).to_contain_text("Plan review · approved")
             detail.locator('[data-wf-workflow-action="start"]').click()
             expect(detail).to_contain_text("Plan review · completed", timeout=20000)
-            assert attachment_context_seen, "Attached UTF-8 text must reach a consent-permitted local model context."
+            assert attachment_context_seen, "Attached PDF text must reach a consent-permitted local model context."
 
             page.locator("#notificationsOpen").click()
             expect(page.locator("#notificationList")).to_contain_text("Workflow completed")

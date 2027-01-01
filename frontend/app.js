@@ -127,18 +127,20 @@ async function renderCommandAttachments() {
             const uploads = [...(input.files || [])];
             input.value = "";
             for (const file of uploads) {
-                if (file.size < 1 || file.size > 1048576) {
-                    setText("commandMessage", `${file.name}: files must be between 1 byte and 1 MiB.`);
+                if (file.size < 1 || file.size > 10485760) {
+                    setText("commandMessage", `${file.name}: files must be between 1 byte and 10 MiB.`);
                     continue;
                 }
-                if (!/\.(txt|md|markdown|csv|json|py|js|ts|html|css|java|go|rs|sql|xml|yaml|yml|toml)$/i.test(file.name)) {
-                    setText("commandMessage", `${file.name}: choose a supported UTF-8 text file.`);
+                if (!/\.(pdf|docx|txt|md|markdown|csv|json|py|js|ts|html|css|java|go|rs|sql|xml|yaml|yml|toml)$/i.test(file.name)) {
+                    setText("commandMessage", `${file.name}: choose a PDF, Word (.docx) or UTF-8 text file.`);
                     continue;
                 }
                 try {
                     const bytes = new Uint8Array(await file.arrayBuffer());
-                    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-                    if (text.includes("\0")) throw new Error("Binary content is not supported.");
+                    if (!/\.(pdf|docx)$/i.test(file.name)) {
+                        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+                        if (text.includes("\0")) throw new Error("Binary content is not supported.");
+                    }
                     const result = await api("/files", {
                         method: "POST",
                         body: { name: file.name, content_base64: encodeFileBase64(bytes) },

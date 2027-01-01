@@ -187,7 +187,7 @@ function renderWorkforce(agentOnly = false) {
             const planText = escapeHtml(JSON.stringify(item.plan, null, 2));
             const missing = (item.analysis.missing_information || []).map(text => `<li>${escapeHtml(text)}</li>`).join("");
             const attachmentRows = (item.analysis.attachments || []).map(file => `
-                <div class="wf-event"><b>${escapeHtml(file.name)}</b> · text file read task ·
+                <div class="wf-event"><b>${escapeHtml(file.name)}</b> · file read task ·
                     workspace file ${escapeHtml(file.id)}</div>`).join("");
             const planSteps = (item.plan.tasks || []).map((task, index) => `
                 <div class="workflow-step"><span class="workflow-step-marker">${index + 1}</span>

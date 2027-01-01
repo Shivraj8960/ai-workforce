@@ -18,6 +18,7 @@ from database.tasks import Tasks
 from source_validator import extract_urls
 from workspace import store_file
 from . import agent_tools, artifacts, tools
+from .attachments import AttachmentError
 from .store import Workforce, text_result
 from .workflows import Workflows
 
@@ -190,6 +191,8 @@ class Execution:
                         authorize()
                         result = tools.execute(self.db, self.owner, self.claim, self.work.arguments,
                                                authorize, self.connected)
+                    except AttachmentError as exc:
+                        return {"status": "failed", "result": str(exc)}
                     except Exception:
                         return {"status": "failed", "result": "Tool failed or unavailable."}
                     return {"status": "completed", "provider": "tool:" + tool, "result": result}
@@ -508,6 +511,8 @@ class Execution:
 
     def use_tool(self, name, raw, offered):
         """Run one requested tool call. A refusal is a result the agent can read."""
+        from knowledge import _llm_is_local
+
         args, outcome = {}, "refused"
         try:
             if name not in offered:
@@ -533,7 +538,8 @@ class Execution:
                 with self.current() as repo:
                     # The customer may have switched sharing off since the run began.
                     reason = agent_tools.unavailable(
-                        name, agent_tools.external_allowed(repo.conn, self.owner))
+                        name, agent_tools.external_allowed(repo.conn, self.owner),
+                        _llm_is_local(self.work.profile))
                     if stop.is_set() or reason:
                         return {"status": "failed", "result": reason or "Agent execution timed out."}
                 try:
@@ -749,11 +755,20 @@ class Execution:
                         self.work.context[:8192], self.claim.run_id,
                     )
 
+    def attachment(self, file_id):
+        with self.current() as repo:
+            row = repo.conn.execute("SELECT name,content FROM customer_files WHERE owner_id=? AND id=?",
+                                    (self.owner, file_id)).fetchone()
+        return tuple(row) if row else None
+
     def prepare(self):
         """Load what the customer approved for this task, never what a model asked for."""
+        from knowledge import _llm_is_local
+
         with self.db.read() as conn:
             row = conn.execute("""
-                SELECT t.deliverable_spec,t.idempotency_key,t.workflow_id,t.deadline_at,w.plan_json,w.objective
+                SELECT t.deliverable_spec,t.idempotency_key,t.workflow_id,t.deadline_at,w.plan_json,w.objective,
+                    w.analysis_json
                 FROM tasks t LEFT JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
                 WHERE t.owner_id=? AND t.id=?
             """, (self.owner, self.task.id)).fetchone()
@@ -768,12 +783,15 @@ class Execution:
                 tool = agent_tools.TOOLS.get(name)
                 if not tool or self.work.profile["specialty"] not in tool.specialists:
                     continue
-                problem = agent_tools.unavailable(name, self.work.external_context_allowed)
+                problem = agent_tools.unavailable(
+                    name, self.work.external_context_allowed, _llm_is_local(self.work.profile))
                 if problem is None:
                     self.grants.append(name)
                 elif problem not in self.problems:
                     self.problems.append(problem)
-            self.session = agent_tools.Session(row["objective"])
+            self.session = agent_tools.Session(
+                row["objective"], json.loads(row["analysis_json"]).get("attachments", []), self.attachment,
+            )
         if self.specs or self.grants:
             seconds = self.work.profile["timeout_seconds"] * LONG_TASK_FACTOR
             if row["deadline_at"] is not None:

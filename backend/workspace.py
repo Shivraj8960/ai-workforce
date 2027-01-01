@@ -14,9 +14,12 @@ from accounts import Input, require_admin, recheck
 from database.repositories import Agents, NotFound, audit
 
 
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
 class Upload(Input):
     name: str = Field(min_length=1, max_length=150)
-    content_base64: str = Field(max_length=1398104, repr=False)
+    content_base64: str = Field(max_length=(MAX_FILE_BYTES + 2) // 3 * 4, repr=False)
 
     @field_validator("name")
     @classmethod
@@ -72,8 +75,8 @@ def router(database, current_customer):
             content = base64.b64decode(body.content_base64, validate=True)
         except (ValueError, binascii.Error):
             raise HTTPException(422, "Invalid file encoding") from None
-        if len(content) > 1048576:
-            raise HTTPException(413, "File exceeds 1 MiB")
+        if len(content) > MAX_FILE_BYTES:
+            raise HTTPException(413, "File exceeds 10 MiB")
         owner = customer["id"]
         with database().transaction() as conn:
             recheck(conn, customer)

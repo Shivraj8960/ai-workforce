@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Requests accept PDF and Word (.docx) attachments, and files may be up to
+  10 MiB. Scanned, password-protected and damaged files are refused with the
+  reason before a plan is made. Documents are read in a separate process with
+  memory, CPU and time limits.
+- Employees can read the rest of a long attachment, or search it for words,
+  with the read-only `read_attachment` tool. It reaches only the files attached
+  to that request and follows the external sharing setting.
+- Added SQLite schema revision 15 for the larger files. It needs the documented
+  offline migration. `NEX_MAX_UPLOAD_BYTES` now defaults to 15 MiB; raise it in
+  existing deployments that set it lower.
 - Added five built-in employees: Developer, QA Engineer, Project Manager,
   Marketer and Sales. Plans give them matching work. Websites, scripts and apps
   are now written by the Developer, and an app without a stated format is

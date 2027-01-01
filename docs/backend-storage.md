@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 14 was rehearsed against temporary synthetic databases only;
+Schema revision 15 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
@@ -162,6 +162,16 @@ pinned public-address checks as source validation, with a 20 second and 1 MiB
 limit. Addresses that were opened are marked accessible in
 `source_validation`; the claims on them are never marked verified.
 
+Files attached to a request may be UTF-8 text, PDF or Word (`.docx`), up to
+10 MiB each. Every task of that workflow may use `read_attachment`, which reads
+a file in parts or lists the places of given words. It reaches only the attached
+files. An external AI provider receives their text only while external sharing
+is allowed. PDF and Word files are read by `workforce/document_reader.py` in a
+separate process without environment variables, limited to 1 GiB of memory,
+20 CPU seconds, 30 seconds in total and two documents at a time. The first 500
+pages or 400,000 characters are read. Scanned documents need text recognition,
+which is not included, and are refused with that reason.
+
 Search needs `NEX_SEARCH_PROVIDER` (`tavily` or `brave`) and
 `NEX_SEARCH_API_KEY`. Startup refuses a half-set pair. Without them, plans do
 not offer search and agents are told that they cannot search.
@@ -241,7 +251,7 @@ attempts. `NEX_BILLING_LIVE_ENABLED=true` and
 Customer knowledge routes use the customer bearer session and scope every
 record to its owner. Knowledge bases may be private, project-scoped or explicitly
 shared with the workforce; agent restrictions and per-base read/external-provider
-permissions are enforced during retrieval. Uploads are limited to 1 MiB,
+permissions are enforced during retrieval. Knowledge uploads are limited to 1 MiB,
 extracted to bounded plain text, credential-like strings are redacted, and source
 material is treated as untrusted reference data. Public website ingestion pins
 and revalidates public addresses across redirects. Indexing uses the existing

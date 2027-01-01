@@ -268,7 +268,7 @@ def validate_startup_config(env=None, *, database_path=None):
 
     worker_concurrency = _integer(env, "NEX_WORKFLOW_CONCURRENCY", 4, 1, 12)
     max_concurrent_workflows = _integer(env, "NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
-    max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
+    max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 15 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
     _validate_search(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()
     if provider not in {"disabled", "mock", "stripe", "razorpay"}:

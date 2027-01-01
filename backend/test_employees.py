@@ -99,4 +99,4 @@ def test_model_planner_sees_specialties_and_tools(team, monkeypatch):  # noqa: F
 def test_planner_without_a_roster_still_works():
     analysis = planning.analyze_objective("Write a market report")
     assert planning.build_plan("Write a market report", analysis, ["Writer"]).tasks[-1].assigned_to == "Writer"
-    assert set(agent_tools.TOOLS) == {"web_search", "open_page", "calculate", "statistics"}
+    assert set(agent_tools.TOOLS) == {"web_search", "open_page", "calculate", "statistics", "read_attachment"}
