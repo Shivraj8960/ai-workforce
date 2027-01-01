@@ -171,7 +171,8 @@ def test_export_has_all_data_of_this_customer_only(client):
     with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
         assert archive.testzip() is None
         names = set(archive.namelist())
-        assert {f"data/{table}.json" for table in OWNED - account_data.NOT_EXPORTED - {"organization_members"}} == {
+        assert {f"data/{table}.json" for table in OWNED - account_data.NOT_EXPORTED
+                - {"organization_members", "team_shares"}} == {
             name for name in names if name.startswith("data/")}
         file = next(name for name in names if name.startswith("files/"))
         assert archive.read(file) == b"\0\xff" and file.count("/") == 2 and file.endswith("/_.._evil_name_.txt")

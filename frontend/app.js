@@ -786,6 +786,8 @@ function formatExecutionResult(value) {
                     renderDeliverables();
                 } else if (item.textContent.trim() === "Account") {
                     renderAccount();
+                } else if (item.textContent.trim() === "Shared with team") {
+                    renderTeam();
                 } else if (item.textContent.trim() === "Billing & Team") {
                     renderBilling();
                 } else if (item.textContent.trim() === "Dashboard") {

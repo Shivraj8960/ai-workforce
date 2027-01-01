@@ -200,7 +200,8 @@ const customerSession = (() => {
 
     async function download(path, body) {
         const file = body === undefined
-            ? /^\/workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-[a-f0-9]{32}$/.test(path) : path === "/auth/export";
+            ? /^\/(workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-|team\/shares\/[a-f0-9]{32}\/files\/)[a-f0-9]{32}$/.test(path)
+            : path === "/auth/export";
         if (!active() || !file) throw new Error(expired);
         const start = generation;
         if (credentials.until - Date.now() < 60000 || rotating) await rotate();

@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 23
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 24
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 24
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -758,4 +758,28 @@ def test_revision23_adds_two_step_sign_in_and_leaves_it_off(tmp_path, monkeypatc
                        "UPDATE two_step_recovery_codes SET used_at=NULL"):
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(change)
+        schema.verify_integrity(conn)
+
+
+def test_revision24_shares_nothing_of_existing_teams(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v23.db", tmp_path / "v23.snapshot"
+    with monkeypatch.context() as v23:
+        v23.setattr(schema, "REVISIONS", schema.REVISIONS[:23])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            for owner in "ab":
+                Customers(conn).create(owner, owner + "@test.invalid", "unused")
+            conn.execute("INSERT INTO organizations(id,owner_id,name) VALUES ('o','a','Team')")
+            conn.execute("INSERT INTO organization_members(owner_id,organization_id,member_id,role) "
+                         "VALUES ('a','o','a','owner'),('a','o','b','member')")
+            conn.execute("INSERT INTO customer_files(id,owner_id,name) VALUES ('f','b','note')")
+    backup(source, snapshot)
+    upgraded = tmp_path / "v24.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM team_shares").fetchone()[0] == 0
+        conn.execute("INSERT INTO team_shares(id,owner_id,team_owner_id,organization_id,file_id) "
+                     "VALUES (?,'b','a','o','f')", ("1" * 32,))
+        conn.execute("DELETE FROM organization_members WHERE member_id='b'")
+        assert conn.execute("SELECT count(*) FROM team_shares").fetchone()[0] == 0
         schema.verify_integrity(conn)

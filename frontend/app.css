@@ -868,3 +868,11 @@ label { color: var(--text-soft); }
 :root[data-theme="light"] .model-provider-heading h3,:root[data-theme="light"] .model-registry-title strong,
 :root[data-theme="light"] .model-usage-stat strong { color: var(--text); }
 .connection-parts { display: contents; }
+#teamWorkspace .card + .card { margin-top: 18px; }
+.team-share { border-bottom: 1px solid var(--line); padding: 11px 0; }
+.team-share:last-child { border-bottom: 0; }
+.team-share > summary { cursor: pointer; font-size: 12px; }
+.team-share > summary .task-meta { display: block; margin-top: 4px; }
+.team-share-body { margin-top: 12px; padding-left: 14px; border-left: 2px solid var(--line-strong); }
+.team-share-body h4 { margin: 14px 0 6px; }
+.team-instructions { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; font-size: 12px; }

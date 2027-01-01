@@ -131,6 +131,7 @@ def _check_storage(run_dir, db_path, check):
         21: "name='ai_spending'",
         22: "name='email_updates'",
         23: "name='two_step_sign_in'",
+        24: "name='team_shares'",
     }
     check(
         current == len(schema.REVISIONS)
