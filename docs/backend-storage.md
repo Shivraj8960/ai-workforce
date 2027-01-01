@@ -8,7 +8,7 @@ advisory lock while running. A second worker must not recover the first one's
 tasks. Startup may bootstrap an empty file, never upgrade an existing schema.
 Importing `main` does not initialize storage.
 
-The application schema is at revision **12**. Revision 3 adds identity, sessions,
+The application schema is at revision **24**. Revision 3 adds identity, sessions,
 one-time challenges, security events, workspace files, and API usage. Revision
 4 adds persistent workforce profiles, task controls and progress, workforce
 state projections, inter-agent messages, and provider-call metrics. Revision 5
@@ -30,6 +30,20 @@ Revision 11 incorporates the Phase 4 agent schema. Revision 12 adds an
 owner-scoped append-only provider-operation event ledger with bounded state
 transitions, request/idempotency/payload digests, owner-safe foreign keys and a
 zero-network-attempt constraint. It stores no credentials or request bodies.
+
+| Revision | Adds |
+| --- | --- |
+| 13, 15 | HTML deliverables; workspace files up to 10 MiB |
+| 14 | The five newer built-in employees |
+| 16 | Connected apps and their requests |
+| 17 | Automations |
+| 18, 19 | Steps on a customer's computer; recordings and approval rules |
+| 20 | Account deletion |
+| 21 | AI spending and limits |
+| 22 | Emails about work |
+| 23 | Two-step sign-in |
+| 24 | Sharing inside a team |
+
 An approved offline import
 accepts a complete unversioned Phase 4 workforce store with migration ledger
 1–8. Its ledger and browser sessions become `agent_schema_migrations` and
@@ -161,8 +175,9 @@ A reused file name gets a number, so earlier work is not replaced.
 Every workspace starts with eleven employees: Researcher, Analyst, Writer,
 Designer, Executor, Reviewer, Developer, QA Engineer, Project Manager, Marketer
 and Sales. Specialties are validated by the application; revision 14 leaves only
-a format check in SQLite. The Developer and QA Engineer cannot run code yet, and
-their instructions forbid claiming that they did.
+a format check in SQLite. The Developer and QA Engineer can run code only with the
+optional runner described below. Otherwise their instructions forbid claiming that
+they did.
 
 ### Tools an agent uses by itself
 
@@ -292,6 +307,10 @@ overrides use `<PROVIDER>_MODEL`.
 | Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
 | NVIDIA NIM | `NVIDIA_API_KEY` | `meta/llama-3.3-70b-instruct` |
 | OpenRouter | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` |
+| Mercury | `INCEPTION_API_KEY` | `mercury-2` |
+| DeepSeek | `DEEPSEEK_API_KEY` | none, set `DEEPSEEK_MODEL` |
+| Mistral | `MISTRAL_API_KEY` | none, set `MISTRAL_MODEL` |
+| `compatible`, any service with OpenAI's interface | `NEX_AI_OPENAI_COMPAT_API_KEY` | none, set `NEX_AI_OPENAI_COMPAT_MODEL` and `NEX_AI_OPENAI_COMPAT_BASE_URL` |
 | Ollama | None (local loopback only) | `llama3.2:3b` |
 
 Provider credentials belong in the backend's secret manager/environment, never
@@ -318,7 +337,8 @@ not activate billing or verify a real payment processor.
 
 Payment processing remains disabled in the application. Stripe and Razorpay
 test-mode transport classes implement checkout/order, refund, and cancellation
-requests, but billing routes do not register or invoke them. They accept only
+requests. Billing routes use them only in development with mock payments, through a
+stand-in that opens no connection. They accept only
 test-key prefixes; tests supply mocked HTTP responses, and no provider was
 contacted. Directly invoking a transport with its default HTTPS transport can
 contact the corresponding provider test API, so that requires separate

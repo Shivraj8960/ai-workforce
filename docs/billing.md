@@ -1,7 +1,7 @@
 # Billing and team workspace
 
 Billing is stored in the application's SQLite database at schema revision 24.
-An existing revision-11 database is not migrated automatically at startup; use
+An existing database of an older revision is not migrated automatically at startup; use
 the existing approved offline backup/migration procedure before deploying this
 code. No live database migration is part of the implementation or test flow.
 

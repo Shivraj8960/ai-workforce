@@ -58,6 +58,10 @@ Firefox and WebKit are not supported by this initial browser adapter. CAPTCHA,
 MFA, browser password stores, saved credentials, private profiles, arbitrary
 downloads, and website or browser security bypasses are explicitly unsupported.
 
+The Local Agent is the exception for sign-ins. A customer can sign in to a website once on
+their own computer and let an approved job use that sign-in. See
+[Saved sign-ins](local_agent/README.md#saved-sign-ins).
+
 ### Local Agent Linux compatibility
 
 | Capability | X11 session | GNOME Wayland session |

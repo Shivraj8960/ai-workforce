@@ -24,14 +24,18 @@ application databases need the [verified offline upgrade](backend-storage.md).
 | `NEX_PUBLIC_ORIGIN` | Exact HTTPS origin serving the dashboard at `/`, without a trailing slash or path. Required in staging/production. |
 | `NEX_CORS_ORIGINS` | Comma-separated exact HTTPS origins; required in staging/production, no wildcard or credentialed CORS. |
 | `NEX_TRUSTED_HOSTS` | Explicit comma-separated hostnames accepted by the backend; required in staging/production and must include the public-origin host. |
-| `NEX_AI_CREDENTIAL_ENCRYPTION_KEY` | Base64-encoded 32-byte key for encrypted customer model credentials. Staging/production may instead use a versioned key ring and active key version. |
+| `NEX_AI_CREDENTIAL_ENCRYPTION_KEY` | Base64-encoded 32-byte key for encrypted customer model credentials. Instead, `NEX_AI_CREDENTIAL_ENCRYPTION_KEYS` takes a JSON object of numbered keys, and `NEX_AI_CREDENTIAL_ACTIVE_KEY_VERSION` names the one for new secrets. Required in staging/production. |
 | `NEX_SMTP_HOST`, `NEX_SMTP_FROM` | SMTP relay hostname and authorized sender address; required in staging/production. |
 | `NEX_SMTP_SECURITY`, `NEX_SMTP_PORT` | `starttls` (default, port 587) or `tls` (implicit TLS, port 465); both verify the server certificate. Plain `local` mode is for an unauthenticated loopback test sink in development only. |
 | `NEX_SMTP_USER`, `NEX_SMTP_PASSWORD` | Supply both through the server's secret manager if the relay requires authentication. |
+| `NEX_AI_PROVIDER` and its key | A hosted AI provider, required in production. See [workforce providers](backend-storage.md#workforce-providers). |
 | `NEX_DATABASE_PATH` | Absolute path to an owner-private SQLite database; staging must use its own isolated file and never a production path. |
 | `NEX_WORKFLOW_CONCURRENCY`, `NEX_MAX_CONCURRENT_WORKFLOWS` | Worker limits, bounded at startup. |
 | `NEX_MAX_UPLOAD_BYTES` | Request-body cap for file/knowledge uploads, bounded at startup. |
-| `NEX_BILLING_PROVIDER`, `NEX_BILLING_LIVE_ENABLED` | Keep billing `disabled` and live billing `false`. `true` is rejected; Stripe/Razorpay test-mode transports are not wired to billing routes and their tests use mocked responses. |
+| `NEX_BILLING_PROVIDER`, `NEX_BILLING_LIVE_ENABLED` | Keep billing `disabled` and live billing `false`. `true` is rejected. See [payment safety](billing.md#payment-safety). |
+
+Optional settings: search, spending limit, code runner, connected apps and the address for
+alerts are in `deploy/nex-ai.env.example` and [Deployment](../deploy/README.md).
 
 Keep signing, rate-limit, service and SMTP credentials out of frontend files.
 Serve `frontend/` over HTTPS and route API requests to the backend on the
@@ -47,14 +51,18 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 
 | Access | Endpoints |
 | --- | --- |
-| Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification` |
+| Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification`, `GET /billing/plans`, `GET /connections/client.json` (the sign-in identity of this server for connected apps) |
+| Own key or signature | `POST /hooks/{automation}` (`X-NEX-Hook-Key`), `POST /billing/webhooks/{provider}` (signed, refused while payments are disabled) |
 | Single-use grant | `POST /auth/refresh` (`refresh_token`), `POST /auth/verify-email` (`token`), `POST /auth/reset-password` (`token`, `new_password`), `POST /computer/agent/pair` (pairing code and device details) |
 | Customer session | `GET /auth/me`, `GET, PUT /auth/emails`, `GET /auth/two-step`, `POST /auth/two-step/{start,confirm,recovery-codes,disable}`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate`, `POST /auth/export` (ZIP file, five per hour), `POST /auth/delete` (`current_password`, `email`) |
 | Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET, POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject,pause,resume,cancel,assign}`, `GET /tasks/{id}/messages`, `GET, POST /agents`, `POST /agents/{name}/{configure,pause,resume}`, `GET /agents/{name}/{history,memory,activity}`, `GET /workforce`, `GET /workforce/{status,history,memory}`, `POST /workforce/run` |
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
+| Own work | `/workflows` (plans, approvals, events, deliverables), `GET /first-task`, `/automations`, `/connections` (apps and their requests), `GET /workforce/approvals`, `GET /workforce/computers`, `/computer/steps`, `/computer/recordings`, emergency stops under `/workforce` and `/projects` |
+| Own settings and knowledge | `/models` (choice, own keys, spending limit), `/knowledge` |
+| Own team and billing | `/billing`, `/team`. Changes need the owner or a billing administrator of the team. |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
 | Verified workspace or platform administrator | `GET /workspace/audit`, `DELETE /employees/{name}` for unused, non-built-in employees in the caller's workspace |
-| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/two-step/disable`, `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account) |
+| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/two-step/disable`, `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account), `POST /admin/customers/{id}/ai-limit`, `GET /admin/errors`, `POST /admin/errors/{id}/solved`, `/billing/admin` |
 | Dedicated device credential | The existing Local Agent uses its device bearer at `/computer/agent/ws`, then sends `agent_hello` with the matching device ID. The dashboard does not open this socket. |
 
 Workforce provider authorization, environment settings, built-in provider
@@ -149,7 +157,7 @@ runtime. Run `python -m pytest -q -rs` from `backend/` and
 `python -m pytest -q -rs local_agent/tests` from the repository root, with
 `PLAYWRIGHT_BROWSERS_PATH` set to a private test-only browser directory. The
 fixtures use temporary SQLite files, synthetic credentials, loopback SMTP and
-a loopback HTTP server. Run `node --test frontend/test_app_api.test.mjs` for
+a loopback HTTP server. Run `node --test frontend/*.test.mjs` for
 client-side credential, navigation and refresh checks. `python nex_config.py
 --check` from `backend/` validates runtime configuration without displaying
 values.
