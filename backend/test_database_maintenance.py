@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 19
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 20
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 20
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 20
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -478,7 +478,7 @@ def test_revision13_keeps_existing_deliverables_and_their_guards(tmp_path, monke
     db = Database(upgraded)
     with db.transaction() as conn:
         assert [tuple(row) for row in conn.execute("SELECT * FROM workflow_deliverables")] == before
-        assert [tuple(row) for row in conn.execute(guards)] == rules
+        assert [tuple(row) for row in conn.execute(guards) if row[1] != "workflow_deliverables_closed"] == rules
         assert len(rules) == 3
         conn.execute("UPDATE workflow_deliverables SET format='html'")
     with pytest.raises(sqlite3.IntegrityError, match="Owner cannot change"), db.transaction() as conn:
@@ -569,12 +569,14 @@ def test_revision16_adds_connected_apps_and_keeps_everything_else(tmp_path, monk
             schema.install(conn)
             Customers(conn).create("a", "a@test.invalid", "unused")
             conn.execute("INSERT INTO customer_files(id,owner_id,name,content) VALUES ('f','a','f.txt',?)", (b"kept",))
-            old = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+            old = {row[0]: row[1] for row in conn.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name<>'customers'")}
     backup(source, snapshot)
     upgraded = tmp_path / "v16.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).transaction() as conn:
-        new = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+        new = {row[0]: row[1] for row in conn.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name<>'customers'")}
         assert old.items() <= new.items()
         assert {"app_connections", "app_tools", "app_sign_ins", "app_actions"} <= set(new)
         assert conn.execute("SELECT content FROM customer_files").fetchone()[0] == b"kept"
@@ -608,12 +610,14 @@ def test_revision18_adds_computer_proposals_and_keeps_automations(tmp_path, monk
         with closing(sqlite3.connect(source)) as conn, atomic(conn):
             schema.install(conn)
             Customers(conn).create("a", "a@test.invalid", "unused")
-            old = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+            old = {row[0]: row[1] for row in conn.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name<>'customers'")}
     backup(source, snapshot)
     upgraded = tmp_path / "v18.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        new = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+        new = {row[0]: row[1] for row in conn.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name<>'customers'")}
         assert old.items() <= new.items() and "computer_proposals" in new
         assert conn.execute("SELECT id FROM customers").fetchone()[0] == "a"
         schema.verify_integrity(conn)
@@ -655,4 +659,29 @@ def test_revision19_keeps_step_lists_and_adds_recordings_and_rules(tmp_path, mon
         for change in ("expires_at=expires_at+1", "kind='exact'", "hosts_json='[1]'", "owner_id='b'"):
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute("UPDATE computer_rules SET " + change)
+        schema.verify_integrity(conn)
+
+
+def test_revision20_adds_account_deletion_and_keeps_accounts(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v19.db", tmp_path / "v19.snapshot"
+    with monkeypatch.context() as v19:
+        v19.setattr(schema, "REVISIONS", schema.REVISIONS[:19])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            for owner in "ab":
+                Customers(conn).create(owner, owner + "@test.invalid", "unused")
+    backup(source, snapshot)
+    upgraded = tmp_path / "v20.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT id,is_active,deleted_at FROM customers ORDER BY id")] == [
+            ("a", 1, None), ("b", 1, None)]
+        conn.execute("UPDATE customers SET deleted_at=1,is_active=0 WHERE id='a'")
+        for change in ("is_active=1", "email='x@test.invalid'", "deleted_at=NULL"):
+            with pytest.raises(sqlite3.IntegrityError, match="Account is deleted"):
+                conn.execute(f"UPDATE customers SET {change} WHERE id='a'")
+        # Work that ends late cannot bring data back into the account.
+        for owner in "ab":
+            conn.execute("INSERT INTO projects(id,owner_id,name,goal) VALUES (?,?,'n','g')", ("P-" + owner, owner))
+        assert [row[0] for row in conn.execute("SELECT id FROM projects")] == ["P-b"]
         schema.verify_integrity(conn)

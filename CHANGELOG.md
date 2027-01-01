@@ -35,8 +35,14 @@
   use one on a real computer. Update the Local Agent to get this.
 - Fixed: an error or a strange answer from a vision provider could end in an internal
   server error. It is now a failed capture, and nothing is stored.
-- Added SQLite schema revision 19 for recordings and rules. It needs the documented
-  offline migration.
+- Customers can download all their data as a ZIP file under Account, without passwords and
+  keys.
+- Customers can delete their account for good. Everything they stored is erased and
+  overwritten, and only payment records stay, without name and address. Platform
+  administrators can do the same for a deactivated account.
+- Deleted content is overwritten in the database file from now on.
+- Added SQLite schema revisions 19 (recordings and rules) and 20 (account deletion). They
+  need the documented offline migration.
 - Fixed: the Workforce page redrew the chosen workflow every three seconds, which
   threw away edits to the plan and emptied the list of recent events. Returning to
   the page quickly could also show the workflow that was chosen before.
