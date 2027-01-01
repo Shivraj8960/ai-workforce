@@ -28,13 +28,21 @@ APPS = (
     _google("docs", "Google Docs", "docsmcp", "drive.readonly", "drive.file", "documents.readonly", "documents"),
     {"name": "github", "label": "GitHub", "url": "https://api.githubcopilot.com/mcp/",
      "issuer": "https://github.com/login/oauth", "scopes": ()},
+    # https://developers.hubspot.com/docs/apps/developer-platform/build-apps/create-a-custom-mcp-connector
+    # The person who signs in chooses the access there. HubSpot does not accept scopes from here.
+    {"name": "hubspot", "label": "HubSpot CRM", "url": "https://mcp.hubspot.com/",
+     "issuer": "https://mcp.hubspot.com", "scopes": ()},
+    # Not an MCP server, see whatsapp.py. The two numbers complete the address.
+    {"name": "whatsapp", "label": "WhatsApp Business", "url": "https://graph.facebook.com/", "issuer": None,
+     "scopes": (), "parts": ("Messaging account ID", "Phone number ID")},
 )
 
 
 def offered():
     """What the form shows. `sign_in` tells whether the operator prepared browser sign-in."""
     clients = app_sign_in.registered_clients()
-    return [{"name": app["name"], "label": app["label"], "url": app["url"], "sign_in": app["issuer"] in clients}
+    return [{"name": app["name"], "label": app["label"], "url": app["url"], "sign_in": app["issuer"] in clients,
+             "parts": app.get("parts", ())}
             for app in APPS]
 
 

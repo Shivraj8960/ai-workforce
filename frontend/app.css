@@ -857,3 +857,4 @@ label { color: var(--text-soft); }
 }
 :root[data-theme="light"] .model-provider-heading h3,:root[data-theme="light"] .model-registry-title strong,
 :root[data-theme="light"] .model-usage-stat strong { color: var(--text); }
+.connection-parts { display: contents; }

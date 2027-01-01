@@ -273,7 +273,7 @@ Customers can connect business apps, so employees read from them and prepare
 changes that the customer approves one by one. This is off by default
 (`NEX_APP_CONNECTIONS=disabled`). It needs `NEX_AI_CREDENTIAL_ENCRYPTION_KEY` and
 an https `NEX_PUBLIC_ORIGIN`. Many apps accept NEX AI without preparation or work
-with an access token. Google and GitHub need one client registered by the operator:
+with an access token. Google, GitHub and HubSpot need one client registered by the operator:
 
 1. Google: in the Google Cloud console, enable the Workspace APIs and their MCP
    services as described in
@@ -288,6 +288,37 @@ with an access token. Google and GitHub need one client registered by the operat
 
 GitHub works without a registered client if the customer enters a fine-grained
 access token that is limited to the repositories they want to share.
+
+HubSpot: create an MCP connector in your HubSpot account under Development, MCP
+Connectors, as described in
+<https://developers.hubspot.com/docs/apps/developer-platform/build-apps/create-a-custom-mcp-connector>,
+with the redirect URL above. Put its client ID and secret into
+`NEX_APP_OAUTH_CLIENTS` with `https://mcp.hubspot.com` as the key. Each customer
+chooses the access when signing in.
+
+WhatsApp Business needs no registration by the operator. The customer enters the
+messaging account ID, the phone number ID and a system user token of their own Meta
+app (<https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started>).
+NEX AI sends approved text templates, and free text within 24 hours after a person
+wrote. Meta bills the customer for messages. Templates with pictures, sign-in codes
+or changing links cannot be sent from here. NEX AI does not receive WhatsApp
+messages or delivery reports itself; n8n can pass incoming messages on, see below.
+
+### Automations and n8n
+
+Customers repeat a completed workflow under Automations. Schedules need no setup.
+An automation that another system starts shows an address and a key once. The address
+is built from `NEX_PUBLIC_ORIGIN`. In n8n:
+
+1. Add an HTTP Request node with the method POST and the address from NEX AI.
+2. Under Authentication choose Generic Credential Type, then Header Auth. Enter
+   `X-NEX-Hook-Key` as the name and the key as the value.
+3. Send a JSON body of at most 64 KB. Employees read it as data, never as orders.
+4. Optional: send a header `Idempotency-Key` with the ID of the event, such as the
+   WhatsApp message ID, so that a repeated delivery starts only one run.
+
+The answer 202 means that the run was recorded. Each run waits for approval unless
+the customer chose otherwise for this automation.
 
 ### View Logs
 

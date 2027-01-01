@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from ai_credentials import CredentialStorageError, decrypt, encrypt
 from database.repositories import Conflict, NotFound
-from . import app_sign_in, known_apps, mcp_client, outbound
+from . import app_sign_in, known_apps, mcp_client, outbound, whatsapp
 from .mcp_client import AppError, Refused, SignInNeeded
 
 
@@ -187,6 +187,15 @@ class Connections:
 
 # --- Contacting an app. Always outside a transaction. ---
 
+def _list_tools(target):
+    return (whatsapp if whatsapp.handles(target.url) else mcp_client).list_tools(target)
+
+
+def _call_tool(target, tool, arguments):
+    return (whatsapp if whatsapp.handles(target.url) else mcp_client).call_tool(target, tool, arguments)
+
+
+
 def _target(row, secret):
     oauth = secret.get("oauth")
     return mcp_client.Target(secret["url"], oauth["access"] if oauth else secret.get("token"), row["protocol"])
@@ -239,7 +248,7 @@ def refresh(db, owner, connection_id, *, signed_in=False):
             if row["auth"] != "token":
                 mcp_client.list_tools(mcp_client.Target(secret["url"], None, row["protocol"]))
             raise SignInNeeded
-        protocol, tools = contact(db, owner, connection_id, mcp_client.list_tools)
+        protocol, tools = contact(db, owner, connection_id, _list_tools)
         if row["auth"] == "none" and app_sign_in.published(secret["url"]):
             # Some apps, such as Google's, list their tools to everybody and refuse every use.
             raise SignInNeeded
@@ -308,14 +317,14 @@ class Apps:
 
     def __init__(self, db, owner, names=(), *, may_change=True):
         self.may_change = may_change
-        self.db, self.owner, self.ids, self.cycle = db, owner, {}, 0
+        self.db, self.owner, self.ids, self.hosts, self.cycle = db, owner, {}, {}, 0
         self.requests, self.answers = [], {}
         with db.read() as conn:
             usable = Connections(conn, owner).usable()
             for name in names:
                 if name in usable:
-                    self.ids[name] = conn.execute(
-                        "SELECT id FROM app_connections WHERE owner_id=? AND name=?", (owner, name)).fetchone()[0]
+                    self.ids[name], self.hosts[name] = conn.execute(
+                        "SELECT id,host FROM app_connections WHERE owner_id=? AND name=?", (owner, name)).fetchone()
 
     def describe(self, name):
         with self.db.read() as conn:
@@ -351,12 +360,15 @@ class Apps:
         _check(tool["schema"], arguments)
         if row["mode"] == "read":
             worked, answer = contact(self.db, self.owner, self.ids[name],
-                                     lambda target: mcp_client.call_tool(target, tool, arguments))
+                                     lambda target: _call_tool(target, tool, arguments))
             if not worked:
                 raise AppError("The app reported a problem: " + answer[:1500])
             return answer
         if not self.may_change:
             raise AppError("Another task of this plan finishes the work and asks for changes. Describe what it needs.")
+        if self.hosts[name] == whatsapp.HOST:
+            # The employee can still correct a mistake now. After the approval nobody can.
+            contact(self.db, self.owner, self.ids[name], lambda target: whatsapp.check(target, tool, arguments))
         request = {"app": name, "tool": tool_name, "arguments": json.loads(text), "tool_digest": row["digest"],
                    "cycle": self.cycle}
         # A corrected draft replaces what earlier drafts asked of the same tool.
@@ -463,7 +475,7 @@ class Actions:
 def perform(db, owner, row, tool):
     """Send an approved request once and record what is known about the outcome."""
     try:
-        worked, text = contact(db, owner, row["connection_id"], lambda target: mcp_client.call_tool(
+        worked, text = contact(db, owner, row["connection_id"], lambda target: _call_tool(
             target, tool, json.loads(row["arguments_json"])))
         status = "completed" if worked else "failed"
     except Refused as exc:

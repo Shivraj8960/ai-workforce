@@ -16,6 +16,7 @@ from database.repositories import Customers
 from test_browser_auth import _launch_chromium, browser_origin  # noqa: F401 - shared fixture
 from test_connections import MAIL, URL, call, certificate, world  # noqa: F401 - shared fixtures
 from test_deliverables import ACCEPT, HANDOFF
+from test_whatsapp import ACCOUNT, NUMBER, TOKEN as SYSTEM_TOKEN, Graph
 from workforce import app_sign_in
 
 
@@ -161,7 +162,26 @@ def test_tokens_presets_and_disconnecting(page, world):  # noqa: F811
     form.locator("[name=app]").select_option("gmail")
     assert form.locator("[name=url]").input_value() == "https://gmailmcp.googleapis.com/mcp/v1"
     expect(page.locator("#appHint")).to_contain_text("operator of this server must register")
+    form.locator("[name=app]").select_option("whatsapp")
+    expect(form.locator("[name=url]")).to_be_hidden()
+    world.graph = Graph()
+    form.get_by_label("Messaging account ID").fill(ACCOUNT)
+    form.get_by_label("Phone number ID").fill(NUMBER)
+    form.get_by_label("Access token").fill(SYSTEM_TOKEN)
+    page.screenshot(path=str(page.shots / "whatsapp-connect.png"), full_page=True)
+    form.locator("button").click()
+    expect(page.locator("#appMessage")).to_contain_text("whatsapp is connected")
+    whatsapp_card = page.locator("[data-app-connection]")
+    whatsapp_card.get_by_text("Suggest:").click()
+    assert whatsapp_card.locator("select").evaluate_all("items => items.map(item => item.value)") == [
+        "read", "read", "approve", "approve"]
+    page.screenshot(path=str(page.shots / "whatsapp.png"), full_page=True)
+    page.once("dialog", lambda dialog: dialog.accept())
+    whatsapp_card.get_by_text("Disconnect").click()
+    expect(whatsapp_card).to_have_count(0)
+    form.locator("[name=app]").select_option("whatsapp")
     form.locator("[name=app]").select_option("")
+    expect(form.locator("[name=url]")).to_be_visible()
     connect(page, token="wrong-token-123")
     expect(page.locator("#appMessage")).to_have_text("The app did not accept the access token.")
     connect(page, token="synthetic-token-1")

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added HubSpot CRM and WhatsApp Business to the connected apps. HubSpot works with
+  the browser sign-in after the operator registered a connector. WhatsApp sends
+  approved text templates and answers through Meta's Cloud API. The customer approves
+  the complete text, and it is compared with the template again before sending.
 - Added automations: a workflow that completed once can be repeated on a schedule
   or started by another system, such as n8n, with a key of its own. Each run asks
   for approval, unless the customer approved that exact plan for every run.

@@ -132,7 +132,8 @@ async function renderConnections() {
                         autocomplete="off" title="2 to 30 small letters, digits or hyphens"></label>
                     <label>Address (MCP server) <input name="url" type="url" maxlength="2000" placeholder="https://" required
                         autocomplete="off" spellcheck="false"></label>
-                    <label>Access token (optional) <input name="token" type="password" minlength="8"
+                    <span id="appParts" class="connection-parts"></span>
+                    <label><span id="appTokenLabel">Access token (optional)</span> <input name="token" type="password" minlength="8"
                         maxlength="8000" autocomplete="new-password" spellcheck="false"></label>
                     <button type="submit">Connect</button>
                 </form><p class="task-meta" id="appHint">Leave the token empty to sign in with your browser.</p></section>`
@@ -189,8 +190,19 @@ async function renderConnections() {
         const form = event.target.form;
         const app = apps.find(item => item.name === event.target.value);
         form.elements.name.value = app?.name || "";
+        // Some apps have no address to type, but numbers that complete it.
+        const parts = app?.parts || [];
         form.elements.url.value = app?.url || "";
-        document.getElementById("appHint").textContent = !app || app.sign_in
+        form.elements.url.disabled = parts.length > 0;
+        form.elements.url.closest("label").hidden = parts.length > 0;
+        form.elements.token.required = parts.length > 0;
+        document.getElementById("appTokenLabel").textContent = parts.length ? "Access token" : "Access token (optional)";
+        document.getElementById("appParts").innerHTML = parts.map(label => `<label>${escapeHtml(label)}
+            <input name="part" inputmode="numeric" pattern="[0-9]{5,30}" maxlength="30" required
+                autocomplete="off" title="Digits only"></label>`).join("");
+        document.getElementById("appHint").textContent = app?.name === "whatsapp"
+            ? "Both numbers are on the API setup page of your Meta app. Use the token of a system user with the permissions whatsapp_business_messaging and whatsapp_business_management."
+            : !app || app.sign_in
             ? "Leave the token empty to sign in with your browser."
             : app.name === "github"
                 ? "Use a fine-grained access token from GitHub that covers only the repositories you want to share."
@@ -202,10 +214,11 @@ async function renderConnections() {
         const button = form.querySelector("button[type=submit]");
         if (form.id === "appConnect") {
             const token = form.elements.token.value.trim();
+            const parts = [...form.querySelectorAll("[name=part]")].map(item => item.value.trim());
             void run(button, async () => outcome(await api("/connections", {
                 method: "POST",
                 body: {
-                    name: form.elements.name.value.trim(), url: form.elements.url.value.trim(),
+                    name: form.elements.name.value.trim(), url: form.elements.url.value.trim() + parts.join("/"),
                     ...(token ? { token } : {}),
                 },
             })));

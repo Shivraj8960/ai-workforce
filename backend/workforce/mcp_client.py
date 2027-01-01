@@ -150,7 +150,7 @@ class Conversation:
     def result(message, reply):
         error = (message or {}).get("error")
         if isinstance(error, dict):
-            raise Refused("The app reported an error: " + _line(error.get("message"), 300))
+            raise Refused("The app reported an error: " + one_line(error.get("message"), 300))
         result = (message or {}).get("result")
         if reply.status >= 500:
             raise AppError("The app had an internal error.", reached=True)
@@ -194,7 +194,7 @@ class Conversation:
                 pass  # The server drops an idle session by itself.
 
 
-def _line(value, limit):
+def one_line(value, limit):
     return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:limit] if isinstance(value, str) else ""
 
 
@@ -212,8 +212,8 @@ def _tool(item):
     except (ValueError, RecursionError):
         return None
     hints = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
-    return {"name": name, "title": _line(item.get("title") or hints.get("title"), 200),
-            "description": _line(item.get("description"), 2000), "schema": schema,
+    return {"name": name, "title": one_line(item.get("title") or hints.get("title"), 200),
+            "description": one_line(item.get("description"), 2000), "schema": schema,
             # A hint only. It pre-selects a choice for the customer and never grants anything.
             "reads_only": hints.get("readOnlyHint") is True}
 
@@ -289,9 +289,9 @@ def _text(result):
         elif isinstance(resource.get("text"), str):
             parts.append(resource["text"])
         elif item.get("type") == "resource_link":
-            parts.append(f"[link: {_line(item.get('name'), 200)} {_line(item.get('uri'), 500)}]")
+            parts.append(f"[link: {one_line(item.get('name'), 200)} {one_line(item.get('uri'), 500)}]")
         else:
-            parts.append(f"[{_line(item.get('type'), 30) or 'content'} left out]")
+            parts.append(f"[{one_line(item.get('type'), 30) or 'content'} left out]")
     text = "\n".join(parts).strip()
     if not text and result.get("structuredContent") is not None:
         text = json.dumps(result["structuredContent"], ensure_ascii=False)

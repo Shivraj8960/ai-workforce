@@ -25,7 +25,7 @@ from test_deliverables import ACCEPT, HANDOFF
 from test_workforce import team, wait_for_workflow  # noqa: F401 - shared fixture
 from workforce import app_sign_in, connections, known_apps, mcp_client, outbound
 
-HOSTS = ("crm.example.com", "login.example.com")
+HOSTS = ("crm.example.com", "login.example.com", "graph.facebook.com")
 URL = "https://crm.example.com/mcp/v1?key=secret-in-address"
 TOKEN = "synthetic-token-1"
 FIND = {"name": "find_customer", "description": "Finds a customer.", "annotations": {"readOnlyHint": True},
@@ -63,6 +63,7 @@ class World:
         self.answer = lambda name, args: {"content": [{"type": "text", "text": f"{name} ok"}]}
         self.status, self.raw, self.challenge = None, None, 'Bearer resource_metadata="https://crm.example.com/meta"'
         self.issuer, self.server, self.forms, self.issued = "https://login.example.com", {}, [], 0
+        self.graph = None  # Answers for graph.facebook.com, see test_whatsapp.py.
         self.resource = {"resource": "https://crm.example.com/mcp", "scopes_supported": ["crm.read"],
                          "authorization_servers": [self.issuer]}
 
@@ -93,6 +94,8 @@ def world(certificate, monkeypatch):
 
         def do_GET(self):
             path = urlsplit(self.path).path
+            if self.headers["Host"] == "graph.facebook.com":
+                return self.send(*world.graph("GET", self.path, self.headers, None))
             world.methods.append("GET " + self.headers["Host"] + path)
             if self.headers["Host"] == "crm.example.com" and path == "/meta":
                 return self.send(200, world.resource)
@@ -110,6 +113,8 @@ def world(certificate, monkeypatch):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             path = urlsplit(self.path).path
+            if self.headers["Host"] == "graph.facebook.com":
+                return self.send(*world.graph("POST", self.path, self.headers, json.loads(body)))
             if path == "/register":
                 world.methods.append("register")
                 return self.send(201, {"client_id": "registered", "client_secret": "client-secret"})
@@ -469,7 +474,40 @@ def test_the_form_offers_apps_and_tells_which_ones_the_operator_prepared(team, w
     assert {app["name"] for app in shown["apps"] if app["sign_in"]} == {"gmail", "calendar", "sheets", "drive", "docs"}
     assert "s3cret" not in json.dumps(shown)
     for app in known_apps.APPS:
-        assert outbound.https_address(app["url"]) and outbound.https_address(app["issuer"])
+        assert outbound.https_address(app["url"])
+        assert outbound.https_address(app["issuer"]) or app["name"] == "whatsapp"
+
+
+def test_hubspot_signs_in_as_its_published_documents_require(monkeypatch):
+    """Both documents are copies of what mcp.hubspot.com published on 2027-01-01."""
+    base = "https://mcp.hubspot.com"
+    documents = {
+        base + "/.well-known/oauth-protected-resource": {
+            "resource": base, "authorization_servers": [base], "scopes_supported": []},
+        base + "/.well-known/oauth-authorization-server": {
+            "issuer": base, "authorization_endpoint": base + "/oauth/authorize/user",
+            "token_endpoint": base + "/oauth/v3/token", "scopes_supported": [], "response_types_supported": ["code"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post"], "code_challenge_methods_supported": ["S256"]}}
+    monkeypatch.setattr(app_sign_in, "_fetch", documents.get)
+    monkeypatch.setenv("NEX_PUBLIC_ORIGIN", "https://nex.example.com")
+    url = next(app["url"] for app in known_apps.APPS if app["name"] == "hubspot")
+    with pytest.raises(mcp_client.AppError, match="operator of NEX AI must register"):
+        app_sign_in.begin(url)
+    monkeypatch.setenv("NEX_APP_OAUTH_CLIENTS", json.dumps({base: {"client_id": "id-1", "client_secret": "s3cret"}}))
+    address, _state, grant = app_sign_in.begin(url, usual_scopes=known_apps.usual_scopes(url))
+    asked = dict(parse_qsl(urlsplit(address).query))
+    assert address.startswith(base + "/oauth/authorize/user?") and "scope" not in asked and "s3cret" not in address
+    assert asked["redirect_uri"] == "https://nex.example.com/connected.html" and asked["code_challenge_method"] == "S256"
+    sent = []
+
+    def answer(method, target, **options):
+        sent.append((target, dict(parse_qsl(options["body"].decode())), options["headers"]))
+        return outbound.Reply(200, {}, b'{"access_token":"a","refresh_token":"r2","token_type":"bearer","expires_in":1800}')
+
+    monkeypatch.setattr(outbound, "request", answer)
+    renewed = app_sign_in.renew(app_sign_in.finish(grant, "code-1"))
+    assert [(target, form["client_secret"]) for target, form, _ in sent] == [(base + "/oauth/v3/token", "s3cret")] * 2
+    assert all("Authorization" not in headers for _, _, headers in sent) and renewed["refresh"] == "r2"
 
 
 @pytest.mark.parametrize("value", ["x", "[]", '{"https://a.example": {}}', '{"http://a.example": {"client_id": "x"}}',
