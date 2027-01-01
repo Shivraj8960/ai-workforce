@@ -327,6 +327,15 @@ digest-only, and structurally constrained to `not_submitted` with zero network
 attempts. `NEX_BILLING_LIVE_ENABLED=true` and
 `NEX_BILLING_PROVIDER=stripe|razorpay` are rejected at startup.
 
+### The first task
+
+`GET /first-task` feeds the guide on the dashboard. It stores nothing and changes nothing: each
+step is read from the customer's own workflows. The guide is shown until the customer has
+finished a first workflow, and for seven days after that. Hiding it is remembered in the browser.
+It checks the model of the Writer with the same routing as real work, without calling a provider.
+New customers on a server whose models all run at an outside provider must first allow that under
+Knowledge, Retention & privacy. The guide leads there, and the customer decides.
+
 ### Emails about work
 
 With a mail server configured, customers get an email when a workflow is finished or has

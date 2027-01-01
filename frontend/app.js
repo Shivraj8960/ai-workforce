@@ -17,6 +17,7 @@ async function loadDashboard() {
         document.getElementById("headerStatusDot")?.classList.toggle("online", connected);
 
         if (customerSession.active()) {
+            void loadFirstTask();
             const [workforce, approvalResult] = await Promise.all([
                 api("/workforce/status"),
                 api("/workforce/approvals").catch(() => ({ approvals: [] })),
@@ -771,7 +772,8 @@ function formatExecutionResult(value) {
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
-                    renderKnowledgeDashboard("documents");
+                    renderKnowledgeDashboard(window.nexOpenKnowledgeSection || "documents");
+                    delete window.nexOpenKnowledgeSection;
                 } else if (item.textContent.trim() === "Execution") {
                     renderExecution();
                 } else if (item.textContent.trim() === "Devices") {

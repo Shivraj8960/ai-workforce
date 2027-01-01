@@ -409,7 +409,7 @@ def extract_handoff_context(result: str) -> str:
     return handoff
 
 
-_FAILURES = {
+FAILURES = {
     **spending.MESSAGES,
     "no_eligible_model": (
         "No enabled AI model can run this task. Enable a model under AI Models, or allow "
@@ -436,4 +436,4 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     return {"agent": agent, "status": "failed", "provider": None,
             "failure_analysis": {"failure_type": code},
             "retryable": code in {"temporary", "timeout", "network", "provider_error"},
-            "result": _FAILURES.get(code, "All AI providers failed.")}
+            "result": FAILURES.get(code, "All AI providers failed.")}

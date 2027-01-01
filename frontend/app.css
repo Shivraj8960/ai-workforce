@@ -12,6 +12,7 @@
     --text-muted: #78899b;
     --accent: #b8ef72;
     --accent-ink: #15220d;
+    --accent-hover: #c8f68b;
     --blue: #8ba7ff;
     --good: #79d7a4;
     --warn: #f3c472;
@@ -48,7 +49,7 @@ button {
     cursor: pointer;
     transition: transform .16s ease, background .16s ease, border-color .16s ease;
 }
-button:hover:not(:disabled) { transform: translateY(-1px); background: #c8f68b; }
+button:hover:not(:disabled) { transform: translateY(-1px); background: var(--accent-hover); }
 button:disabled { opacity: .55; cursor: wait; }
 button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
     outline: 2px solid var(--accent);
@@ -686,6 +687,7 @@ label { color: var(--text-soft); }
     --text-muted: #667789;
     --accent: #527d20;
     --accent-ink: #ffffff;
+    --accent-hover: #446a19;
     --blue: #315fab;
     --good: #247a50;
     --warn: #9a6818;
@@ -876,3 +878,16 @@ label { color: var(--text-soft); }
 .team-share-body { margin-top: 12px; padding-left: 14px; border-left: 2px solid var(--line-strong); }
 .team-share-body h4 { margin: 14px 0 6px; }
 .team-instructions { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; font-size: 12px; }
+.first-task { margin-bottom: 16px; }
+.first-task-steps { display: grid; gap: 12px; margin: 16px 0 0; padding: 0; list-style: none; }
+.first-task-steps li { display: flex; gap: 12px; color: var(--text-muted); font-size: 12px; }
+.first-task-steps li > div { min-width: 0; padding-top: 4px; }
+.first-task-steps p { max-width: 640px; margin: 6px 0 10px; color: var(--text-soft); line-height: 1.6; overflow-wrap: anywhere; }
+.first-task-steps .current strong { color: var(--text); font-size: 13px; }
+.first-task-mark {
+    display: grid; width: 26px; height: 26px; flex: 0 0 auto; place-items: center;
+    border: 1px solid var(--line-strong); border-radius: 50%; font-size: 11px; font-weight: 700;
+}
+.first-task-steps .current .first-task-mark { border-color: var(--accent); color: var(--text); }
+.first-task-steps .done .first-task-mark { border-color: transparent; background: var(--surface-muted); color: var(--good); }
+.first-task .card-header .wf-secondary { min-height: 32px; padding: 6px 11px; font-size: 11px; white-space: nowrap; }

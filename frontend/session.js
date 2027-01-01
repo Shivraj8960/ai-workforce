@@ -49,7 +49,7 @@ const customerSession = (() => {
     ]);
     const publicReadRoutes = new Set(["/billing/plans"]);
     const backgroundRoutes = new Set([
-        "/workforce/status", "/workflows", "/automations", "/projects", "/knowledge/bases",
+        "/workforce/status", "/first-task", "/workflows", "/automations", "/projects", "/knowledge/bases",
         "/workforce/approvals", "/files", "/knowledge/memories", "/knowledge/usage",
         "/knowledge/settings", "/computer/agent/commands", "/billing/overview",
         "/billing/notifications", "/billing/invoices", "/billing/usage",

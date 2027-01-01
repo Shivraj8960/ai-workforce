@@ -15,7 +15,7 @@ from fastapi import HTTPException
 
 import spending
 import work_updates
-from agent_executor import _FAILURES, strip_handoff
+from agent_executor import FAILURES, strip_handoff
 from database import identity
 from database.repositories import Conflict, Customers
 from database.tasks import Tasks
@@ -305,7 +305,7 @@ class Execution:
                     return 0, spending.MESSAGES[code], None
                 return 0, (
                     "No model with configured prices and capabilities can honor the execution budget."
-                    if budgeted else _FAILURES.get(code, "No AI model can run this task.")
+                    if budgeted else FAILURES.get(code, "No AI model can run this task.")
                 ), None
         with self.db.transaction() as conn:
             row = conn.execute("""

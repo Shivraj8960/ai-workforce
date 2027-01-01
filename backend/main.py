@@ -4,6 +4,7 @@ import accounts
 import phase4_agent
 from billing import PUBLIC_ROUTES as BILLING_PUBLIC_ROUTES
 from billing import router as billing_router
+import first_task
 import team
 import workspace
 from knowledge import router as knowledge_router
@@ -1496,6 +1497,7 @@ app.include_router(accounts.router(database, get_current_customer, _agent_connec
 app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
 app.include_router(team.router(database, get_current_customer))
+app.include_router(first_task.router(database, get_current_customer))
 app.include_router(workforce_api.router(repository, get_current_customer, database))
 app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(connection_router(database, get_current_customer, repository))

@@ -35,6 +35,11 @@
   use one on a real computer. Update the Local Agent to get this.
 - Fixed: an error or a strange answer from a vision provider could end in an internal
   server error. It is now a failed capture, and nothing is stored.
+- New customers see a guide on the dashboard, from choosing a model to downloading the first
+  finished file, with three examples to begin with. It also says before the first plan when
+  the AI models need a setting, such as permission to send texts to an outside provider.
+  Until now that showed only after an approved plan had failed.
+- Fixed: in the light theme, the text of a green button could not be read under the mouse.
 - Customers can download all their data as a ZIP file under Account, without passwords and
   keys.
 - Customers can delete their account for good. Everything they stored is erased and
