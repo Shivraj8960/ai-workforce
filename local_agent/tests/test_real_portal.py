@@ -52,6 +52,12 @@ class RealPortalTests(unittest.TestCase):
             "XDG_DESKTOP_PORTAL_DIR": str(portals), "XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-test",
             "NEX_PORTAL_LOG": str(self.log), "NEX_PORTAL_IMAGE": str(image),
         }
+        # The portal would also start its document service, which mounts a folder here and may still hold it
+        # when the folder is removed. Nothing here shares documents. This place wins over the system's.
+        services = root / "dbus-1" / "services"
+        services.mkdir(parents=True)
+        (services / "org.freedesktop.portal.Documents.service").write_text(
+            "[D-BUS Service]\nName=org.freedesktop.portal.Documents\nExec=/bin/false\n")
         # The bus starts the portal when the Local Agent asks for it, as on a real desktop.
         bus = subprocess.Popen(["dbus-daemon", "--session", "--print-address", "--nofork"],
                                env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
