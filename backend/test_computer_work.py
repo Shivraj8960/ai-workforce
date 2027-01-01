@@ -531,6 +531,37 @@ def test_a_link_out_of_the_planned_websites_stops_the_run(team, computer):
     computer.decide(computer.waiting())
     wait_for_workflow(team, computer.task()["workflow_id"], "completed")
     assert "left the websites of this plan" in model.prompts[1] and "hidden-note" not in model.prompts[1]
+    assert "The next list must begin with open" in model.prompts[1] and not computer.site.windows
+
+
+@pytest.mark.parametrize("moment", ["during the first list", "while the customer decides"])
+def test_no_later_list_acts_in_a_window_outside_the_plan(team, computer, moment):
+    away = {"url": "https://other.example.com/", "title": "", "text": "Order form", "controls": []}
+    send = steps({"do": "submit", "target": "role:button:Send", "expect": "Order received"}, goal="Send the order")
+    early = moment == "during the first list"
+    computer.site.moves["role:link:Order"] = away
+    first = steps(OPEN, {"do": "click", "target": "role:link:Order", "expect": "Order form"}) if early else steps(OPEN)
+    model = Model(first, send, answer("Stopped."))
+    computer.begin(model)
+    shown = computer.waiting()
+    computer.decide(shown)
+    if not early:
+        while (second := computer.waiting())["id"] == shown["id"]:
+            time.sleep(0.02)
+        for window in computer.site.windows.values():
+            window.update(away)
+        computer.decide(second)
+    wait_for_workflow(team, computer.task()["workflow_id"], "completed")
+    assert "browser_submit" not in [name for name, _ in computer.site.sent] and not computer.site.windows
+    assert ("open a page first" if early else "left the websites of this plan") in model.prompts[2]
+
+
+def test_the_approval_says_when_a_target_is_not_a_visible_name():
+    def shown(target):
+        return computer_work.describe({"do": "click", "target": target})
+    assert shown("testid:Cancel") == "Click the element with the hidden test ID “Cancel”"
+    assert shown("css:#cancel") == "Click the element with the hidden CSS selector “#cancel”"
+    assert len({shown(kind + ":Cancel") for kind in ("testid", "css", "text", "label", "placeholder", "role:button")}) == 6
 
 
 def test_pages_are_not_shared_with_an_external_provider_without_permission(team, computer, monkeypatch):

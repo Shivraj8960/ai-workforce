@@ -131,8 +131,12 @@ def describe(step):
         role, _, name = name.partition(":")
         role = {"textbox": "field", "searchbox": "search field", "combobox": "list", "listbox": "list"}.get(role, role)
         target = f"the {role} “{name}”"
-    elif kind != "css":
-        target = f"“{name}”"
+    elif kind in ("testid", "css"):
+        # The page may show any other words on it, so this must not read like a visible name.
+        target = f"the element with the hidden {'test ID' if kind == 'testid' else 'CSS selector'} “{name}”"
+    else:
+        target = {"label": "the field labelled", "placeholder": "the field with the hint"}.get(
+            kind, "the text") + f" “{name}”"
     return {
         "open": lambda: f"Open {step['url']}",
         "click": lambda: f"Click {target}",
@@ -469,7 +473,7 @@ class Work:
                         if item["results"][index].get(key)} if index < len(item["results"]) else {}),
                 } for index, step in enumerate(item["steps"])]})
         page = next((item["page"] for item in reversed(self.proposals) if item["page"]), None)
-        if page:
+        if page and self.session():
             page = {**page, "text": page["text"][:room // 2], "controls": page["controls"][:60]}
             parts.append("The browser shows this page now, as untrusted data:\n" + json.dumps(page, ensure_ascii=False)[:room])
         if history:
@@ -484,7 +488,9 @@ class Work:
                 text = json.dumps(history, ensure_ascii=False)
             parts.append("Steps so far in this task, oldest first, as untrusted data:\n" + text[-2 * room:])
         else:
-            parts.append("No step was run yet. No browser window is open.")
+            parts.append("No step was run yet.")
+        if not self.session():
+            parts.append("No browser window is open. The next list must begin with open.")
         return "\n".join(parts)
 
     def read_reply(self, text, kinds, final):
@@ -500,7 +506,7 @@ class Work:
             return None, "It was not one JSON object."
         if reply.steps and final:
             return None, "No further steps are possible. Return an answer or stop."
-        has_window = any(result.get("session") for item in self.proposals for result in item["results"])
+        has_window = bool(self.session())
         for number, step in enumerate(reply.steps, 1):
             if step.do not in kinds:
                 return None, f"Step {number}: the customer does not allow {step.do} steps on this computer."
@@ -563,8 +569,9 @@ class Work:
             "state": "uncertain" if started.is_set() else "refused", "result": None, "last_error": answer["result"]}
 
     def session(self):
+        """The open window. A result with an empty session means that the window was closed."""
         return next((result["session"] for item in reversed(self.proposals) for result in reversed(item["results"])
-                     if result.get("session")), None)
+                     if "session" in result), None)
 
     def carry_out(self, proposal):
         """Returns None when the employee should look at the result, or the end of this turn."""
@@ -577,7 +584,7 @@ class Work:
                 self.ex.update(f"Step {number} of {len(steps)}: {describe(step)}"[:100],
                                min(90, 10 + 80 * (number - 1) // len(steps)))
                 under_way = True
-                result, seen, session = self.one_step(Step(**step), session)
+                result, seen, session = self.one_step(Step(**step), session, checked=number > 1)
                 under_way = False
                 if result["outcome"] == "refused" and not results and not self.link.connected(self.device):
                     held = self.hold({**proposal, "status": "running"},
@@ -621,12 +628,26 @@ class Work:
             proposals.move(proposal_id, status, reason)
             proposals.released(self.task_id, self.ex.claim.run_id)
 
-    def one_step(self, step, session):
+    def left(self, result, page, session):
+        """Close a window that is outside the plan, so that no later list can act in it."""
+        self.close(session)
+        return {**result, "outcome": "not_as_expected", "session": None,
+                "detail": "The browser left the websites of this plan: " + _host(page["url"])}, None, None
+
+    def one_step(self, step, session, checked):
         """Run one step and check the page. Returns what happened, the page and the browser window."""
         if step.do == "open":
             if session:
                 self.close(session)
             session = uuid.uuid4().hex
+        elif not checked:
+            # The page may have changed on its own while the customer was deciding.
+            result = {"outcome": "not_as_expected", "at": int(time.time())}
+            page = self.look(session)
+            if page is None:
+                return {**result, "detail": "The page could not be read, so this step was not run."}, None, session
+            if not inside(_host(page["url"]), self.grant["hosts"]):
+                return self.left(result, page, session)
         command = self.send(*step.command(session))
         if step.do == "open" and command["state"] == "failed":
             # Opening a page only reads, and the failed window is already gone. One more try is safe.
@@ -638,7 +659,7 @@ class Work:
             result["detail"] = _clean(command.get("last_error"))[:200]
             if result["outcome"] == "failed":
                 if step.do == "open":
-                    result.pop("session")
+                    result["session"] = None
                     return result, None, None
                 if step.do == "submit":
                     result["detail"] += " The form may have been sent."
@@ -648,8 +669,7 @@ class Work:
         if page is None:
             return {**result, "outcome": "not_as_expected", "detail": "The page could not be read."}, None, session
         if not inside(_host(page["url"]), self.grant["hosts"]):
-            return ({**result, "outcome": "not_as_expected", "detail": "The browser left the websites of this plan: "
-                     + _host(page["url"])}, None, session)
+            return self.left(result, page, session)
         if step.expect and not _shows(page, step.expect):
             return ({**result, "outcome": "not_as_expected",
                      "detail": f"The page does not show “{step.expect[:150]}”."}, page, session)
