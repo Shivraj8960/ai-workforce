@@ -285,6 +285,37 @@ included in audit events. Structured observation records expire after 15
 minutes; proposal payloads expire after five minutes. Database command
 history retains only privacy-minimized results.
 
+## Browser steps inside a workflow
+
+An objective may include work in the isolated browser of one paired computer. The
+customer picks the computer, the websites and what should be done there. The plan
+shows both, and a replan cannot change them.
+
+1. The Computer Agent writes a list of at most 12 steps: open, click, fill, select,
+   submit, scroll or read. Purchases, messages, uploads, downloads and passwords
+   are not possible. The list is stored unchanged and the task waits.
+2. The customer sees every step in plain words, in the workflow or the approval
+   center, and approves or refuses that list. An approval is bound to the exact
+   list, covers one run and is valid for ten minutes.
+3. Before each step the server checks the emergency stop, the device, its
+   permissions and the website again. After each step it reads the page. A page
+   outside the planned websites, or without the expected text, ends the run.
+4. The agent then sees the results and either reports or writes another list, which
+   needs its own approval. A task can have up to eight lists.
+
+Opening a page may be tried twice. No other step is repeated. If the outcome of a
+step is unknown, for example because the connection broke or the server restarted,
+the task ends and says so. Pause, cancel and the emergency stop end a run at once
+and withdraw the step that is under way, which may still have happened.
+
+Text from pages reaches the customer's AI provider. With an external provider this
+needs the sharing permission in the Knowledge settings. Page text is treated as
+data, but a hostile page can still influence what the agent proposes, so read the
+steps before approving them.
+
+The device needs the permissions `browser.navigate` (with the websites) and
+`browser.read`, plus `browser.interact` and `browser.submit` for the other steps.
+
 ## Tests and limitations
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
@@ -298,7 +329,8 @@ default and one OpenAI-compatible provider. It does not guarantee accessibility
 semantics or perfect detection; ambiguous/low-confidence targets must be
 reviewed. Remote-provider redaction boxes are explicit rather than automatic. The
 Computer Agent can draft one action at a time from structured observations
-when explicitly enabled; it does not create or execute multi-step workflows.
+when explicitly enabled. Work with several steps exists only for browsers, as
+described in "Browser steps inside a workflow"; desktop actions stay single.
 CAPTCHA/MFA support, persistent browser
 sessions, Firefox/WebKit, multi-worker command routing, and unrestricted
 network access are not supported.

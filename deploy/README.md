@@ -240,6 +240,86 @@ Use the command sequence in [the release runbook](../docs/release-runbook.md).
 Its startup, deployment, restart, rollback, and database commands are operator
 instructions only; they were not run against an installed service or database.
 
+### Optional code runner
+
+The Developer employee can have the tests of its projects run before delivery,
+and analysts can run short scripts. This is off by default
+(`NEX_CODE_RUNNER=disabled`). Generated code never runs in the backend: a
+separate service starts one throwaway container for each job, without network,
+host files, capabilities or extra packages, as an unprivileged user on a
+read-only file system, limited to 512 MiB, one CPU, 128 processes and 60 seconds.
+
+Access to Docker equals root on the host. Only `nex-ai-runner` gets it. Never add
+the backend user to the `docker` group. It needs a server with Docker, which
+shared web hosting does not offer. After approval, as an operator:
+
+    sudo docker build -t nex-code-sandbox:1 /opt/nex-ai/current/deploy/code_runner
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin nex-ai-runner
+    sudo usermod -aG nex-ai-runner nex-ai
+    sudo cp /opt/nex-ai/current/deploy/code_runner/nex-ai-code-runner.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now nex-ai-code-runner.service
+
+Then set `NEX_CODE_RUNNER=local` in `/etc/nex-ai/nex-ai.env` and restart
+`nex-ai.service`. Containers share the host's kernel. Where untrusted customers
+use the platform, install gVisor and add `--runtime runsc` to `ExecStart`, and
+rebuild the image regularly for security updates. If the runner is down, files
+are still delivered, marked as not tested. A hosted sandbox can replace it by
+adding one function to `backend/workforce/code_runner.py`.
+
+### Optional connected apps
+
+Customers can connect business apps, so employees read from them and prepare
+changes that the customer approves one by one. This is off by default
+(`NEX_APP_CONNECTIONS=disabled`). It needs `NEX_AI_CREDENTIAL_ENCRYPTION_KEY` and
+an https `NEX_PUBLIC_ORIGIN`. Many apps accept NEX AI without preparation or work
+with an access token. Google, GitHub and HubSpot need one client registered by the operator:
+
+1. Google: in the Google Cloud console, enable the Workspace APIs and their MCP
+   services as described in
+   <https://developers.google.com/workspace/guides/configure-mcp-servers>, add the
+   scopes listed in `backend/workforce/known_apps.py`, and create an OAuth client of
+   the type "Web application". Some of these servers are a developer preview, and
+   Google reviews apps that ask for Gmail or Drive access before the public may use
+   them. Until then, add your testers by name.
+2. Use `https://YOUR-DOMAIN/connected.html` as the authorized redirect URI.
+3. Put the client into `NEX_APP_OAUTH_CLIENTS` in `/etc/nex-ai/nex-ai.env`, with
+   `https://accounts.google.com` as its key, and restart `nex-ai.service`.
+
+GitHub works without a registered client if the customer enters a fine-grained
+access token that is limited to the repositories they want to share.
+
+HubSpot: create an MCP connector in your HubSpot account under Development, MCP
+Connectors, as described in
+<https://developers.hubspot.com/docs/apps/developer-platform/build-apps/create-a-custom-mcp-connector>,
+with the redirect URL above. Put its client ID and secret into
+`NEX_APP_OAUTH_CLIENTS` with `https://mcp.hubspot.com` as the key. Each customer
+chooses the access when signing in.
+
+WhatsApp Business needs no registration by the operator. The customer enters the
+messaging account ID, the phone number ID and a system user token of their own Meta
+app (<https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started>).
+NEX AI sends approved text templates, and free text within 24 hours after a person
+wrote. Meta bills the customer for messages. Templates with pictures, sign-in codes
+or changing links cannot be sent from here. NEX AI does not receive WhatsApp
+messages or delivery reports itself; n8n can pass incoming messages on, see below.
+
+### Automations and n8n
+
+Customers repeat a completed workflow under Automations. Schedules need no setup.
+An automation that another system starts shows an address and a key once. The address
+is built from `NEX_PUBLIC_ORIGIN`. In n8n:
+
+1. Add an HTTP Request node with the method POST and the address from NEX AI.
+2. Under Authentication choose Generic Credential Type, then Header Auth. Enter
+   `X-NEX-Hook-Key` as the name and the key as the value.
+3. Send a JSON body of at most 64 KB. Employees read it as data, never as orders.
+4. Optional: send a header `Idempotency-Key` with the ID of the event, such as the
+   WhatsApp message ID, so that a repeated delivery starts only one run.
+
+The answer 202 means that the run was recorded. Each run waits for approval unless
+the customer chose otherwise for this automation.
+
 ### View Logs
 
 Show recent backend logs:

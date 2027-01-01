@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 import uuid
+from graphlib import TopologicalSorter
 
 from fastapi import HTTPException
 
@@ -14,6 +15,7 @@ from . import planning, tools
 
 
 PRIORITY = {"low": 0, "medium": 10, "high": 20, "urgent": 30}
+MIN_TASK_TOKENS = 512  # Below this not even one short call fits.
 ACTIVE_WORKFLOWS = ("approved", "queued", "running", "paused")
 TERMINAL_WORKFLOWS = ("completed", "failed", "cancelled", "stopped")
 
@@ -138,8 +140,18 @@ class Workflows(Owned):
         existing = {r["idempotency_key"]: r for r in prior}
         if existing:
             updated = {item.key: item for item in plan.tasks}
-            if set(updated) != set(existing):
-                raise HTTPException(422, "A replan cannot add or remove tasks")
+            granted = {item["key"]: set(item.get("allowed_tools", [])) for item in row["plan"]["tasks"]}
+            computers = {item["key"]: item.get("computer") for item in row["plan"]["tasks"]}
+            if any((item.computer and item.computer.model_dump()) != computers.get(item.key) for item in plan.tasks):
+                raise HTTPException(422, "A replan cannot change which computer or websites a task may use")
+            if set(existing) - set(updated):
+                raise HTTPException(422, "A replan cannot remove tasks that already exist")
+            offered = {name for names in granted.values() for name in names}
+            for key in set(updated) - set(existing):
+                item = updated[key]
+                # New work may think and read, never act or publish under an old approval.
+                if item.tool or item.deliverables or set(item.allowed_tools) - offered:
+                    raise HTTPException(422, "A task added by a replan may only use read-only tools already in the plan")
             for key, old in existing.items():
                 item = updated[key]
                 previous = self.conn.execute("""
@@ -157,7 +169,7 @@ class Workflows(Owned):
                                 )
                             """, (self.owner_id, self.owner_id, self.owner_id, workflow_id, key))
                 }
-                if (item.tool != old["tool"] or item.estimated_tokens > old["token_budget"]
+                if (item.tool != old["tool"] or set(item.allowed_tools) - granted.get(key, set()) or item.estimated_tokens > old["token_budget"]
                         or item.assigned_to.casefold() not in allowed_agents):
                     raise HTTPException(422, "A replan may not expand task permissions or resource budgets")
                 if item.tool:
@@ -177,10 +189,30 @@ class Workflows(Owned):
         self.event(workflow_id, "plan.edited", {"version": row["version"] + 1})
         return self._row(workflow_id)
 
-    def request_replan(self, workflow_id):
+    def replannable(self, workflow_id):
         row = self._row(workflow_id)
         if row["status"] not in ("failed", "paused") or row["replans"] >= row["max_replans"]:
             raise Conflict("Workflow cannot be replanned")
+        return row
+
+    def failures(self, workflow_id):
+        """Tasks that failed themselves, with the reason. Blocked followers are left out."""
+        found = {}
+        for row in self.conn.execute("""
+            SELECT idempotency_key,result FROM tasks
+            WHERE owner_id=? AND workflow_id=? AND status='failed' AND tool IS NULL
+        """, (self.owner_id, workflow_id)):
+            try:
+                result = json.loads(row["result"] or "{}")
+                kind = (result.get("failure_analysis") or {}).get("failure_type")
+                if result.get("recovery") != "dependency_failed":
+                    found[row["idempotency_key"]] = (str(result.get("result") or "Unknown."), str(kind))
+            except (ValueError, TypeError, AttributeError):
+                found[row["idempotency_key"]] = ("Unknown.", "None")
+        return found
+
+    def request_replan(self, workflow_id, suggestions=None):
+        row = self.replannable(workflow_id)
         prior = self.conn.execute("""
             SELECT id,idempotency_key,status,assigned_to FROM tasks
             WHERE owner_id=? AND workflow_id=?
@@ -203,13 +235,22 @@ class Workflows(Owned):
                 if alternate:
                     item.assigned_to = alternate["name"]
                     changed = True
+        failures = self.failures(workflow_id)
+        for steps in (suggestions, None):
+            repaired, added = planning.repair(plan, failures, steps)
+            try:
+                plan = planning.validate_plan(self.conn, self.owner_id, row, repaired)
+                break
+            except HTTPException:
+                added = []  # The customer can still edit or approve the unchanged plan.
         key_to_id = {key: value["id"] for key, value in by_key.items()}
         self.conn.execute("""
             DELETE FROM workflow_queue WHERE owner_id=? AND workflow_id=?
         """, (self.owner_id, workflow_id))
         for item in plan.tasks:
-            task = by_key[item.key]
-            if task["status"] == "completed":
+            task = by_key.get(item.key)
+            # Added tasks are created when the customer approves the plan.
+            if task is None or task["status"] == "completed":
                 continue
             args = {}
             approval = "not_required"
@@ -231,11 +272,13 @@ class Workflows(Owned):
                     completion_criteria=?,deliverable_spec=?
                 WHERE owner_id=? AND id=? AND workflow_id=? AND status IN ('pending','failed')
             """, (item.title, item.description, item.assigned_to, item.priority,
-                  json.dumps([key_to_id[key] for key in item.dependencies]), item.review,item.tool,
+                  json.dumps([key_to_id[key] for key in item.dependencies if key in key_to_id]), item.review,item.tool,
                   json.dumps(args, ensure_ascii=False, allow_nan=False), approval,
                   json.dumps(item.completion_criteria, ensure_ascii=False),
                   json.dumps([d.model_dump() for d in item.deliverables], ensure_ascii=False),
                   self.owner_id, task["id"], workflow_id))
+        from .computer_work import Proposals
+        Proposals(self.conn, self.owner_id).withdraw(workflow_id)
         text = planning.plan_json(plan)
         self.conn.execute("""
             UPDATE workflows SET plan_json=?,version=version+1,status='draft',approved_digest=NULL,
@@ -245,6 +288,7 @@ class Workflows(Owned):
         self.event(workflow_id, "workflow.replanned", {
             "version": row["version"] + 1, "requires_customer_approval": True,
             "successful_tasks_preserved": True, "assignment_changed": changed,
+            "added_tasks": added[:20],
             "replans_remaining": row["max_replans"] - row["replans"] - 1,
         })
         return self._row(workflow_id)
@@ -273,18 +317,35 @@ class Workflows(Owned):
             item.key: existing[item.key]["id"] if item.key in existing else "TASK-" + uuid.uuid4().hex
             for item in plan.tasks
         }
-        total_task_tokens = max(1, sum(item.estimated_tokens for item in plan.tasks))
+        # Share what is left of the approved budget between unfinished tasks, so
+        # drafting, review and corrections fit without exceeding what was approved.
+        open_tasks = [item for item in plan.tasks
+                      if item.key not in existing or existing[item.key]["status"] != "completed"]
+        total_task_tokens = max(1, sum(item.estimated_tokens for item in open_tasks))
+        tokens_left = row["token_budget"] - row["tokens_used"]
+        if tokens_left < MIN_TASK_TOKENS * sum(1 for item in open_tasks if not item.tool):
+            raise Conflict("The token budget of this workflow is used up. Start a new one with a larger budget.")
+        task_tokens = {
+            item.key: max(1, min(200000, tokens_left * item.estimated_tokens // total_task_tokens))
+            for item in open_tasks
+        }
         remaining_task_cost = row["cost_budget_micros"]
+        if remaining_task_cost is not None:
+            cost_left = remaining_task_cost = max(0, remaining_task_cost - row["cost_used_micros"])
         task_costs = {}
         if remaining_task_cost is not None:
-            for index, item in enumerate(plan.tasks):
-                if index == len(plan.tasks) - 1:
+            for index, item in enumerate(open_tasks):
+                if index == len(open_tasks) - 1:
                     allocation = remaining_task_cost
                 else:
-                    allocation = (row["cost_budget_micros"] * item.estimated_tokens) // total_task_tokens
+                    allocation = (cost_left * item.estimated_tokens) // total_task_tokens
                     remaining_task_cost -= allocation
                 task_costs[item.key] = allocation
-        for item in plan.tasks:
+        # Dependencies first, so that an edit which reverses two tasks is never
+        # mistaken for a cycle while only one of them is updated.
+        by_key = {item.key: item for item in plan.tasks}
+        for key in TopologicalSorter({item.key: item.dependencies for item in plan.tasks}).static_order():
+            item = by_key[key]
             args = {}
             approval = "not_required"
             if item.tool:
@@ -323,7 +384,7 @@ class Workflows(Owned):
                 """, (item.title,item.description,item.assigned_to,item.priority,
                       json.dumps([key_to_id[key] for key in item.dependencies]),item.review,item.tool,
                       json.dumps(args, ensure_ascii=False, allow_nan=False),approval,PRIORITY[item.priority],
-                      row["deadline_at"],item.estimated_tokens,item.retry_limit,task_costs.get(item.key),
+                      row["deadline_at"],task_tokens[item.key],item.retry_limit,task_costs.get(item.key),
                       json.dumps(item.completion_criteria, ensure_ascii=False),
                       json.dumps([d.model_dump() for d in item.deliverables], ensure_ascii=False),
                       self.owner_id,prior["id"],workflow_id))
@@ -332,7 +393,7 @@ class Workflows(Owned):
                 Tasks(self.conn, self.owner_id).create(
                     task, arguments=args, workflow_id=workflow_id,
                     priority_rank=PRIORITY[item.priority], deadline_at=row["deadline_at"],
-                    token_budget=item.estimated_tokens, cost_budget_micros=task_costs.get(item.key),
+                    token_budget=task_tokens[item.key], cost_budget_micros=task_costs.get(item.key),
                     retry_limit=item.retry_limit,
                     completion_criteria=item.completion_criteria,
                     deliverables=[d.model_dump() for d in item.deliverables],
@@ -534,7 +595,9 @@ class Workflows(Owned):
                 result = json.loads(raw or "{}")
             except (TypeError, ValueError):
                 result = {}
-            retryable = result.get("retryable") is True and task["tool"] is None
+            # Work that needed an approval is never repeated without a new one.
+            retryable = (result.get("retryable") is True and task["tool"] is None
+                         and task["approval_status"] == "not_required")
             if retryable and queue["attempts"] <= task["retry_limit"]:
                 delay = min(300, 2 ** max(0, queue["attempts"] - 1))
                 self.conn.execute("""

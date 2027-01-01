@@ -1,11 +1,17 @@
 """Single-process dispatcher for the durable SQLite workflow queue."""
 
+import json
+import logging
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from fastapi import HTTPException
+
+from database.repositories import Conflict, History, NotFound
 from database.tasks import Tasks
+from . import automations
 from .engine import Execution
 from .store import Workforce
 from .workflows import Workflows
@@ -18,12 +24,37 @@ from knowledge import (
 )
 
 
+log = logging.getLogger("nex.automations")
+REFUSED = object()  # A task could not start and was ended. Ask for the next one.
+
+
 def _bounded_setting(name, default, minimum, maximum):
     try:
         value = int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         value = default
     return max(minimum, min(maximum, value))
+
+
+def refuse(conn, row, reason):
+    """End a queued task that cannot start, with the reason."""
+    reason = reason if isinstance(reason, str) else "The task could not start."
+    result = {"status": "failed", "result": reason, "failure_analysis": {"failure_type": "not_started"}}
+    conn.execute("""
+        UPDATE tasks SET status='failed',result=?,phase='',progress=100,
+            approval_status=CASE WHEN approval_status='approved' THEN 'awaiting_approval' ELSE approval_status END
+        WHERE owner_id=? AND id=? AND status IN ('pending','failed')
+    """, (json.dumps(result), row["owner_id"], row["task_id"]))
+    conn.execute("""
+        UPDATE workflow_queue SET state='failed',last_error='not started',updated_at=unixepoch()
+        WHERE owner_id=? AND task_id=? AND state='pending'
+    """, (row["owner_id"], row["task_id"]))
+    agent = conn.execute("SELECT assigned_to FROM tasks WHERE id=?", (row["task_id"],)).fetchone()[0]
+    History(conn, row["owner_id"]).append(row["task_id"], {**result, "agent": agent})
+    workflows = Workflows(conn, row["owner_id"])
+    workflows.event(row["workflow_id"], "task.failed", {
+        "task_id": row["task_id"], "status": "failed", "reason": reason[:300]}, row["task_id"])
+    workflows.reconcile(row["workflow_id"], row["task_id"])
 
 
 def claim_next(db, max_concurrent_workflows=None):
@@ -87,7 +118,8 @@ def claim_next(db, max_concurrent_workflows=None):
             WHERE q.state='pending' AND q.available_at<=?
               AND t.available_at<=? AND t.deadline_at>?
               AND t.status IN ('pending','failed') AND t.control='active'
-              AND t.approval_status IN ('not_required','approved')
+              AND (t.approval_status='not_required' OR t.approval_status='approved'
+                   AND (t.tool IS NULL OR t.grant_until>?))
               AND w.status IN ('queued','running') AND w.deadline_at>?
               AND c.emergency_stop=0 AND coalesce(p.emergency_stop,0)=0
               AND NOT EXISTS (
@@ -108,11 +140,21 @@ def claim_next(db, max_concurrent_workflows=None):
               AND (SELECT count(DISTINCT running.workflow_id) FROM workflow_queue running
                    WHERE running.owner_id=q.owner_id AND running.state='running') < ?
             ORDER BY t.priority_rank DESC,q.available_at,t.rowid LIMIT 1
-        """, (now, now, now, now, workflow_limit)).fetchone()
+        """, (now, now, now, now, now, workflow_limit)).fetchone()
         if not row:
             return None
         workforce = Workforce(conn, row["owner_id"])
-        work = workforce.start(row["task_id"])
+        conn.execute("SAVEPOINT start_task")
+        try:
+            work = workforce.start(row["task_id"])
+        except (Conflict, NotFound, HTTPException) as exc:
+            # For example a used-up budget. Left in the queue, this row would be chosen again
+            # and again, and nobody's work would go on.
+            conn.execute("ROLLBACK TO start_task")
+            conn.execute("RELEASE start_task")
+            refuse(conn, row, exc.detail if isinstance(exc, HTTPException) else exc.args[0])
+            return REFUSED
+        conn.execute("RELEASE start_task")
         Workflows(conn, row["owner_id"]).event(row["workflow_id"], "task.claimed", {
             "task_id": row["task_id"], "agent": work.profile["name"],
         }, row["task_id"])
@@ -122,8 +164,9 @@ def claim_next(db, max_concurrent_workflows=None):
 class WorkflowWorker:
     def __init__(
         self, db_factory, invoke, connected, *, concurrency=None,
-        max_concurrent_workflows=None,
+        max_concurrent_workflows=None, link=None,
     ):
+        self.link = link
         self.db_factory = db_factory
         self.invoke = invoke
         self.connected = connected
@@ -149,7 +192,7 @@ class WorkflowWorker:
             self.thread.join(timeout=5)
 
     def _execute(self, owner, work):
-        Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected).execute()
+        Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected, self.link).execute()
 
     def _index_knowledge(self, job):
         process_knowledge_job(self.db_factory, job)
@@ -161,7 +204,7 @@ class WorkflowWorker:
         futures = set()
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
         prefer_knowledge = False
-        last_expiry_sweep = 0
+        last_expiry_sweep = last_automation_tick = 0
         try:
             while not self.stop_event.is_set():
                 futures = {future for future in futures if not future.done()}
@@ -171,6 +214,12 @@ class WorkflowWorker:
                     except Exception:
                         pass
                     last_expiry_sweep = time.monotonic()
+                if time.monotonic() - last_automation_tick >= 5:
+                    try:
+                        automations.tick(self.db_factory())
+                    except Exception:
+                        log.exception("Automations could not be checked")
+                    last_automation_tick = time.monotonic()
                 dispatched = False
                 while len(futures) < self.concurrency and not self.stop_event.is_set():
                     knowledge_job = None
@@ -200,6 +249,9 @@ class WorkflowWorker:
                     if memory_job:
                         futures.add(executor.submit(self._index_memory, memory_job))
                         prefer_knowledge = False
+                        dispatched = True
+                        continue
+                    if workflow is REFUSED:
                         dispatched = True
                         continue
                     if workflow:

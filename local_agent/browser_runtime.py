@@ -4,6 +4,7 @@ import asyncio
 import base64
 import ipaddress
 import logging
+import re
 import socket
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -41,6 +42,42 @@ def _startup_reason(error):
     if isinstance(error, TimeoutError) or "timeout" in message:
         return "startup timed out"
     return "unexpected startup failure"
+
+
+_CONTROL = re.compile(
+    r"""^\s*- '?(button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|tab|menuitem|spinbutton|option)"""
+    r""" "((?:[^"\\]|\\.)*)\""""
+)
+MAX_CONTROLS = 80
+
+
+def _clip(text, limit=MAX_TEXT_RESULT):
+    """Cut by size on the wire. Other scripts than Latin need several bytes per character."""
+    return text.encode("utf-8", "ignore")[:limit].decode("utf-8", "ignore")
+
+
+def _controls(snapshot):
+    """Selectors of the controls on a page, from its accessibility tree.
+
+    A selector must name exactly one element, so names that occur twice are left out.
+    Values that somebody typed are never part of it.
+    """
+    found, options, current = [], {}, None
+    for line in snapshot.splitlines():
+        match = _CONTROL.match(line)
+        if not match:
+            continue
+        role, name = match[1], re.sub(r"\\(.)", r"\1", match[2]).replace("''", "'").strip()
+        if role == "option":
+            if current is not None and len(options.setdefault(current, [])) < 30:
+                options[current].append(name[:120])
+            continue
+        current = f"role:{role}:{name}"
+        if name and len(name) <= 120:
+            found.append(current)
+    once = [item for item in found if found.count(item) == 1]
+    return [{"target": item, **({"options": options[item]} if options.get(item) else {})}
+            for item in once[:MAX_CONTROLS]]
 
 
 @dataclass
@@ -305,12 +342,14 @@ class BrowserRuntime:
             if action == "browser_read":
                 if parameters["mode"] == "structured":
                     data = await page.locator("body").inner_text(timeout=5000)
-                    return {"url": page.url, "title": await page.title(), "text": data[:MAX_TEXT_RESULT]}
+                    snapshot = await page.locator("body").aria_snapshot(timeout=5000)
+                    return {"url": page.url, "title": (await page.title())[:300],
+                            "text": _clip(data, 20 * 1024), "controls": _controls(snapshot)}
                 if parameters["mode"] == "dom":
                     data = await page.locator("body").inner_text(timeout=5000)
-                    return {"url": page.url, "title": await page.title(), "text": data[:MAX_TEXT_RESULT]}
+                    return {"url": page.url, "title": await page.title(), "text": _clip(data)}
                 data = await page.locator("body").inner_text(timeout=5000)
-                return {"text": data[:MAX_TEXT_RESULT]}
+                return {"text": _clip(data)}
 
             if action == "browser_screenshot":
                 image = await page.screenshot(
@@ -419,7 +458,7 @@ class BrowserRuntime:
         return {
             "url": page.url,
             "title": (await page.title())[:300],
-            "text": (await page.locator("body").inner_text(timeout=5000))[:MAX_TEXT_RESULT],
+            "text": _clip(await page.locator("body").inner_text(timeout=5000)),
         }
 
     async def close(self):

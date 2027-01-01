@@ -23,7 +23,12 @@ CAPABILITIES = {
     "analyst": "analyze analysis metrics statistics data reason calculate forecast solve",
     "writer": "write draft report documentation content article summarize",
     "designer": "design designer ui ux layout wireframe prototype visual creative",
-    "executor": "implement code coding automate automation execute script build",
+    "executor": "implement automate automation execute build",
+    "developer": "code coding script website webpage app software program bug html javascript python develop",
+    "qa": "test tests testing qa acceptance defects regression",
+    "project_manager": "project roadmap milestone milestones schedule timeline sprint backlog scope",
+    "marketer": "marketing campaign seo advertising advert brand newsletter social promotion",
+    "sales": "sales pitch outreach prospect prospects lead leads quotation",
     "reviewer": "review audit validate qa errors critique quality correctness",
 }
 
@@ -315,7 +320,10 @@ class Workforce(Owned):
         for dep in claim.dependencies:
             if not include_private_context:
                 continue
-            handoff = extract_handoff_context(text_result(dep.result))[:4000]
+            handoff = extract_handoff_context(text_result(dep.result))
+            if len(handoff) > 4000:
+                handoff = handoff[:4000] + (
+                    f"\n[{dep.title}. The file continues. Use read_attachment for the rest.]" if dep.tool == "file_read" else "")
             try:
                 evidence = json.loads(dep.result).get("source_validation")
             except (ValueError, TypeError, AttributeError):

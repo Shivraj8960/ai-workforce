@@ -91,8 +91,8 @@ and locks after 30 minutes without a successful protected request. Reloading
 requires sign-in. It omits cookies, rejects redirects and custom headers and
 never uses a service credential. HTTP writes from untrusted browser origins
 are rejected. Nonempty POST requests require JSON. Body limits are 16 KiB
-for identity/admin requests, 2 MiB for `/files`, and 256 KiB otherwise.
-Submit `name` and `content_base64` for file uploads (1 MiB decoded, up to
+for identity/admin requests, 15 MiB for `/files`, and 256 KiB otherwise.
+Submit `name` and `content_base64` for file uploads (10 MiB decoded, up to
 1,000 files and 100 MiB per workspace). Downloads are binary attachments.
 Usage counts authenticated requests by UTC day, method and route template,
 including failed resource lookups. The API reports the last 30 days.

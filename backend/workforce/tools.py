@@ -19,6 +19,7 @@ from accounts import Input
 from database.repositories import NotFound
 from source_validator import _request_once, _resolve_public_address
 from workspace import Upload
+from . import attachments
 
 
 class Numbers(Input):
@@ -59,9 +60,12 @@ class Tool:
 
 REGISTRY = {
     "analyze": Tool(Numbers, ("analyst", "reviewer"), False),
-    "file_read": Tool(File, ("researcher", "analyst", "writer", "reviewer", "designer", "executor"), False),
-    "code": Tool(Program, ("executor",), True),
-    "document": Tool(Document, ("writer", "designer", "executor"), True),
+    "file_read": Tool(File, (
+        "researcher", "analyst", "writer", "reviewer", "designer", "executor",
+        "developer", "qa", "project_manager", "marketer", "sales"), False),
+    "code": Tool(Program, ("executor", "developer"), True),
+    "document": Tool(Document, (
+        "writer", "designer", "executor", "developer", "qa", "project_manager", "marketer", "sales"), True),
     "web_research": Tool(Page, ("researcher",), True),
     "api_get": Tool(Integration, ("executor",), True),
     "browser": Tool(Page, ("researcher", "executor"), True),
@@ -107,6 +111,11 @@ def arithmetic(code, *, validate_only=False):
             raise ValueError
         variables[line.targets[0].id] = number(line.value)
     return str(number(tree.body[-1].value))
+
+
+def describe(values):
+    return json.dumps({"count": len(values), "min": min(values), "max": max(values),
+                       "mean": statistics.mean(values), "median": statistics.median(values)})
 
 
 def target_url(name, args):
@@ -217,9 +226,10 @@ def execute(db, owner, claim, arguments, authorize, connected):
                     (row["approval_status"] != "approved" or row["approval_consumed_at"] is None))):
             raise PermissionError
         if name == "file_read":
-            file = conn.execute("SELECT content FROM customer_files WHERE owner_id=? AND id=?",
+            file = conn.execute("SELECT name,content FROM customer_files WHERE owner_id=? AND id=?",
                                 (owner, arguments["file_id"])).fetchone()
-            return file["content"].decode("utf-8")[:32000]
+            if not file:
+                raise PermissionError
         if name == "local_agent":
             device = conn.execute("""
                 SELECT device_name,status,last_seen FROM devices WHERE owner_id=? AND id=? AND status='active'
@@ -227,12 +237,13 @@ def execute(db, owner, claim, arguments, authorize, connected):
             if not device:
                 raise PermissionError
             return json.dumps(dict(device, connected=connected(arguments["device_record_id"])))
+    if name == "file_read":
+        text = attachments.text_of(file["name"], file["content"])
+        return text[:32000] + ("\n[The file continues.]" if len(text) > 32000 else "")
     if name == "code":
         return arithmetic(arguments["code"])
     if name == "analyze":
-        values = arguments["values"]
-        return json.dumps({"count": len(values), "min": min(values), "max": max(values),
-                           "mean": statistics.mean(values), "median": statistics.median(values)})
+        return describe(arguments["values"])
     if name == "document":
         # The actual file insert is committed atomically with task completion.
         return "Generated " + arguments["name"]

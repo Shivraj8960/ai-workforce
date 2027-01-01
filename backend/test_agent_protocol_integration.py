@@ -156,5 +156,5 @@ def test_phase4_plan_roles_are_tenant_local_and_never_grant_tools(clients, monke
         profiles = {p["name"]: p for p in Workforce(conn, "a").profiles()}
         for role in roles[:2]:
             assert profiles[role]["permissions"] == []
-        assert len(Workforce(conn, "b").profiles()) == 6
+        assert len(Workforce(conn, "b").profiles()) == 11
         assert conn.execute("SELECT count(*) FROM agent_commands").fetchone()[0] == 0

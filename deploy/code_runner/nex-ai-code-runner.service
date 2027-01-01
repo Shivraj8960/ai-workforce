@@ -1,0 +1,35 @@
+# Optional. Runs code written by the Developer employee in throwaway containers.
+# This service may use Docker; the NEX AI backend must never join the docker group.
+[Unit]
+Description=NEX AI isolated code runner
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+User=nex-ai-runner
+Group=nex-ai-runner
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -I /opt/nex-ai/current/deploy/code_runner/runner.py
+RuntimeDirectory=nex-ai-code-runner
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

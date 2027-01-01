@@ -78,7 +78,7 @@ def test_registration_projects_workforce_and_restart(app_env, monkeypatch):
         assert data["expires_in"] == 1800 and data["token_type"] == "bearer"
         assert client.post("/auth/register", json=credentials).status_code == 409
         auth = {"Authorization": "Bearer " + data["access_token"]}
-        assert client.get("/employees", headers=auth).json()["total_employees"] == 6
+        assert client.get("/employees", headers=auth).json()["total_employees"] == 11
         agent = {"name": "Archivist", "role": "keeper", "goal": "Organize"}
         assert client.post("/employees", headers=auth, json=agent).json()["employee"] == agent
         assert client.post("/employees", headers=auth, json={**agent, "name": "ARCHIVIST"}).status_code == 409
@@ -99,7 +99,7 @@ def test_registration_projects_workforce_and_restart(app_env, monkeypatch):
         assert restarted.post("/auth/login", json=credentials).status_code == 200
         assert restarted.get("/employees", headers=auth).json()["employees"][-1] == agent
         assert restarted.get("/workforce", headers=auth).json() == {
-            "employees": 7, "database": "SQLite",
+            "employees": 12, "database": "SQLite",
             "tasks": {"total": 3, "pending": 3, "running": 0, "completed": 0},
         }
         response = restarted.get("/projects/" + project["id"], headers=auth).json()
@@ -168,7 +168,7 @@ def test_cross_tenant_writes_and_constraints(store):
         Projects(conn, "a").create("p", "One", "Goal")
         Agents(conn, "a").create("Private", "Research", "Goal")
         Tasks(conn, "a").create(Task(id="t", title="One", owner_id="a", assigned_to="Writer"))
-        assert len(Agents(conn, "b").list()) == 6
+        assert len(Agents(conn, "b").list()) == 11
     for query in (
         "INSERT INTO tasks(id, title, owner_id, project_id) VALUES('other','X','b','p')",
         "INSERT INTO tasks(id, title, owner_id, assigned_to) VALUES('other','X','b','Private')",
@@ -304,7 +304,8 @@ def test_provider_exceptions_do_not_leak_or_strand_claims(store, monkeypatch):
         response = client.post("/tasks/io/execute", headers=headers("a"))
         assert response.status_code == 200
         assert response.json()["task"]["status"] == "failed"
-        assert json.loads(response.json()["result"])["result"] == "All AI providers failed."
+        assert "sensitive" not in response.text
+        assert json.loads(response.json()["result"])["result"].startswith("No enabled AI model")
 
         monkeypatch.setattr(agent_executor, "_execute_agent_once", unavailable)
         assert client.post("/tasks/io/execute", headers=headers("a")).status_code == 200

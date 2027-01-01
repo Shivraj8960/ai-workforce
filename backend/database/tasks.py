@@ -123,8 +123,14 @@ class Tasks(Owned):
             raise Conflict("Task is not deletable")
         self.record("task.deleted", task_id)
 
-    def decide(self, task_id, approve):
+    def decide(self, task_id, approve, steps_digest=None):
         decision, status = ("approved", "pending") if approve else ("rejected", "failed")
+        if self.conn.execute("""
+            SELECT 1 FROM tasks WHERE owner_id=? AND id=? AND tool IS NULL AND workflow_id IS NOT NULL
+        """, (self.owner_id, task_id)).fetchone():
+            # Steps on the customer's computer: only the list that was shown can be approved.
+            from workforce.computer_work import Proposals
+            Proposals(self.conn, self.owner_id).decide(task_id, steps_digest, approve)
         if not self.conn.execute("""
             UPDATE tasks SET approval_status=?, status=?, approval_consumed_at=NULL,
                 grant_until=CASE WHEN tool IS NOT NULL AND ? THEN unixepoch()+600 END
@@ -250,6 +256,8 @@ class Tasks(Owned):
 
 def recover_interrupted(conn):
     """Run once under the exclusive startup lock, never during requests."""
+    from workforce.computer_work import recover as recover_computer_work
+    recover_computer_work(conn)
     rows = conn.execute("SELECT owner_id, id, run_id,workflow_id FROM tasks WHERE status='running'").fetchall()
     for row in rows:
         task = Tasks(conn, row["owner_id"]).get(row["id"])

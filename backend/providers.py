@@ -818,7 +818,7 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
                     outcome = "timeout"
                     break
                 try:
-                    seconds = max(1, min(120, int(os.getenv("NEX_AI_TIMEOUT", "30"))))
+                    seconds = max(1, min(120, int(os.getenv("NEX_AI_TIMEOUT", "90"))))
                     output = _request(
                         name, selected_model, prompt, min(seconds, remaining_time),
                         stream, emit if on_delta else None, stopped, token_limit,

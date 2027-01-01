@@ -113,12 +113,13 @@ test("workflow dashboards may background-poll only allowlisted tenant read route
     await api("/workflows", { background: true });
     await api(`/workflows/${id}`, { background: true });
     await api(`/workflows/${id}/events/after/18`, { background: true });
+    await api(`/workflows/${id}/computer`, { background: true });
     await api(`/workflows/${id}/deliverables`, { background: true });
     await assert.rejects(api(`/workflows/${id}/start`, { background: true }));
     await assert.rejects(api("/tasks", { background: true }));
     assert.deepEqual(requests.slice(1).map(item => item.path), [
         "/workflows", `/workflows/${id}`, `/workflows/${id}/events/after/18`,
-        `/workflows/${id}/deliverables`
+        `/workflows/${id}/computer`, `/workflows/${id}/deliverables`
     ]);
     assert.ok(requests.slice(1).every(item => item.options.method === "GET"));
     assert.ok(requests.slice(1).every(item => item.options.headers.Authorization.startsWith("Bearer ")));
