@@ -58,7 +58,7 @@ const customerSession = (() => {
     function isBackgroundRoute(path) {
         return backgroundRoutes.has(path)
             || /^\/workflows\/WF-[a-f0-9]{32}$/.test(path)
-            || /^\/workflows\/WF-[a-f0-9]{32}\/(?:deliverables|events\/after\/[0-9]{1,18})$/.test(path)
+            || /^\/workflows\/WF-[a-f0-9]{32}\/(?:deliverables|computer|events\/after\/[0-9]{1,18})$/.test(path)
             || /^\/knowledge\/bases\/[a-f0-9]{32}(?:\/documents|\/permissions)?$/.test(path);
     }
 

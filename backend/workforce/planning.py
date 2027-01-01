@@ -14,7 +14,7 @@ from pydantic import Field, StringConstraints, model_validator
 from accounts import Input
 from source_validator import extract_urls
 
-from . import agent_tools, connections, tools
+from . import agent_tools, computer_work, connections, tools
 from .artifacts import unfence
 
 
@@ -47,6 +47,7 @@ class Objective(Input):
         default=None,
         pattern=r"^(mercury|gemini|openai|anthropic|groq|nim|openrouter|ollama)$",
     )
+    computer: computer_work.Request | None = None
     parallelism: int = Field(default=2, ge=1, le=6)
     token_budget: int = Field(default=50000, ge=1, le=MAX_WORKFLOW_TOKENS)
     cost_budget_micros: int | None = Field(default=None, ge=0, le=1_000_000_000)
@@ -88,6 +89,9 @@ class PlanTask(Input):
     # Tools the agent may call for itself. Approving the plan grants them. They only read;
     # a change in a connected app (app:<name>) is written down for a separate approval.
     allowed_tools: list[str] = Field(default_factory=list, max_length=12)
+    # A computer and websites that the Computer Agent may propose steps for. Every list of
+    # steps waits for its own approval.
+    computer: computer_work.Grant | None = None
     review: bool = True
     completion_criteria: list[BoundedText] = Field(min_length=1, max_length=12)
     deliverables: list[Deliverable] = Field(default_factory=list, max_length=8)
@@ -511,6 +515,32 @@ def repair(plan, failures, suggestions=None):
     return plan.model_copy(update={"tasks": tasks}), added
 
 
+def add_computer_task(plan, request, token_budget):
+    """Give one task to the Computer Agent, before or after the other work of the plan."""
+    if len(plan.tasks) >= MAX_TASKS:
+        raise HTTPException(422, "Objective exceeds the workflow task limit")
+    needed = {dependency for task in plan.tasks for dependency in task.dependencies}
+    first = request.when == "first"
+    room = token_budget - max(plan.estimated_tokens, sum(task.estimated_tokens for task in plan.tasks))
+    task = PlanTask(
+        key="computer", title="Work in the browser on your computer", description=request.goal,
+        assigned_to="Computer Agent",
+        dependencies=[] if first else [task.key for task in plan.tasks if task.key not in needed][:16],
+        priority="high" if first else "medium",
+        computer=computer_work.Grant(device_record_id=request.device_record_id, hosts=request.hosts), review=False,
+        completion_criteria=["Report only what the pages showed and which steps were really done."],
+        # It reads pages and writes a new list of steps after each look.
+        estimated_tokens=max(4096, min(20000, room)), estimated_seconds=300, retry_limit=1,
+    )
+    others = [item.model_copy(update={"dependencies": item.dependencies or ["computer"]}) if first else item
+              for item in plan.tasks]
+    return plan.model_copy(update={
+        "tasks": [task, *others] if first else [*others, task],
+        "estimated_tokens": plan.estimated_tokens + task.estimated_tokens,
+        "estimated_seconds": min(MAX_WORKFLOW_SECONDS, plan.estimated_seconds + task.estimated_seconds),
+    })
+
+
 def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
     """Reject invalid graphs, agents, tools and budgets before persistence."""
     try:
@@ -583,6 +613,12 @@ def validate_plan(conn, owner, workflow, candidate, *, check_limits=True):
                 raise HTTPException(422, "Typed tools cannot enter a reviewer correction loop")
         elif task.arguments:
             raise HTTPException(422, "Arguments require an explicitly authorized typed tool")
+        if task.computer:
+            if specialty != "computer_agent":
+                raise HTTPException(403, "Only the Computer Agent can work on a computer")
+            if task.tool or task.allowed_tools or task.deliverables or task.review:
+                raise HTTPException(422, "A computer task has no tools, files or reviewer. You approve its steps yourself")
+            computer_work.allowed_kinds(conn, owner, task.computer.model_dump())
         if task.deliverables and not task.review:
             raise HTTPException(422, "Deliverable-producing tasks require reviewer QA")
         for deliverable in task.deliverables:
@@ -604,6 +640,7 @@ def plan_json(plan):
     value = (plan if isinstance(plan, Plan) else Plan.model_validate(plan)).model_dump(mode="json")
     for task in value["tasks"]:
         # Plans approved before agent tools existed must keep their digest.
-        if not task["allowed_tools"]:
-            del task["allowed_tools"]
+        for name in ("allowed_tools", "computer"):
+            if not task[name]:
+                del task[name]
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

@@ -141,6 +141,9 @@ class Workflows(Owned):
         if existing:
             updated = {item.key: item for item in plan.tasks}
             granted = {item["key"]: set(item.get("allowed_tools", [])) for item in row["plan"]["tasks"]}
+            computers = {item["key"]: item.get("computer") for item in row["plan"]["tasks"]}
+            if any((item.computer and item.computer.model_dump()) != computers.get(item.key) for item in plan.tasks):
+                raise HTTPException(422, "A replan cannot change which computer or websites a task may use")
             if set(existing) - set(updated):
                 raise HTTPException(422, "A replan cannot remove tasks that already exist")
             offered = {name for names in granted.values() for name in names}
@@ -274,6 +277,8 @@ class Workflows(Owned):
                   json.dumps(item.completion_criteria, ensure_ascii=False),
                   json.dumps([d.model_dump() for d in item.deliverables], ensure_ascii=False),
                   self.owner_id, task["id"], workflow_id))
+        from .computer_work import Proposals
+        Proposals(self.conn, self.owner_id).withdraw(workflow_id)
         text = planning.plan_json(plan)
         self.conn.execute("""
             UPDATE workflows SET plan_json=?,version=version+1,status='draft',approved_digest=NULL,
@@ -590,7 +595,9 @@ class Workflows(Owned):
                 result = json.loads(raw or "{}")
             except (TypeError, ValueError):
                 result = {}
-            retryable = result.get("retryable") is True and task["tool"] is None
+            # Work that needed an approval is never repeated without a new one.
+            retryable = (result.get("retryable") is True and task["tool"] is None
+                         and task["approval_status"] == "not_required")
             if retryable and queue["attempts"] <= task["retry_limit"]:
                 delay = min(300, 2 ** max(0, queue["attempts"] - 1))
                 self.conn.execute("""

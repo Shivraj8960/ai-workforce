@@ -16,7 +16,8 @@ import accounts
 from accounts import Input
 from billing import consume_entitlement
 from database import identity
-from . import agent_tools, connections, planning
+from database.repositories import Agents
+from . import agent_tools, computer_work, connections, planning
 import providers
 from .attachments import AttachmentError, text_of
 from .store import Workforce
@@ -104,6 +105,12 @@ def add_attachment_tasks(plan, attachments, agent_names, prefix="attachment"):
     })
 
 
+def _with_computer(plan, analysis, token_budget):
+    request = analysis.get("computer")
+    return planning.add_computer_task(
+        plan, computer_work.Request.model_validate(request), token_budget) if request else plan
+
+
 def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_names):
     """A well-formed model plan may still break a workspace rule. Use the rules planner then."""
     try:
@@ -119,6 +126,7 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
             agent_tools.roster(workforce.conn, workforce.owner_id),
         ), attachments, agent_names,
     )
+    plan = _with_computer(plan, analysis, workflow["token_budget"])
     return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
 
 
@@ -159,7 +167,12 @@ def router(repository, current_customer):
         plan = add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
             analysis["attachments"] = attachments
+        if body.computer:
+            analysis["computer"] = body.computer.model_dump()
+        plan = _with_computer(plan, analysis, body.token_budget)
         with repository(Workforce, customer, write=True) as workforce:
+            if body.computer:
+                Agents(workforce.conn, workforce.owner_id).ensure_planning_role("Computer Agent")
             plan = _validated_plan(
                 workforce, {"objective": body.objective, "token_budget": body.token_budget},
                 analysis, plan, attachments, selected_names,
@@ -206,6 +219,9 @@ def router(repository, current_customer):
         plan = add_attachment_tasks(plan, attachments, names)
         if attachments:
             analysis["attachments"] = attachments
+        if prior["analysis"].get("computer"):
+            analysis["computer"] = prior["analysis"]["computer"]
+        plan = _with_computer(plan, analysis, prior["token_budget"])
         with repository(Workforce, customer, write=True) as workforce:
             old = Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             plan = _validated_plan(
@@ -372,11 +388,14 @@ def router(repository, current_customer):
             tasks = workforce.conn.execute("""
                 SELECT id,title,tool,approval_status,arguments,project_id
                 FROM tasks WHERE owner_id=? AND approval_status='awaiting_approval'
+                  AND (tool IS NOT NULL OR workflow_id IS NULL)
                 ORDER BY rowid DESC LIMIT 50
             """, (workforce.owner_id,))
             result = [dict(r, kind="plan") for r in plans]
             result += [{**item, "kind": "app", "title": f"{item['agent']} wants to use {item['app']}"} for item in connections.Actions(
                 workforce.conn, workforce.owner_id).list(waiting=True)]
+            result += [dict(item, kind="computer_steps") for item in computer_work.Proposals(
+                workforce.conn, workforce.owner_id).list()]
             for row in tasks:
                 item = dict(row, kind="tool")
                 item["arguments"] = json.loads(item["arguments"])

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The Computer Agent can work inside a workflow. The customer chooses a paired
+  computer and the websites for the job. The agent writes an exact list of browser
+  steps, and nothing happens until the customer approves that list. After every
+  step the page is checked. At the first surprise the run stops, and the agent looks
+  at the page and asks for approval of a new list. A step with an unknown outcome
+  is never repeated.
+- Added SQLite schema revision 18 for these step lists. It needs the documented
+  offline migration.
+- Fixed: reading a long page in Hindi or another script that needs several bytes
+  for each letter was reported as a failed action.
+- Fixed: a workflow task that could not start, for example because its token
+  budget was used up, was picked again and again and held up all other workflows.
 - Added HubSpot CRM and WhatsApp Business to the connected apps. HubSpot works with
   the browser sign-in after the operator registered a connector. WhatsApp sends
   approved text templates and answers through Meta's Cloud API. The customer approves

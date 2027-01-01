@@ -14,7 +14,7 @@ REVISIONS = (
     "011_phase4_agent.sql", "012_provider_operation_events.sql",
     "013_html_deliverables.sql", "014_more_employees.sql",
     "015_larger_files.sql", "016_app_connections.sql",
-    "017_automations.sql",
+    "017_automations.sql", "018_computer_proposals.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -60,6 +60,7 @@ OWNED_TABLES = {
     15: (),
     16: ("app_connections", "app_tools", "app_sign_ins", "app_actions"),
     17: ("automations", "automation_runs"),
+    18: ("computer_proposals",),
 }
 
 

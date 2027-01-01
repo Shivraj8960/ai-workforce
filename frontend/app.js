@@ -74,16 +74,17 @@ function renderCommandApprovals(approvals) {
     holder.innerHTML = approvals.length
         ? approvals.slice(0, 6).map(item => {
             const plan = item.kind === "plan";
+            const steps = item.kind === "computer_steps";
             return `<div class="task">
                 <div class="task-top">
                     <span class="task-name">${escapeHtml(plan ? item.objective : item.title)}</span>
-                    <span class="badge">${plan ? "Plan review" : "Tool approval"}</span>
+                    <span class="badge">${plan ? "Plan review" : steps ? "Steps on your computer" : "Tool approval"}</span>
                 </div>
-                <div class="task-meta">${escapeHtml(plan ? item.status : item.tool || "Typed tool request")}
+                <div class="task-meta">${escapeHtml(plan ? item.status : steps ? item.goal : item.tool || "Typed tool request")}
                     · ${escapeHtml(plan ? item.updated_at : item.project_id || "Waiting for your review")}</div>
                 <button type="button" class="agent-open" data-approval-open="${escapeHtml(item.id)}"
-                    data-approval-kind="${plan ? "plan" : item.kind === "app" ? "app" : "tool"}">${
-                        plan ? "Review plan" : item.kind === "app" ? "Review request" : "Open task"} →</button>
+                    data-approval-kind="${plan ? "plan" : item.kind === "app" || steps ? "app" : "tool"}">${
+                        plan ? "Review plan" : steps ? "Review steps" : item.kind === "app" ? "Review request" : "Open task"} →</button>
             </div>`;
         }).join("")
         : '<div class="task-meta">Nothing is waiting for approval. Draft plans and sensitive actions remain paused until you review them.</div>';
@@ -309,8 +310,9 @@ function setupWorkspaceChrome() {
                 id: item.id,
                 view: item.kind === "plan" ? "Workforce" : "Approvals",
                 title: item.kind === "plan" ? "Workflow plan needs review"
-                    : item.kind === "app" ? "A change in a connected app needs your approval" : "A tool action needs your approval",
-                detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.tool || "typed action"}`,
+                    : item.kind === "computer_steps" ? "The Computer Agent asks to do some steps on your computer"
+                        : item.kind === "app" ? "A change in a connected app needs your approval" : "A tool action needs your approval",
+                detail: item.kind === "plan" ? item.objective : `${item.title} · ${item.goal || item.tool || "typed action"}`,
                 when: item.updated_at || "Approval pending",
             }));
             const workflows = (workflowData.workflows || [])
@@ -688,6 +690,13 @@ function formatExecutionResult(value) {
                     const selected = [...form.querySelectorAll('input[name="agent_names"]:checked')]
                         .map(input => input.value);
                     if (selected.length) body.agent_names = selected;
+                    try {
+                        const computer = readComputerOption(document.getElementById("ccComputer"));
+                        if (computer) body.computer = computer;
+                    } catch (error) {
+                        message.textContent = error.message;
+                        return;
+                    }
                     button.disabled = true;
                     message.textContent = "Preparing a plan for your review…";
                     try {
@@ -731,7 +740,10 @@ function formatExecutionResult(value) {
                     openNavigation("Workforce");
                 });
             }
-            if (customerSession.active()) void renderCommandAttachments();
+            if (customerSession.active()) {
+                void renderCommandAttachments();
+                void setUpComputerOption(document.getElementById("ccComputer"));
+            }
         }
 
         bindDashboardControls();
@@ -2195,6 +2207,7 @@ async function renderApprovals() {
             count.innerHTML = `<div class="card"><div class="stat-label">Plans to review</div><div class="stat-value">${approvals.filter(item => item.kind === "plan").length}</div></div>
                 <div class="card"><div class="stat-label">Tool requests</div><div class="stat-value">${approvals.filter(item => item.kind === "tool").length}</div></div>
                 <div class="card"><div class="stat-label">App changes</div><div class="stat-value">${approvals.filter(item => item.kind === "app").length}</div></div>
+                <div class="card"><div class="stat-label">Computer steps</div><div class="stat-value">${approvals.filter(item => item.kind === "computer_steps").length}</div></div>
                 <div class="card"><div class="stat-label">Local actions</div><div class="stat-value">${commands.length}</div></div>`;
             const rows = [
                 ...approvals.map(item => ({ ...item, source: "workflow" })),
@@ -2220,6 +2233,7 @@ async function renderApprovals() {
                         <button type="button" class="wf-secondary danger" data-approval-app="reject" data-approval-id="${escapeHtml(item.id)}"
                             data-approval-digest="${escapeHtml(item.digest)}">Reject</button></div></article>`;
                 }
+                if (item.kind === "computer_steps") return renderComputerSteps(item);
                 if (item.source === "workflow") {
                     return `<article class="wf-task"><div class="wf-task-top"><div><h3>${escapeHtml(item.title)}</h3>
                         <span class="task-meta">${escapeHtml(item.id)} · ${escapeHtml(item.project_id || "Workspace")}</span></div>
@@ -2255,6 +2269,13 @@ async function renderApprovals() {
         const task = event.target.closest("[data-approval-task]");
         const computer = event.target.closest("[data-approval-computer]");
         const change = event.target.closest("[data-approval-app]");
+        const decided = event.target.closest("[data-steps-decision]") && await decideComputerSteps(event);
+        if (decided) {
+            if (signal.aborted) return;
+            await load();
+            document.getElementById("approvalMessage").textContent = decided;
+            return;
+        }
         if (change) {
             const message = document.getElementById("approvalMessage");
             const article = change.closest("article");

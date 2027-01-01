@@ -18,7 +18,7 @@ from database.repositories import Conflict, Customers
 from database.tasks import Tasks
 from source_validator import extract_urls
 from workspace import store_file
-from . import agent_tools, artifacts, code_runner, connections, tools
+from . import agent_tools, artifacts, code_runner, computer_work, connections, tools
 from .attachments import AttachmentError
 from .store import Workforce, text_result
 from .workflows import Workflows
@@ -54,7 +54,9 @@ def authorized(conn, customer):
 
 
 class Execution:
-    def __init__(self, db, customer, work, invoke, connected):
+    def __init__(self, db, customer, work, invoke, connected, link=None):
+        self.link = link  # The way to the customer's computers, if this process has one.
+        self.computer = None  # The computer and websites of this task, from the approved plan.
         self.db, self.customer, self.work, self.invoke = db, customer, work, invoke
         self.connected = connected
         self.owner = customer["id"]
@@ -893,7 +895,11 @@ class Execution:
             self.session = agent_tools.Session(
                 row["objective"], json.loads(row["analysis_json"]).get("attachments", []), self.attachment, apps,
             )
-        if self.specs or self.grants:
+            self.computer = next((item.get("computer") for item in json.loads(row["plan_json"])["tasks"]
+                                  if item["key"] == row["idempotency_key"]), None)
+        if self.computer:
+            self.deadline = self.started + min(computer_work.RUN_SECONDS, max(1, row["deadline_at"] - time.time()))
+        elif self.specs or self.grants:
             seconds = self.work.profile["timeout_seconds"] * LONG_TASK_FACTOR
             if row["deadline_at"] is not None:
                 seconds = min(seconds, max(1, row["deadline_at"] - time.time()))
@@ -903,7 +909,11 @@ class Execution:
         try:
             self.prepare()
             self.hydrate_knowledge()
-            output = self.collaborate()
+            output = computer_work.run(self) if self.computer else self.collaborate()
+            if output is computer_work.HELD:
+                with self.db.read() as conn:
+                    return {"message": "Waiting for your approval of the steps",
+                            "task": Tasks(conn, self.owner).get(self.task.id), "result": None}
             if self.work.profile["specialty"] == "researcher" and output["status"] == "completed":
                 # A generated citation is not authorization to contact a host.
                 urls = extract_urls(output["result"])[:20]

@@ -125,6 +125,7 @@ def _check_storage(run_dir, db_path, check):
         15: "name='customer_files' AND instr(sql,'10485760')>0",
         16: "name='app_connections'",
         17: "name='automation_runs'",
+        18: "name='computer_proposals'",
     }
     check(
         current == len(schema.REVISIONS)

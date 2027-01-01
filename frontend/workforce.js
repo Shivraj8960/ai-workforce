@@ -48,6 +48,7 @@ function renderWorkforce(agentOnly = false) {
                         <span class="task-meta" id="wfPlannerPolicy">Provider-assisted planning follows workspace policy.</span></label>
                     <label>Project<select name="project_id" id="wfObjectiveProject"><option value="">No project</option></select></label>
                 </div>
+                <div id="wfComputer"></div>
                 <button id="wfAnalyzeObjective">Analyze and create plan</button>
                 <span class="wf-message" id="wfObjectiveMessage" role="status" aria-live="polite"></span>
             </form>
@@ -170,6 +171,10 @@ function renderWorkforce(agentOnly = false) {
             ]);
             if (!detail || !eventData || !artifacts || !current() || selectedWorkflow !== id) return;
             const item = detail.workflow;
+            const stepData = (item.plan.tasks || []).some(task => task.computer)
+                ? await api(`/workflows/${encodeURIComponent(id)}/computer`, options) : { proposals: [] };
+            if (!stepData || !current() || selectedWorkflow !== id) return;
+            const computerSteps = stepData.proposals || [];
             const events = eventData.events || [];
             if (events.length) workflowCursor = eventData.last_event_id;
             const status = item.status;
@@ -212,7 +217,9 @@ function renderWorkforce(agentOnly = false) {
                                 .map(name => escapeHtml(name.replaceAll("_", " "))).join(", ")}</p>` : ""}
                         ${task.allowed_tools?.some(name => name.startsWith("app:")) ? `<p>May use your connected apps, with the permissions you set: ${
                             task.allowed_tools.filter(name => name.startsWith("app:"))
-                                .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}</div></div>`).join("");
+                                .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}
+                        ${task.computer ? `<p>Works in a browser on your computer, only on: ${task.computer.hosts.map(escapeHtml).join(", ")}.
+                            It asks you before every list of steps.</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}
@@ -238,6 +245,8 @@ function renderWorkforce(agentOnly = false) {
                     </details>
                     ${draft ? '<button class="wf-secondary" data-wf-save-plan>Save plan edits</button>' : ""}
                     <div class="wf-buttons">${controls.join("")}</div>
+                    ${computerSteps.length ? `<h3>Steps on your computer</h3>${computerSteps.map(steps => renderComputerSteps(steps, {
+                        stop: ["queued", "running"].includes(status) })).join("")}` : ""}
                     <h3>Deliverables</h3>${files || '<p class="task-meta">No artifacts published yet.</p>'}
                     <h3>Recent execution events</h3>
                     ${(events.slice(-12).reverse()).map(event => `<div class="wf-event"><b>${escapeHtml(event.kind)}</b>
@@ -471,6 +480,10 @@ function renderWorkforce(agentOnly = false) {
         const selectedNames = [...form.querySelectorAll('input[name="wf_agent_names"]:checked')]
             .map(input => input.value);
         if (selectedNames.length) body.agent_names = selectedNames;
+        try {
+            const computer = readComputerOption(document.getElementById("wfComputer"));
+            if (computer) body.computer = computer;
+        } catch (error) { say(document.getElementById("wfObjectiveMessage"), error.message); return; }
         const button = document.getElementById("wfAnalyzeObjective");
         button.disabled = true;
         try {
@@ -581,6 +594,19 @@ function renderWorkforce(agentOnly = false) {
         const link = event.target.closest("[data-wf-download]");
         const action = event.target.closest("[data-wf-workflow-action]")?.dataset.wfWorkflowAction;
         try {
+            const decided = event.target.closest("[data-steps-decision]") && await decideComputerSteps(event);
+            if (decided) {
+                await loadAutonomous();
+                say(document.getElementById("wfObjectiveMessage"), decided);
+                return;
+            }
+            if (event.target.closest("[data-steps-stop]")) {
+                await api(`/workflows/${encodeURIComponent(selectedWorkflow)}/pause`, { method: "POST" });
+                await loadAutonomous();
+                say(document.getElementById("wfObjectiveMessage"),
+                    "Stopped. The step that was under way may have happened. Resume to let the agent look again, or cancel.");
+                return;
+            }
             if (event.target.closest("[data-wf-automate]")) {
                 window.nexAutomateWorkflowId = selectedWorkflow;
                 openNavigation("Automations");
@@ -626,6 +652,7 @@ function renderWorkforce(agentOnly = false) {
             await loadAutonomous();
         } catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
     });
+    void setUpComputerOption(document.getElementById("wfComputer"), stop.signal);
     display();
     timer = setInterval(() => { if (!current()) { clearInterval(timer); stop.abort(); return; } display(); }, 3000);
 }

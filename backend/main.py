@@ -14,6 +14,8 @@ from workforce.automation_api import router as automation_router
 from workforce.connection_api import router as connection_router
 from workforce.engine import Execution, schedule
 from workforce.store import Workforce
+from workforce.computer_api import router as computer_work_router
+from workforce.computer_work import Link as ComputerLink
 from workforce.worker import WorkflowWorker
 from auth import decode_access_token
 from database import identity
@@ -49,6 +51,7 @@ from computer_agent.automation import (
     validate_envelope as validate_computer_envelope,
 )
 from computer_agent.api import create_router as computer_agent_router
+from computer_agent.dispatch import CommandDispatcher
 from nex_config import validate_startup_config
 import sqlite3
 import uuid
@@ -68,6 +71,7 @@ async def lifespan(app):
             database, execute_agent, _agent_connections.connected,
             concurrency=settings.worker_concurrency,
             max_concurrent_workflows=settings.max_concurrent_workflows,
+            link=ComputerLink(asyncio.get_running_loop(), _computer_commands),
         )
         # The last SQLite close removes -wal and -shm. Read-only systemd
         # health/backup jobs can't recreate them when the app is idle. Keep
@@ -696,7 +700,10 @@ def execute_task(
 ):
     with repository(Workforce, customer, write=True) as repo:
         work = repo.start(task_id)
-    return Execution(database(), customer, work, execute_agent, _agent_connections.connected).execute()
+    return Execution(
+        database(), customer, work, execute_agent, _agent_connections.connected,
+        _workflow_worker.link if _workflow_worker else None,
+    ).execute()
 
 
 # ============================
@@ -1475,6 +1482,9 @@ class AgentConnectionManager:
 
 
 _agent_connections = AgentConnectionManager()
+_computer_commands = CommandDispatcher(
+    database, get_automation_store, get_computer_agent_service, _agent_connections,
+)
 app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
 app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
@@ -1482,6 +1492,9 @@ app.include_router(workforce_api.router(repository, get_current_customer))
 app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(connection_router(database, get_current_customer, repository))
 app.include_router(automation_router(database, get_current_customer, repository))
+app.include_router(computer_work_router(
+    get_current_customer, repository, lambda device_id: _agent_connections.connected(device_id),
+))
 app.include_router(knowledge_router(database, get_current_customer))
 app.include_router(phase4_agent.router)
 app.include_router(computer_agent_router(

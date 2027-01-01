@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 17
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 18
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -598,4 +598,22 @@ def test_revision17_adds_automations_and_keeps_connected_apps(tmp_path, monkeypa
     with Database(upgraded).read() as conn:
         assert conn.execute("SELECT name FROM app_connections").fetchone()[0] == "crm"
         assert not conn.execute("SELECT count(*) FROM automations").fetchone()[0]
+        schema.verify_integrity(conn)
+
+
+def test_revision18_adds_computer_proposals_and_keeps_automations(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v17.db", tmp_path / "v17.snapshot"
+    with monkeypatch.context() as v17:
+        v17.setattr(schema, "REVISIONS", schema.REVISIONS[:17])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            Customers(conn).create("a", "a@test.invalid", "unused")
+            old = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+    backup(source, snapshot)
+    upgraded = tmp_path / "v18.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).read() as conn:
+        new = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
+        assert old.items() <= new.items() and "computer_proposals" in new
+        assert conn.execute("SELECT id FROM customers").fetchone()[0] == "a"
         schema.verify_integrity(conn)
