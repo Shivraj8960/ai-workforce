@@ -198,17 +198,22 @@ const customerSession = (() => {
         }
     }
 
-    async function download(path) {
-        if (!active() || !/^\/workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-[a-f0-9]{32}$/.test(path)) {
-            throw new Error(expired);
-        }
+    async function download(path, body) {
+        const file = body === undefined
+            ? /^\/(workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-|team\/shares\/[a-f0-9]{32}\/files\/)[a-f0-9]{32}$/.test(path)
+            : path === "/auth/export";
+        if (!active() || !file) throw new Error(expired);
         const start = generation;
         if (credentials.until - Date.now() < 60000 || rotating) await rotate();
         if (generation !== start) throw new Error(expired);
         const access = credentials.access;
         try {
             const response = await fetch(new URL(buildApiUrl(path)), {
-                method: "GET", headers: { Authorization: "Bearer " + access },
+                method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+                headers: {
+                    Authorization: "Bearer " + access,
+                    ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+                },
                 credentials: "omit", redirect: "error", cache: "no-store",
                 referrerPolicy: "no-referrer"
             });
