@@ -67,7 +67,7 @@ database application/schema identity, WAL mode, and available disk space. Its
 systemd timer runs once per minute. `deploy/backup_database.py` creates a
 non-overwriting SQLite online snapshot with a SHA-256 sidecar and integrity
 verification; its timer runs daily at 02:15 UTC with up to a 15-minute
-randomized delay. Both service units run as `shiva`; the backup directory is
+randomized delay and keeps the newest 14 daily snapshots (`--keep`). Both service units run as `shiva`; the backup directory is
 private under `/var/lib/nex-ai-backups`. Failure units write a critical message
 to the system journal; external alert delivery still requires a separately
 configured monitoring integration.

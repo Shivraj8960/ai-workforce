@@ -9,7 +9,7 @@ User=shiva
 Group=shiva
 WorkingDirectory=/home/shiva/nex-ai/backend
 Environment=NEX_DATABASE_PATH=/var/lib/nex-ai/workforce.db
-ExecStart=/home/shiva/nex-ai/backend/venv/bin/python /home/shiva/nex-ai/deploy/backup_database.py --source /var/lib/nex-ai/workforce.db --directory /var/lib/nex-ai-backups --minimum-free-mib 512
+ExecStart=/home/shiva/nex-ai/backend/venv/bin/python /home/shiva/nex-ai/deploy/backup_database.py --source /var/lib/nex-ai/workforce.db --directory /var/lib/nex-ai-backups --minimum-free-mib 512 --keep 14
 UMask=0077
 NoNewPrivileges=true
 CapabilityBoundingSet=

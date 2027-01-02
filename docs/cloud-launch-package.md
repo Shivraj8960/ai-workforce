@@ -8,8 +8,10 @@ region, domain, budget owner, or operations contact has been selected, so the
 commands below are host-level examples and the cost bands are planning
 allowances rather than provider quotes.
 
-The application baseline is `64b5322e617aa35e3bb3886d5d4cf6dd5ee130ad`.
-Package the reviewed **release commit**, which adds the lock and tooling.
+Package one reviewed **release commit** and use its full Git ID everywhere below.
+Every push runs steps 1 to 3 on a fresh Ubuntu 24.04 machine at GitHub
+(`deploy/tests/noble.sh`). The first-boot script, the certificate and the public
+switch need a real server and a domain, so they have never run yet.
 Use the following sequence on a new host only. Existing installations have
 different users and paths; the [legacy runbook](release-runbook.md) is not
 an in-place upgrade to this layout.
@@ -41,7 +43,7 @@ The systemd template currently sets `CPUQuota=200%`, `MemoryHigh=2G`,
 `MemoryMax=3G`, `TasksMax=256`, and `LimitNOFILE=8192`. Keep at least 8 GiB
 initially so the OS, Nginx, SQLite, backups, and monitoring have headroom. The
 two-browser staging smoke and the [API benchmark](#isolated-checks) exercise
-different workloads. Run a representative soak before setting customer capacity.
+different workloads. The [load test](#load-test) shows what one server carries.
 
 ## Network and firewall
 
@@ -151,7 +153,7 @@ sudo bash deploy/cloud/prepare.sh "$MODE" "$REV"
 sudo "$PY" -I -B deploy/release.py verify "$REV"
 ```
 
-`backend/requirements.lock` pins the 35-package runtime closure and wheel
+`backend/requirements.lock` pins the whole runtime closure and wheel
 hashes for this target. It was installed in a fresh Python 3.13 environment
 with `--require-hashes`; `pip check` reported no broken requirements. For a
 different Python version, OS, or architecture, regenerate and verify a
@@ -174,7 +176,9 @@ Set `NEX_ENV=production`, set `NEX_TRUSTED_HOSTS` to the public FQDN **and
 127.0.0.1** for the health checker, and use only the public HTTPS origin for
 CORS and public links. Generate independent JWT, service, rate-limit and
 credential-encryption keys. Keep `NEX_DATABASE_PATH` out of the file; the app,
-checker and backup job must all use `/var/lib/nex-ai/workforce.db`. Do not
+checker and backup job must all use `/var/lib/nex-ai/workforce.db`. Set
+`NEX_LEGAL_DIR`, `NEX_ALERT_EMAIL` and a monthly AI spending limit before customers
+can register. Do not
 override Python, Playwright or systemd settings. Keep desktop execution off.
 Do not install the placeholder environment examples. Populate
 `/etc/nex-ai/nex-ai.env` only through the approved secret manager, owned by
@@ -265,8 +269,11 @@ application encryption keys. Keep an independent immutable copy if the writer
 can prune. Only the verified SQLite snapshot and checksum enter restic.
 Each publish downloads its exact snapshot, checks the source digest, schema,
 integrity and foreign keys and exercises `restore` before tagged retention.
-Allow space for several DB copies. Local private snapshots are retained;
-plan local rotation separately on encrypted storage. The following requires
+The newest 14 daily snapshots stay on the server (`--keep 14` in the backup unit and
+`offsite.conf`); files with another name, such as a snapshot taken before a change, are
+never deleted. Allow space for 16 copies of the database on encrypted storage, and name
+both retention times in the privacy policy: deleted accounts stay in backups that long.
+The following requires
 approved network access, repository initialization **only once**, and approval
 for actual backup and test alert delivery. Check receipt at the receiver.
 
@@ -385,19 +392,43 @@ the load generator's resource usage, Nginx, TLS and external providers.
 
 ### Measured reference
 
-On 2026-12-18, the isolated installed revision `63776ee` (CPython 3.13.18,
-SQLite 3.55.0, two logical CPUs) completed 40 rounds per client across
+On 2027-01-02, an isolated installed release (CPython 3.13, two logical CPUs)
+completed 40 rounds per client across
 `/auth/me`, `/agents`, `/files`, `/billing/plans` and `/health`:
 
 | Clients | Requests | Requests/s | p50 / p95 / p99 (ms) | CPU | Peak sampled RSS | Errors |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 200 | 236.34 | 3.40 / 6.62 / 14.16 | 108.72% | 88.53 MiB | 0 |
-| 4 | 800 | 192.57 | 19.83 / 40.89 / 46.82 | 192.81% | 92.71 MiB | 0 |
-| 8 | 1,600 | 191.26 | 39.20 / 79.20 / 89.88 | 195.56% | 98.24 MiB | 0 |
+| 1 | 200 | 421.52 | 2.16 / 3.93 / 4.83 | 90.63% | 105.88 MiB | 0 |
+| 4 | 800 | 421.41 | 9.31 / 18.75 / 23.11 | 116.41% | 111.55 MiB | 0 |
+| 8 | 1,600 | 414.98 | 23.73 / 36.63 / 42.43 | 118.53% | 119.53 MiB | 0 |
 
-At four clients the worker already used nearly two cores. Doubling the
-client count roughly doubled p95 latency with no throughput gain. These
-short synthetic measurements do not establish a customer capacity target.
+One worker process answers about 420 requests a second; more clients only wait
+longer. These short synthetic measurements do not establish a customer capacity target.
+
+### Load test
+
+`deploy/load_test.py` lets many customers work at the same time. Each has the Workforce
+page open, all start a job at the same moment, and a backup is taken and restored in
+between. The AI model is a stand-in that answers after a fixed time.
+
+```bash
+"$C/backend/venv/bin/python" -I -B "$C/deploy/load_test.py" --customers 100 --set NEX_WORKFLOW_CONCURRENCY=12
+"$C/backend/venv/bin/python" -I -B "$C/deploy/load_test.py" --customers 10 --jobs 40 --model-seconds 0 --set NEX_WORKFLOW_CONCURRENCY=12
+```
+
+On 2027-01-02, with two CPU cores, without Nginx and with 12 tasks at a time:
+
+| Run | Jobs done | Time | Status page p50 / p95 / max (ms) | CPU | Memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 customers start together, model answers in 2 s | 100 of 100 | 82 s | 50 / 901 / 1,268 | 92% | 249 MiB |
+| 10 customers, 40 jobs each, model answers at once | 400 of 400 | 121 s | 51 / 81 / 196 | 121% | 202 MiB |
+
+With a real provider, jobs mostly wait for the provider and for a free place among the
+`NEX_WORKFLOW_CONCURRENCY` tasks, not for the server.
+
+A database of 2.4 GB (500 customers, 40,000 tasks, 10,000 files) took 19 s to back up
+while another program kept writing (the longest single write took 0.4 s), and 13 s to
+restore.
 
 ## Approval gates and unresolved decisions
 

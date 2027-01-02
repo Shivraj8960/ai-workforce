@@ -19,6 +19,16 @@
 - PDF files are made with an installed Google Chrome when the system does not let the own
   browser start, as on an Ubuntu desktop.
 - Fixed: employees took file names of earlier jobs for those of the current one.
+- Much faster pages while many customers work: with 30 customers at work the status page
+  answers in 9 ms instead of 219 ms. The server keeps its database connections open, writers
+  take turns, and the live view of a job no longer holds up other requests.
+- New `deploy/load_test.py` lets many customers work at the same time and takes and restores a
+  backup in between. Results are in `docs/cloud-launch-package.md`.
+- The daily backup keeps the newest 14 snapshots on the server instead of all of them, which
+  would have filled the disk. Install the changed unit `nex-ai-backup.service`, and
+  `offsite.conf` if you use it.
+- The example settings now pass the check before the start: 127.0.0.1 was missing in
+  `NEX_TRUSTED_HOSTS`.
 - A used-up daily limit or credit at the AI provider is told apart from a short limit: the task
   stops at once and says so, instead of waiting and trying again.
 - Failed tasks show the reason right on their card. A task that could not start names the
