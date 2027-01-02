@@ -7,6 +7,7 @@ whose outcome is unknown.
 
 import asyncio
 import json
+import logging
 import time
 from urllib.parse import urlsplit
 
@@ -14,6 +15,8 @@ from fastapi import HTTPException
 
 from computer_agent.automation import CAPABILITIES, make_envelope
 from computer_agent.permissions import PolicyError
+
+log = logging.getLogger("nex.computer")
 
 
 LIVE = ("awaiting_approval", "approved", "dispatched", "acknowledged", "executing")
@@ -178,6 +181,7 @@ class CommandDispatcher:
             )
             raise HTTPException(422, "Computer command could not be dispatched") from None
         except Exception:
+            log.exception("A command to a computer failed inside the server")
             latest = store.get_command(owner, command_id)
             if latest["state"] in {"cancelled", "uncertain", "expired"}:
                 return latest

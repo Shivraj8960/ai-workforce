@@ -164,7 +164,7 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
 def test_command_center_agent_and_planner_provider_selection_is_scoped(team, monkeypatch):
     calls = []
 
-    def generate(objective, analysis, names, *, provider=None, token_budget=None, roster=None):
+    def generate(objective, analysis, names, *, provider=None, token_budget=None, roster=None, ask=None):
         calls.append((names, provider))
         return planning.build_plan(objective, analysis, names)
 
@@ -877,3 +877,79 @@ def test_revision_three_offline_upgrade_retains_roles_and_records(monkeypatch, t
         schema.verify_integrity(conn)
     with closing(sqlite3.connect(source)) as old:
         assert old.execute("PRAGMA user_version").fetchone()[0] == 3
+
+
+def busy_provider(monkeypatch, refusals):
+    """A provider that asks to slow down for a number of requests."""
+    from workforce import engine
+
+    seen, pauses = [], []
+
+    def request(*args, **kwargs):
+        seen.append(args[7])
+        if len(seen) <= refusals:
+            raise providers.ProviderError("rate_limited")
+        return {"result": "Done", "input_tokens": 4, "output_tokens": 5, "tool_calls": [], "estimated": False}
+
+    monkeypatch.setattr(providers, "_request", request)
+    monkeypatch.setattr(providers.random, "uniform", lambda *_: 0)
+    monkeypatch.setattr(engine.Execution, "pause", lambda self, seconds: pauses.append(seconds))
+    return seen, pauses
+
+
+def test_a_task_waits_when_the_provider_asks_to_slow_down(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 0})
+    seen, pauses = busy_provider(monkeypatch, 4)  # Each call is repeated once at once.
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20, 45] and len(seen) == 5
+
+
+def test_a_provider_without_room_fails_the_task_with_the_reason(team, monkeypatch):
+    seen, pauses = busy_provider(monkeypatch, 99)
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "usage limit is reached" in result(data)
+    assert pauses == [20, 45] and len(seen) == 6
+
+
+def test_a_waiting_task_keeps_its_lease_and_can_be_stopped(team, monkeypatch):
+    from workforce import engine
+
+    def request(*args, **kwargs):
+        raise providers.ProviderError("rate_limited")
+
+    monkeypatch.setattr(providers, "_request", request)
+    monkeypatch.setattr(engine, "BUSY_WAITS", (30,))
+    beats = []
+    beat = engine.Execution.heartbeat
+    monkeypatch.setattr(engine.Execution, "heartbeat", lambda self: (beats.append(1), beat(self)))
+    task = team.job("Draft copy")
+    start = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(
+            team.client.post, f"/tasks/{task['id']}/execute", headers=team.auth["a"])
+        while len(beats) < 2 and time.monotonic() - start < 15:
+            time.sleep(0.05)
+        assert next(t for t in team.snapshot()["tasks"] if t["id"] == task["id"])["phase"] == (
+            "Waiting for the AI provider")
+        team(f"/tasks/{task['id']}/cancel")
+        running.result(10)
+    assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("model,limit", [("llama3.2:3b", 2048), ("gemini-3.8-flash", 2048 + 4096)])
+def test_models_that_think_get_room_for_it(team, monkeypatch, model, limit):
+    monkeypatch.setenv("OLLAMA_MODEL", model)
+    seen, _ = busy_provider(monkeypatch, 0)
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert seen == [limit]
+
+
+def test_waiting_for_the_provider_does_not_use_up_the_time_for_the_task(team, monkeypatch):
+    from workforce import engine
+
+    team("/agents/Writer/configure", {"timeout_seconds": 1, "retries": 0})
+    pause = engine.Execution.pause
+    busy_provider(monkeypatch, 2)
+    monkeypatch.setattr(engine.Execution, "pause", pause)
+    monkeypatch.setattr(engine, "BUSY_WAITS", (1.5,))
+    assert result(team.run(team.job("Draft copy"))) == "Done"

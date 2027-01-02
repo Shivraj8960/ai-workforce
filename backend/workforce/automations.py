@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
+import work_updates
 from billing import consume_entitlement
 from database.repositories import Conflict, NotFound, Owned
 from workspace import store_file
@@ -166,6 +167,8 @@ class Automations(Owned):
         self._row(automation_id)
         self.conn.execute("UPDATE automations SET enabled=0,next_at=NULL,paused_reason=? WHERE owner_id=? AND id=?",
                           (reason, self.owner_id, automation_id))
+        if reason:
+            work_updates.add(self.conn, self.owner_id, "automation", automation_id)
 
     def resume(self, automation_id):
         row = self._row(automation_id)
@@ -265,6 +268,8 @@ class Automations(Owned):
         if row["mode"] == "run":
             workflows.approve(workflow_id)
             workflows.start(workflow_id)
+        else:
+            work_updates.add(self.conn, self.owner_id, "workflow", workflow_id)
         self.conn.execute("UPDATE automation_runs SET status='started',workflow_id=? WHERE id=?", (workflow_id, run_id))
         Workforce(self.conn, self.owner_id).record("automation.started", row["id"])
 

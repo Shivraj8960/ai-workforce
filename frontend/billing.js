@@ -208,16 +208,17 @@ async function renderBilling() {
         const holder = document.getElementById("billingMembers");
         if (!holder) return;
         try {
-            const { members = [] } = await api("/billing/organization/members");
+            const [{ members = [] }, me] = await Promise.all([api("/billing/organization/members"), api("/auth/me")]);
             if (!holder.isConnected) return;
             holder.innerHTML = members.map(member => `
                 <div class="billing-member"><div><strong>${escapeHtml(member.email)}</strong>
                     <div class="task-meta">${escapeHtml(member.role.replaceAll("_", " "))}</div></div>
                     ${member.role !== "owner" ? `<button type="button" class="wf-secondary"
-                        data-remove-member="${escapeHtml(member.member_id)}">Remove</button>` : ""}</div>`).join("")
+                        data-remove-member="${escapeHtml(member.member_id)}">${member.member_id === me.id ? "Leave team" : "Remove"}</button>` : ""}</div>`).join("")
                 || '<p class="task-meta">No members yet.</p>';
             holder.querySelectorAll("[data-remove-member]").forEach(button => {
                 button.addEventListener("click", async () => {
+                    if (!window.confirm("End this membership? What this person and the team shared with each other is no longer shared.")) return;
                     button.disabled = true;
                     try {
                         await api(`/billing/organization/members/${encodeURIComponent(button.dataset.removeMember)}`,

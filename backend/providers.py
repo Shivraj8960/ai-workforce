@@ -24,16 +24,16 @@ class Endpoint:
 ENDPOINTS = {
     "mercury": Endpoint("https://api.inceptionlabs.ai/v1/chat/completions", "INCEPTION_API_KEY", "mercury-2"),
     "gemini": Endpoint("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                       "GEMINI_API_KEY", "gemini-2.5-flash"),
-    "openai": Endpoint("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY", "gpt-4o-mini"),
+                       "GEMINI_API_KEY", "gemini-3.8-flash"),
+    "openai": Endpoint("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY", "gpt-6-luna"),
     "anthropic": Endpoint("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY",
-                          "claude-sonnet-4-6", "anthropic"),
+                          "claude-sonnet-5-6", "anthropic"),
     "groq": Endpoint("https://api.groq.com/openai/v1/chat/completions",
-                     "GROQ_API_KEY", "llama-3.3-70b-versatile"),
+                     "GROQ_API_KEY", "openai/gpt-oss-120b"),
     "nim": Endpoint("https://integrate.api.nvidia.com/v1/chat/completions",
-                    "NVIDIA_API_KEY", "meta/llama-3.3-70b-instruct"),
+                    "NVIDIA_API_KEY", ""),
     "openrouter": Endpoint("https://openrouter.ai/api/v1/chat/completions",
-                           "OPENROUTER_API_KEY", "openai/gpt-4o-mini"),
+                           "OPENROUTER_API_KEY", "openai/gpt-6-luna"),
     "ollama": Endpoint("http://127.0.0.1:11434/api/chat", None, "llama3.2:3b", "ollama"),
     "deepseek": Endpoint("https://api.deepseek.com/chat/completions",
                          "DEEPSEEK_API_KEY", ""),
@@ -46,8 +46,23 @@ MAX_TEXT = 64000
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_TOOL_CALLS = 16
+# Models that think before they answer. Thinking counts as output, so their limit needs room for it.
+THINKING_TOKENS = 4096
+_THINKING_MODEL = re.compile(
+    r"claude-(?:opus|sonnet|haiku|fable|mythos)-[5-9]"
+    r"|gpt-(?:[5-9](?!.*-chat)|oss-)"
+    r"|o[1-9](?:-|$)"
+    r"|gemini-(?![12][.-])"
+)
 _health_lock = threading.Lock()
 _health = {}
+
+
+# Refusals before an answer was generated.
+_UNCHARGED = frozenset({
+    "authentication", "rate_limited", "temporary", "request_rejected", "configuration",
+    "model_unavailable", "invalid_request", "input_limit",
+})
 
 
 class ProviderError(Exception):
@@ -177,6 +192,17 @@ def model_for(name, override=None):
     if not isinstance(model, str) or not re.fullmatch(r"[\w./:-]{1,160}", model, re.ASCII):
         raise ProviderError("configuration")
     return model
+
+
+def thinks(model):
+    return bool(_THINKING_MODEL.match(model.rsplit("/", 1)[-1]))
+
+
+def thinking_effort():
+    value = os.getenv("NEX_AI_THINKING_EFFORT", "").strip().lower() or "low"
+    if value not in {"low", "medium", "high"}:
+        raise ProviderError("configuration")
+    return value
 
 
 def names():
@@ -475,6 +501,10 @@ def _decode(packet, protocol, stream):
             "output_tokens": usage.get("output_tokens", usage.get("completion_tokens",
                              (packet.get("usageMetadata") or {}).get("candidatesTokenCount"))),
         }
+        # Gemini leaves thinking out of completion_tokens, but charges it as output.
+        counts = [usage.get("total_tokens"), usage["input_tokens"], usage["output_tokens"]]
+        if all(type(count) is int for count in counts):
+            usage["output_tokens"] = max(counts[2], counts[0] - counts[1])
         done = done or reason in {"stop", "tool_calls", "end_turn"}
     if reason and reason not in {"stop", "end_turn", "stop_sequence", "tool_use", "tool_calls"}:
         raise ProviderError("incomplete")
@@ -558,7 +588,16 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
         if tool_list:
             payload["tools"] = _api_tools(tool_list, spec.protocol)
     else:
-        payload["max_tokens"] = token_limit
+        # Current OpenAI models refuse max_tokens.
+        payload["max_completion_tokens" if name == "openai" else "max_tokens"] = token_limit
+        if thinks(model):
+            if spec.protocol == "anthropic":
+                payload["output_config"] = {"effort": thinking_effort()}
+            elif name in {"openai", "gemini", "groq"}:
+                # OpenAI takes tools on this interface only without thinking.
+                payload["reasoning_effort"] = (
+                    "none" if name == "openai" and tool_list else thinking_effort()
+                )
         if tool_list:
             payload["tools"] = _api_tools(tool_list, spec.protocol)
         if response_format == "json":
@@ -579,8 +618,6 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
             payload["messages"] = anthropic_messages
             if system:
                 payload["system"] = system
-            payload.pop("max_tokens", None)
-            payload["max_tokens"] = token_limit
         else:
             local_compatible = name == "compatible" and (
                 target.hostname == "localhost" or target.hostname in {"127.0.0.1", "::1"}
@@ -589,7 +626,7 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
                 raise ProviderError("configuration")
             if key:
                 headers["Authorization"] = "Bearer " + key
-            if stream and name in {"openai", "groq", "openrouter", "deepseek", "mistral", "compatible"}:
+            if stream and name in {"openai", "gemini", "groq", "openrouter", "deepseek", "mistral", "compatible"}:
                 payload["stream_options"] = {"include_usage": True}
         if name == "mercury":
             payload["reasoning_effort"] = "instant"
@@ -608,9 +645,13 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
     prompt_size = sum(len(message.get("content", "")) for message in base_messages
                       if isinstance(message.get("content"), str))
     try:
-        connection.request(
-            "POST", target.path, json.dumps(payload, separators=(",", ":")).encode(), headers
-        )
+        try:
+            connection.request(
+                "POST", target.path, json.dumps(payload, separators=(",", ":")).encode(), headers
+            )
+        except OSError as exc:
+            exc.unsent = True
+            raise
         response = connection.getresponse()
         if response.status != 200:
             if response.status in (401, 403):
@@ -625,6 +666,8 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
                     "rate_limited",
                     retry_after=max(0.0, min(30.0, retry_after)) if retry_after is not None else None,
                 )
+            if response.status in (404, 410):
+                raise ProviderError("model_unavailable")
             if response.status in (408, 425) or response.status >= 500:
                 raise ProviderError("temporary")
             raise ProviderError("request_rejected")
@@ -809,7 +852,7 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
             outcome = "configuration"
             retry_after = None
             output = None
-            retry_count = 0
+            retry_count = uncertain = 0
             for attempt in range(retry_budget + 1):
                 if authorize:
                     authorize()
@@ -832,15 +875,19 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
                 except ProviderError as exc:
                     outcome = str(exc)
                     retry_after = exc.retry_after
-                except TimeoutError:
+                    uncertain += outcome not in _UNCHARGED
+                except TimeoutError as exc:
                     outcome = "timeout"
                     retry_after = None
-                except OSError:
+                    uncertain += not getattr(exc, "unsent", False)
+                except OSError as exc:
                     outcome = "network"
                     retry_after = None
+                    uncertain += not getattr(exc, "unsent", False)
                 except Exception:
                     outcome = "invalid_response"
                     retry_after = None
+                    uncertain += 1
                 else:
                     outcome = "completed"
                     retry_count = attempt
@@ -856,14 +903,17 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
         if outcome == "completed":
             info.update({k: v for k, v in output.items() if k != "result"})
             info["retries"] = retry_count
+        if selected_model and uncertain:
+            # Attempts that may have been charged although no usage arrived.
+            info["uncertain_attempts"] = uncertain
         info.update(outcome=outcome, duration_ms=int((time.monotonic()-start)*1000))
         if observe:
             observe(info)
         if outcome == "completed":
             _record_health(name, True, health_scope)
             return {**info, "result": output["result"], "tool_calls": output["tool_calls"]}
-        if outcome in {"rate_limited", "temporary", "timeout", "network",
-                       "authentication", "provider_error"}:
+        # A service that asks to wait is not broken, so rate limits do not count here.
+        if outcome in {"temporary", "timeout", "network", "authentication", "provider_error"}:
             _record_health(name, False, health_scope)
         last_outcome = outcome
         if emitted or outcome in {

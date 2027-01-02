@@ -39,7 +39,8 @@ def browser_origin(inbox, monkeypatch):
         if scope["type"] == "http" and scope["path"] in {
             "/", "/session.js", "/account.js", "/app.js", "/app.css", "/workforce.js", "/workforce.css",
             "/knowledge.js", "/knowledge.css", "/computer.js", "/computer.css",
-            "/models.js", "/connections.js", "/automations.js", "/steps.js", "/connected.html", "/connected.js", "/billing.js", "/pricing.html", "/pricing.js",
+            "/models.js", "/connections.js", "/automations.js", "/steps.js", "/connected.html", "/connected.js", "/billing.js", "/team.js", "/first-task.js", "/pricing.html", "/pricing.js",
+            "/legal.js", "/support.js", "/platform.js", "/builder.js", "/scores.js", "/privacy.html", "/terms.html",
         }:
             return await frontend(scope, receive, send)
         await main.app(scope, receive, send)
@@ -53,7 +54,7 @@ def browser_origin(inbox, monkeypatch):
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
         monkeypatch.setenv("NEX_PUBLIC_ORIGIN", origin)
-        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="none"))
+        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="websockets-sansio"))
         worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
         try:

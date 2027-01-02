@@ -29,6 +29,8 @@ class EmbeddingError(Exception):
 class EmbeddingProvider:
     name = "base"
 
+    used_tokens = None  # What the service reported for the last batch.
+
     def __init__(self, model, *, timeout=10, retries=2):
         self.model = model
         self.timeout = max(1, min(30, int(timeout)))
@@ -171,6 +173,9 @@ class OpenAIEmbeddingProvider(_HTTPEmbeddingProvider):
 
     def request(self, texts):
         packet = self._post({"model": self.model, "input": texts})
+        usage = packet.get("usage")
+        used = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        self.used_tokens = used if type(used) is int and 0 <= used <= 10**9 else None
         data = packet["data"]
         if not isinstance(data, list):
             raise EmbeddingError("invalid_response")

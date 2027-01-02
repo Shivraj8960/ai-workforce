@@ -15,10 +15,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import Field, field_validator, model_validator
 
 import providers
+import spending
 from accounts import Input
 from ai_credentials import CredentialStorageError, decrypt, encrypt
+from database.repositories import audit
 from model_gateway import (
-    PROVIDER_LABELS, record_provider_health, registry_for_connection,
+    PROVIDER_LABELS, record_provider_health, registry_for_connection, unpriced,
 )
 
 
@@ -34,6 +36,11 @@ _CREDENTIAL_PROVIDERS = {
     "openai", "anthropic", "gemini", "groq", "nim", "openrouter",
     "deepseek", "mistral", "compatible",
 }
+
+
+class SpendingChange(Input):
+    """Micro-dollars for a calendar month, or null for no limit."""
+    limit_micros: int | None = Field(ge=0, le=spending.MAX_LIMIT)
 
 
 class Preferences(Input):
@@ -380,21 +387,32 @@ def router(database, current_customer, repository):
         case = cases[body.case_id]
         start = time.monotonic()
         observed = []
+        free = providers.is_local(body.provider) and item["pricing"]["status"] == "unknown"
+        rates = {body.provider: spending.Rate(
+            0 if free else item["pricing"]["input_micros_per_million"],
+            0 if free else item["pricing"]["output_micros_per_million"],
+            server=not (own_credential and customer_enabled),
+        )}
         try:
-            result = providers.generate(
-                case["prompt"],
-                provider=body.provider, candidates=[body.provider], model=body.model,
-                credential=credential, customer_providers=(
-                    [body.provider] if own_credential and customer_enabled else []
-                ),
-                stream=case.get("stream", False), token_limit=128, timeout=30, retry_budget=0,
-                response_format=case.get("response_format"), tools=case.get("tools"),
-                images=case.get("images"),
-                observe=observed.append,
-                health_scope=hashlib.sha256(owner.encode("utf-8")).hexdigest(),
-            )
+            with spending.metered(
+                    database(), owner, "Model evaluation", rates, 400,
+                    128 + (providers.THINKING_TOKENS if providers.thinks(body.model) else 0)) as meter:
+                result = providers.generate(
+                    case["prompt"],
+                    provider=body.provider, candidates=[body.provider], model=body.model,
+                    credential=credential, customer_providers=(
+                        [body.provider] if own_credential and customer_enabled else []
+                    ),
+                    stream=case.get("stream", False), token_limit=meter.output_tokens, timeout=30, retry_budget=0,
+                    response_format=case.get("response_format"), tools=case.get("tools"),
+                    images=case.get("images"),
+                    observe=lambda info: observed.append(meter.observe(info)),
+                    health_scope=hashlib.sha256(owner.encode("utf-8")).hexdigest(),
+                )
             outcome = "passed" if case["check"](result, result.get("tool_calls", [])) else "failed"
             detail = {"case": body.case_id}
+        except spending.SpendingLimit as exc:
+            raise HTTPException(409, str(exc)) from None
         except (ValueError, TypeError, SyntaxError, RecursionError):
             outcome = "failed"
             detail = {"case": body.case_id, "error": "invalid_output"}
@@ -472,6 +490,23 @@ def router(database, current_customer, repository):
             "cost_micros": measured_cost,
             "measured": True,
         }
+
+    @api.get("/models/spending")
+    def spending_status(customer=current):
+        with repository(lambda conn, _owner: conn, customer) as conn:
+            return {**spending.status(conn, customer["id"]), "unpriced": unpriced(conn, customer["id"])}
+
+    @api.put("/models/spending")
+    def change_spending_limit(body: SpendingChange, customer=current):
+        from billing import _can_manage_billing
+
+        with repository(lambda conn, _owner: conn, customer, write=True) as conn:
+            payer = spending.limits(conn, customer["id"]).payer
+            if not _can_manage_billing(conn, customer["id"], payer):
+                raise HTTPException(403, "Only people who manage your team's billing can change this limit")
+            spending.set_limit(conn, payer, "customer_micros", body.limit_micros)
+            audit(conn, customer["id"], "ai.spending_limit_changed", payer)
+            return {**spending.status(conn, customer["id"]), "unpriced": unpriced(conn, customer["id"])}
 
     @api.get("/models/usage")
     def usage(customer=current, limit: int = Query(default=100, ge=1, le=500)):
