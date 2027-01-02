@@ -404,7 +404,8 @@ class WindowsDesktop(DesktopRuntime):
         for amount, flags, direction in ((delta_y, _WHEEL, -1), (delta_x, _WHEEL_SIDEWAYS, 1)):
             count = min(16, max(1, abs(amount) // 120)) if amount else 0
             if count:
-                self._send([_mouse(flags, 120 * direction * (1 if amount > 0 else -1))] * count)
+                # One event for the whole way: of several at the same moment, Windows delivers only one.
+                self._send([_mouse(flags, 120 * count * direction * (1 if amount > 0 else -1))])
         return {"delta_x": delta_x, "delta_y": delta_y, "scrolled": True, "capture_source": "windows",
                 "verification": "event_dispatched"}
 
