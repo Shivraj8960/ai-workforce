@@ -374,6 +374,35 @@ def test_a_retired_model_does_not_keep_the_fallback_from_answering(status, trans
     assert seen[0]["outcome"] == "model_unavailable" and "uncertain_attempts" not in seen[0]
 
 
+GOOGLE_REFUSAL = """[{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+    {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+        {"quotaId": "GenerateRequestsPer%sPerProjectPerModel-FreeTier"}]},
+    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34s"}]}}]"""
+
+
+@pytest.mark.parametrize("status, body, outcome, requests", [
+    (429, GOOGLE_REFUSAL % "Day", "quota_exhausted", 1),
+    (429, '{"error": {"code": "insufficient_quota"}}', "quota_exhausted", 1),
+    (402, "{}", "quota_exhausted", 1),
+    (429, GOOGLE_REFUSAL % "Minute", "rate_limited", 2),
+])
+def test_a_used_up_limit_is_not_tried_again(status, body, outcome, requests, transport, monkeypatch):
+    calls, responses = transport
+    monkeypatch.setattr(providers.time, "sleep", lambda seconds: None)
+    responses.extend([(status, body.encode())] * 2)
+    seen = []
+    with pytest.raises(providers.ProviderError, match=outcome):
+        providers.generate("content", stream=False, retry_budget=1, observe=seen.append)
+    assert len(responses) == 2 - requests and "uncertain_attempts" not in seen[0]
+
+
+def test_another_provider_answers_when_a_limit_is_used_up(transport, monkeypatch):
+    _, responses = transport
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "anthropic")
+    responses.extend([(429, (GOOGLE_REFUSAL % "Day").encode()), CLAUDE_ANSWER])
+    assert providers.generate("content", stream=False)["provider"] == "anthropic"
+
+
 def test_rate_limits_do_not_close_a_provider(transport):
     calls, responses = transport
     responses.extend([(429, b"{}")] * 4 + [answer("done")])

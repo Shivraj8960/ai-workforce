@@ -208,6 +208,7 @@ def test_a_model_without_a_price_needs_a_price_or_no_limit(paid, monkeypatch):
 
 @pytest.mark.parametrize("error, charged", [
     (providers.ProviderError("rate_limited"), 0),
+    (providers.ProviderError("quota_exhausted"), 0),
     (providers.ProviderError("authentication"), 0),
     (providers.ProviderError("temporary"), 0),
     (TimeoutError(), 2),

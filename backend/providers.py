@@ -60,7 +60,7 @@ _health = {}
 
 # Refusals before an answer was generated.
 _UNCHARGED = frozenset({
-    "authentication", "rate_limited", "temporary", "request_rejected", "configuration",
+    "authentication", "rate_limited", "quota_exhausted", "temporary", "request_rejected", "configuration",
     "model_unavailable", "invalid_request", "input_limit",
 })
 
@@ -71,6 +71,22 @@ class ProviderError(Exception):
     def __init__(self, code, *, retry_after=None):
         super().__init__(code)
         self.retry_after = retry_after
+
+
+# What Google and OpenAI write when waiting for a moment does not help.
+_USED_UP = re.compile(rb'"quotaId"\s*:\s*"[^"]*PerDay|"insufficient_quota"')
+
+
+def _used_up(response, connection, deadline):
+    """Whether a refusal is about a used-up daily limit or credit, not about the speed."""
+    if response.status == 402:
+        return True
+    try:
+        if getattr(connection, "sock", None):
+            connection.sock.settimeout(max(0.1, min(5, deadline - time.monotonic())))
+        return bool(_USED_UP.search(response.read(65536)))
+    except (OSError, http.client.HTTPException):
+        return False
 
 
 def reset_health():
@@ -656,7 +672,9 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
         if response.status != 200:
             if response.status in (401, 403):
                 raise ProviderError("authentication")
-            if response.status == 429:
+            if response.status in (402, 429):
+                if _used_up(response, connection, deadline):
+                    raise ProviderError("quota_exhausted")
                 retry_after = None
                 try:
                     retry_after = float(response.getheader("Retry-After"))

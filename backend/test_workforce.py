@@ -924,6 +924,13 @@ def test_a_provider_without_room_fails_the_task_with_the_reason(team, monkeypatc
     assert pauses == [20, 45, 90] and len(seen) == 8
 
 
+def test_a_used_up_daily_limit_fails_the_task_at_once(team, monkeypatch):
+    seen, pauses = busy_provider(monkeypatch, 99, "quota_exhausted")
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "daily limit" in result(data)
+    assert pauses == [] and len(seen) == 1 and not used_tokens()
+
+
 def test_a_task_waits_while_the_provider_has_a_problem(team, monkeypatch):
     team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 1})
     seen, pauses = busy_provider(monkeypatch, 5, "temporary")  # Two tries at once, each repeated once.

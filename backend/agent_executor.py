@@ -426,6 +426,12 @@ FAILURES = {
     "rate_limited": (
         "The AI provider's usage limit is reached. Try again later, or raise the limit at the provider."
     ),
+    "quota_exhausted": (
+        "The daily limit or the credit at the AI provider is used up, so trying again now does not "
+        "help. Wait until the limit starts again (at Google: midnight Pacific time), raise it at "
+        "the provider, or choose another model under AI Models."
+    ),
+    "network": "The AI provider could not be reached. Check the internet connection and try again.",
     "temporary": _BUSY,
     "circuit_open": _BUSY,
     "provider_paused": _BUSY,

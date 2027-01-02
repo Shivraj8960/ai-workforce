@@ -14,6 +14,8 @@
   used only when they are about the same topic. The knowledge search looked only at the first
   twelve words, most of them the planner's own; it now uses the customer's words.
 - Tasks that deliver a file get most of the token budget, because they are reviewed and corrected.
+- A used-up daily limit or credit at the AI provider is told apart from a short limit: the task
+  stops at once and says so, instead of waiting and trying again.
 - Failed tasks show the reason right on their card. A task that could not start names the
   task it was waiting for.
 - Tasks wait and go on when an AI provider asks to slow down or has a problem of its own,

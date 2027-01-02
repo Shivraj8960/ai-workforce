@@ -286,7 +286,7 @@ def router(database, current_customer, repository):
             )
         except providers.ProviderError as exc:
             code = str(exc)
-            status = 503 if code in {"network", "temporary", "rate_limited"} else (
+            status = 503 if code in {"network", "temporary", "rate_limited", "quota_exhausted"} else (
                 401 if code == "authentication" else 422
             )
             raise HTTPException(status, {"error": code}) from None
