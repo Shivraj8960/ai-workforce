@@ -25,6 +25,31 @@ class AgentConnection:
         self.executor = executor
         self.replay_journal = replay_journal
         self._commands = {}
+        self._refresh = False
+
+    def _sign_ins(self):
+        from .sign_ins import SignIns
+        workspace = getattr(self.config, "workspace_directory", None)
+        return SignIns.for_workspace(workspace) if workspace else None
+
+    async def _forget_sign_ins(self):
+        """A computer that was removed from the account keeps nothing that the account could use."""
+        if store := self._sign_ins():
+            if self.executor:
+                await self.executor.close()
+            store.forget_all()
+
+    async def _report_new_sign_ins(self, websocket, reported):
+        """A sign-in may be saved or removed while the agent runs. A new hello tells the backend."""
+        store = self._sign_ins()
+        while store:
+            await asyncio.sleep(3)
+            browser = getattr(self.executor, "browser", None)
+            # Open windows end with the connection, so wait until nobody needs them.
+            if store.list() != reported and not self._commands and not getattr(browser, "in_use", False):
+                self._refresh = True
+                await websocket.close()
+                return
 
     async def run(self):
         delay = 1
@@ -36,6 +61,11 @@ class AgentConnection:
                 if self.revoked:
                     logger.error("Device revoked. Agent permanently stopped.")
                     return
+                if self._refresh:
+                    self._refresh = False
+                    logger.info("Saved sign-ins changed. Connecting again to report them")
+                    await asyncio.sleep(1)
+                    continue
 
                 logger.warning("WebSocket connection closed")
 
@@ -46,6 +76,7 @@ class AgentConnection:
                 close_code = exc.rcvd.code if exc.rcvd else None
                 if close_code == 4410:
                     self.revoked = True
+                    await self._forget_sign_ins()
                     logger.error("Device revoked. Fresh pairing required.")
                     return
                 logger.warning("WebSocket closed with code %s", close_code)
@@ -75,9 +106,12 @@ class AgentConnection:
         ) as websocket:
             logger.info("Connected to NEX AI backend")
             capabilities = detect_capabilities()
+            sign_ins = []
             try:
                 from .executor import local_capabilities
-                local = local_capabilities(getattr(self.config, "execution_enabled", False))
+                # In a thread of its own: looking for the browser does not work inside a running event loop.
+                local = await asyncio.to_thread(
+                    local_capabilities, getattr(self.config, "execution_enabled", False))
                 capabilities["features"].update(local["features"])
                 capabilities["features"]["execution_enabled"] = local["execution_enabled"]
                 capabilities["display_server"] = local["display_server"]
@@ -86,8 +120,10 @@ class AgentConnection:
                 capabilities["display_scale"] = local["display_scale"]
                 capabilities["portal_consent_required"] = local["portal_consent_required"]
                 capabilities["browser_profile"] = local["browser_profile"]
-            except Exception:
-                pass
+                if local["features"]["browser_sign_ins"] and (store := self._sign_ins()):
+                    sign_ins = capabilities["sign_ins"] = store.list()
+            except Exception as exc:
+                logger.warning("The features of this computer could not be read: %s", type(exc).__name__)
 
             await self._send(websocket, {
                 "type": "agent_hello",
@@ -95,6 +131,8 @@ class AgentConnection:
                 "device_id": self.device_id,
                 "capabilities": capabilities,
             })
+            watch = (asyncio.create_task(self._report_new_sign_ins(websocket, sign_ins))
+                     if capabilities["features"]["browser_sign_ins"] else None)
 
             try:
                 async for raw in websocket:
@@ -108,6 +146,7 @@ class AgentConnection:
                     if message_type == "device_revoked":
                         self.revoked = True
                         await self._cancel_commands()
+                        await self._forget_sign_ins()
                         logger.error("Device access revoked. Fresh pairing required.")
                         return
                     if message_type == "ping":
@@ -138,6 +177,8 @@ class AgentConnection:
                     elif message_type == "server_status":
                         logger.info("Backend status message received")
             finally:
+                if watch:
+                    watch.cancel()
                 await self._cancel_commands()
                 if self.executor:
                     await self.executor.close()

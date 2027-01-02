@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from local_agent.config import AgentConfig
+from local_agent.private_files import is_private, make_private
 
 
 class ConfigTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class ConfigTests(unittest.TestCase):
                     "device_token": "synthetic-device-token-" * 2,
                     "api_base_url": "https://nex.test.invalid",
                 }), encoding="utf-8")
-                metadata_path.chmod(0o600)
+                make_private(metadata_path)
                 with patch("local_agent.credentials._keyring", return_value=None):
                     with patch.dict(os.environ, {
                         "XDG_STATE_HOME": state,
@@ -83,7 +84,7 @@ class ConfigTests(unittest.TestCase):
             self.assertNotEqual(owner_a, owner_b)
             self.assertNotEqual(owner_a, device_b_workspace)
             for workspace in (owner_a, owner_b, device_b_workspace):
-                self.assertEqual(workspace.stat().st_mode & 0o777, 0o700)
+                self.assertTrue(is_private(workspace))
 
 
 if __name__ == "__main__":

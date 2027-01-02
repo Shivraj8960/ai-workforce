@@ -286,6 +286,9 @@ with an access token. Google, GitHub and HubSpot need one client registered by t
 3. Put the client into `NEX_APP_OAUTH_CLIENTS` in `/etc/nex-ai/nex-ai.env`, with
    `https://accounts.google.com` as its key, and restart `nex-ai.service`.
 
+Registered clients are used only for the apps listed in the connect form. Other
+addresses at the same sign-in server need an access token.
+
 GitHub works without a registered client if the customer enters a fine-grained
 access token that is limited to the repositories they want to share.
 

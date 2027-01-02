@@ -3,6 +3,7 @@ from functools import partial
 from typing import Dict
 
 import providers
+import spending
 from model_gateway import ModelRoutingError
 
 
@@ -343,6 +344,7 @@ def _execute_agent_once(
             prompt,
             external_context_allowed=gateway["external_context_allowed"],
             task_id=gateway.get("task_id"),
+            held=gateway.get("held", False),
             token_limit=options.pop("token_limit", 2048),
             timeout=options.pop("timeout", 90),
             stream=options.pop("stream", None),
@@ -407,7 +409,8 @@ def extract_handoff_context(result: str) -> str:
     return handoff
 
 
-_FAILURES = {
+FAILURES = {
+    **spending.MESSAGES,
     "no_eligible_model": (
         "No enabled AI model can run this task. Enable a model under AI Models, or allow "
         "external AI providers in the Knowledge settings if this workspace has no local model."
@@ -433,4 +436,4 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     return {"agent": agent, "status": "failed", "provider": None,
             "failure_analysis": {"failure_type": code},
             "retryable": code in {"temporary", "timeout", "network", "provider_error"},
-            "result": _FAILURES.get(code, "All AI providers failed.")}
+            "result": FAILURES.get(code, "All AI providers failed.")}

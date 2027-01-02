@@ -41,6 +41,7 @@ def detect_capabilities() -> dict:
             "window_management": False,
             "application_launch": False,
             "file_operations": False,
+            "browser_sign_ins": False,
         },
         "installed_tools": {
             "xdg_open": bool(shutil.which("xdg-open"))

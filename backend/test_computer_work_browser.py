@@ -23,6 +23,7 @@ import providers
 from database.repositories import Customers
 from local_agent import browser_runtime
 from local_agent.executor import CommandExecutor
+from local_agent.sign_ins import SignIns
 from test_browser_auth import _launch_chromium, browser_origin  # noqa: F401 - shared fixture
 from test_computer_work import Model, answer, steps
 
@@ -47,7 +48,9 @@ class Shop(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.page({"/": HOME, "/order": ORDER}.get(self.path, "<title>None</title>Nothing here"))
+        account = "Asha's account: 3 books" if "visitor=asha" in self.headers.get("Cookie", "") else "Please sign in"
+        self.page({"/": HOME, "/order": ORDER, "/account": f"<title>Account</title><h1>{account}</h1>"}.get(
+            self.path, "<title>None</title>Nothing here"))
 
     def do_POST(self):
         self.orders.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
@@ -76,7 +79,7 @@ def shop(monkeypatch, tmp_path):
                 f"--host-resolver-rules=MAP shop.example.com:80 127.0.0.1:{server.server_address[1]}"])
 
     agent = CommandExecutor(types.SimpleNamespace(execution_enabled=True, workspace_directory=tmp_path / "files"),
-                            browser=Runtime(None))
+                            browser=Runtime(None, SignIns(tmp_path / "state" / "owner" / "device")))
     yield agent
     server.shutdown()
     server.server_close()
@@ -107,16 +110,8 @@ def test_the_agents_browser_reads_controls_and_long_pages_in_any_script(shop):
     assert "private draft" not in json.dumps(order["result"])
 
 
-def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_origin, shop, monkeypatch, tmp_path):  # noqa: F811
-    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
-    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
-    opening = {"do": "open", "url": SHOP, "expect": "Welcome to Asha Books"}
-    monkeypatch.setattr(providers, "generate", Model(
-        steps(opening, {"do": "click", "target": "role:link:Order", "expect": "Order form"}, goal="Find the order form"),
-        steps({"do": "fill", "target": "role:textbox:Name", "value": "<b>Asha</b>"},
-              {"do": "select", "target": "role:combobox:Size", "value": "Large"},
-              {"do": "submit", "target": "role:button:Send: now", "expect": "Order received"}, goal="Send the order"),
-        answer("The order was received.")))
+def customer(monkeypatch, shop):
+    """A customer with one paired computer that is connected."""
     password = secrets.token_urlsafe(18)
     with main.database().transaction() as conn:
         digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode()
@@ -134,6 +129,26 @@ def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_
 
     monkeypatch.setattr(main._agent_connections, "connected", lambda device_id: device_id == device)
     monkeypatch.setattr(main._agent_connections, "send_command", send)
+    return password, device
+
+
+def log_in(page, password):
+    page.locator("#loginEmail").fill("steps@test.invalid")
+    page.locator("#loginPassword").fill(password)
+    page.locator("#loginButton").click()
+
+
+def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_origin, shop, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    opening = {"do": "open", "url": SHOP, "expect": "Welcome to Asha Books"}
+    monkeypatch.setattr(providers, "generate", Model(
+        steps(opening, {"do": "click", "target": "role:link:Order", "expect": "Order form"}, goal="Find the order form"),
+        steps({"do": "fill", "target": "role:textbox:Name", "value": "<b>Asha</b>"},
+              {"do": "select", "target": "role:combobox:Size", "value": "Large"},
+              {"do": "submit", "target": "role:button:Send: now", "expect": "Order received"}, goal="Send the order"),
+        answer("The order was received.")))
+    password, device = customer(monkeypatch, shop)
     shots = Path(os.environ.get("NEX_TEST_ARTIFACT_DIR", str(tmp_path))) / "screenshots"
     shots.mkdir(parents=True, exist_ok=True)
 
@@ -144,9 +159,7 @@ def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(browser_origin)
-        page.locator("#loginEmail").fill("steps@test.invalid")
-        page.locator("#loginPassword").fill(password)
-        page.locator("#loginButton").click()
+        log_in(page, password)
         option = page.locator("#ccComputer")
         option.locator("summary").click()
         expect(option).to_contain_text("Asha's <laptop>: No website is allowed for this computer yet.")
@@ -156,9 +169,7 @@ def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_
                 "steps-user", device, name, {"hosts": ["example.com"]} if name == "browser.navigate" else {},
                 name != "browser.read")
         page.reload()
-        page.locator("#loginEmail").fill("steps@test.invalid")
-        page.locator("#loginPassword").fill(password)
-        page.locator("#loginButton").click()
+        log_in(page, password)
         option.locator("summary").click()
         option.locator("[data-computer-id]").select_option(device)
         expect(option.locator("[data-computer-hosts]")).to_have_value("example.com")
@@ -202,4 +213,119 @@ def test_customer_sends_an_objective_approves_steps_and_sees_the_result(browser_
         page.screenshot(path=shots / "steps-done.png", full_page=True)
         assert Shop.orders == ["who=%3Cb%3EAsha%3C%2Fb%3E&size=Large"]
         assert not errors
+        browser.close()
+
+
+def test_customer_uses_a_sign_in_keeps_the_steps_and_is_not_asked_again(browser_origin, shop, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setenv("NEX_AI_PROVIDER", "ollama")
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "")
+    shop.browser.sign_ins.save("shop.example.com", {"origins": [], "cookies": [{
+        "name": "visitor", "value": "asha", "domain": "shop.example.com", "path": "/", "expires": -1,
+        "httpOnly": True, "secure": False, "sameSite": "Lax"}]})
+    look = {"do": "open", "url": SHOP + "account", "expect": "3 books"}
+    monkeypatch.setattr(providers, "generate", Model(steps(look, {"do": "read"}, goal="Look at the account"), answer("3 books.")))
+    password, device = customer(monkeypatch, shop)
+    main.get_device_registry().store_capabilities("steps-user", device, {
+        "os": "Linux", "features": {"browser_automation": True, "browser_sign_ins": True},
+        "sign_ins": shop.browser.sign_ins.list()}, protocol_version=2)
+    for name in ("browser.navigate", "browser.read"):
+        main.get_automation_store().grant(
+            "steps-user", device, name, {"hosts": ["example.com"]} if name == "browser.navigate" else {}, name != "browser.read")
+    shots = Path(os.environ.get("NEX_TEST_ARTIFACT_DIR", str(tmp_path))) / "screenshots"
+    shots.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(10_000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.goto(browser_origin)
+        log_in(page, password)
+        option, detail = page.locator("#ccComputer"), page.locator("#wfAutonomousDetail")
+        lists = detail.locator("[data-steps]")
+
+        def objective(recording=None, **changed):
+            page.locator('[data-view="Dashboard"]').click()
+            option.locator("summary").click()
+            option.locator("[data-computer-id]").select_option(device)
+            if recording:
+                option.locator("[data-computer-recording]").select_option(label=recording)
+                expect(option.locator("[data-computer-hosts]")).to_have_value("shop.example.com")
+                expect(option.get_by_role("checkbox")).to_be_checked()
+                for index, value in changed.items():
+                    option.locator(f'[data-recorded-step="{index[1:]}"]').fill(value)
+            else:
+                expect(option.locator("[data-computer-recordings]")).to_be_hidden()
+                option.locator("[data-computer-hosts]").fill("shop.example.com")
+                option.locator("[data-computer-goal]").fill("Count my books")
+                option.get_by_role("checkbox").check()
+            page.locator("#ccObjective").fill("Count my books and write a short report as markdown")
+            page.screenshot(path=shots / f"recordings-objective-{'again' if recording else 'first'}.png", full_page=True)
+            page.locator("#ccSubmit").click()
+            expect(detail).to_contain_text("It uses your saved sign-in for shop.example.com.")
+            # A page that was left moments ago must not draw its own workflow over this one.
+            expect(detail).to_contain_text("Plan review · draft")
+            page.wait_for_timeout(3500)
+            expect(detail).to_contain_text("Plan review · draft", timeout=1)
+            detail.locator('[data-wf-workflow-action="approve"]').click()
+            detail.locator('[data-wf-workflow-action="start"]').click()
+
+        objective()
+        expect(lists.first).to_contain_text("signed in with your saved sign-in for shop.example.com")
+        remember = lists.first.locator("[data-steps-remember]")
+        assert remember.locator("option").all_text_contents() == [
+            "Ask me again", "Do not ask again for exactly these steps on this computer, for 30 days"]
+        remember.select_option("exact")
+        page.wait_for_timeout(3500)  # The page reloads its data every three seconds.
+        expect(remember).to_have_value("exact")
+        page.screenshot(path=shots / "recordings-remember.png", full_page=True)
+        lists.first.get_by_text("Approve these 2 steps").click()
+        expect(detail).to_contain_text("Plan review · completed", timeout=20_000)
+        expect(lists).to_have_count(1)
+        expect(detail.locator(".computer-steps .done")).to_have_count(2)
+
+        name = detail.locator("[data-record-task] input")
+        name.fill("My <i>books</i>")
+        page.wait_for_timeout(3500)
+        expect(name).to_have_value("My <i>books</i>")
+        page.screenshot(path=shots / "recordings-save.png", full_page=True)
+        detail.get_by_text("Save recording").click()
+        expect(page.locator("#wfObjectiveMessage")).to_contain_text("Saved as “My <i>books</i>”")
+
+        objective("My <i>books</i>")
+        expect(detail).to_contain_text("It begins with 2 recorded steps.")
+        expect(detail).to_contain_text("Plan review · completed", timeout=20_000)
+        expect(lists).to_have_count(1)
+        expect(lists.first).to_contain_text("Approved by a rule you made.")
+        page.screenshot(path=shots / "recordings-by-rule.png", full_page=True)
+
+        objective("My <i>books</i>", _0=SHOP + "order")
+        expect(lists.first).to_contain_text("Waits for you")
+        expect(lists.first).to_contain_text(f"Open {SHOP}order, signed in")
+        lists.first.get_by_text("Refuse").click()
+        expect(page.locator("#wfObjectiveMessage")).to_contain_text("Refused. Nothing was done.")
+
+        page.get_by_text("Approvals", exact=True).click()
+        rules = page.locator("#approvalRules")
+        expect(rules).to_contain_text("Exactly these steps: Look at the account")
+        expect(rules).to_contain_text("used once")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.screenshot(path=shots / "recordings-rules-mobile.png", full_page=True)
+        page.set_viewport_size({"width": 1280, "height": 900})
+        rules.get_by_text("Delete rule").click()
+        expect(page.locator("#approvalMessage")).to_have_text("Rule deleted. You will be asked again.")
+        expect(rules).to_be_hidden()
+
+        page.locator('[data-view="Dashboard"]').click()
+        option.locator("summary").click()
+        option.locator("[data-computer-id]").select_option(device)
+        option.locator("[data-computer-recording]").select_option(label="My <i>books</i>")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        option.get_by_text("Delete this recording").click()
+        expect(option.locator("[data-computer-recordings]")).to_be_hidden()
+        assert option.locator("i").count() == 0 and not errors
         browser.close()

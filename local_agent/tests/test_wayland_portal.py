@@ -1,5 +1,6 @@
 import asyncio
 from io import BytesIO
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -101,7 +102,7 @@ class FakePortalBus:
             session_token = options["session_handle_token"].value
             results = {
                 "session_handle": Variant(
-                    "o", f"{PORTAL_PATH}/session/{sender}/{session_token}",
+                    "s", f"{PORTAL_PATH}/session/{sender}/{session_token}",
                 ),
             }
         elif message.member == "SelectDevices":
@@ -161,6 +162,7 @@ class FakePortalBus:
         )
 
 
+@unittest.skipUnless(sys.platform == "linux", "portals are only for Linux")
 class WaylandPortalTests(unittest.IsolatedAsyncioTestCase):
     async def test_pointer_drag_uses_screen_cast_portal_and_releases_button(self):
         bus = FakePortalBus()

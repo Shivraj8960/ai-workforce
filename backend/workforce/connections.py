@@ -15,6 +15,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import work_updates
 from ai_credentials import CredentialStorageError, decrypt, encrypt
 from database.repositories import Conflict, NotFound
 from . import app_sign_in, known_apps, mcp_client, outbound, whatsapp
@@ -256,7 +257,8 @@ def refresh(db, owner, connection_id, *, signed_in=False):
         if row["auth"] == "token":
             raise SignInNeeded("The app did not accept the access token.") from None
         address, state, grant = app_sign_in.begin(
-            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]))
+            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]),
+            known_apps.issuer(secret["url"]))
         with db.transaction() as conn:
             Connections(conn, owner).remember_sign_in(connection_id, state, grant)
         return address
@@ -404,6 +406,8 @@ class Apps:
                   _digest("\n".join((action_id, self.ids[item["app"]], item["tool"], item["tool_digest"], arguments))),
                   ACTION_SECONDS))
             stored.append({"id": action_id, "app": item["app"], "tool": item["tool"]})
+        if stored:
+            work_updates.add(conn, self.owner, "workflow", workflow_id, delay=work_updates.PATIENCE)
         return stored
 
 

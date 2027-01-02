@@ -22,6 +22,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field, field_validator, model_validator
 
 import embedding_provider
+import spending
+from model_gateway import configured_rate
 import providers
 from accounts import Input, recheck
 from database.repositories import audit
@@ -800,14 +802,45 @@ def retrieve(conn, owner, query, *, project_id=None, agent=None, task_id=None,
     return {"sources": selected, "memories": memory_hits, "context": context, "mode": mode}
 
 
-def query_embedding(query, *, owner=None, external_authorized=False):
+class _MeteredEmbeddings:
+    """Counts a paid embedding service against the customer's monthly AI spending limit."""
+
+    def __init__(self, provider, db, owner):
+        self.name, self.model = provider.name, provider.model
+        self._provider, self._db, self._owner = provider, db, owner
+
+    def embed_batch(self, texts):
+        rates = {self.name: configured_rate(self.name, self.model, output=False)}
+        estimate = (sum(map(len, texts)) + 3) // 4
+        try:
+            with spending.metered(self._db, self._owner, "Knowledge search", rates, estimate, 0) as meter:
+                try:
+                    vectors = self._provider.embed_batch(texts)
+                except embedding_provider.EmbeddingError as exc:
+                    charged = str(exc) not in {"configuration", "input_limit"}
+                    meter.observe({"provider": self.name, "outcome": str(exc), "uncertain_attempts": int(charged)})
+                    raise
+                used = getattr(self._provider, "used_tokens", None)
+                meter.observe({"provider": self.name, "outcome": "completed",
+                               "input_tokens": estimate if used is None else used})
+                return vectors
+        except spending.SpendingLimit as exc:
+            raise embedding_provider.EmbeddingError(exc.code) from None
+
+
+def _metered(provider, db, owner):
+    return provider if _provider_is_local(provider.name) else _MeteredEmbeddings(provider, db, owner)
+
+
+def query_embedding(query, *, db=None, owner=None, external_authorized=False):
     """Compute one query vector without holding any SQLite connection or lock."""
     try:
         provider = embedding_provider.configured_provider()
         if not provider or (not _provider_is_local(provider.name) and not external_authorized):
             return None
         result = embedding_provider.embed_texts(
-            [query[:embedding_provider.MAX_TEXT_CHARS]], provider=provider,
+            [query[:embedding_provider.MAX_TEXT_CHARS]],
+            provider=_metered(provider, db, owner) if db and owner else provider,
             cache_scope=owner,
         )
         if not result or not result.get("vectors"):
@@ -1004,7 +1037,8 @@ def process_memory_job(db_factory, job):
         if client:
             if client.name == "ollama" or row["external_allowed"] or row["external_context_allowed"]:
                 vectors = embedding_provider.embed_texts(
-                    [row["content"][:MAX_CONTEXT_CHARS]], provider=client,
+                    [row["content"][:MAX_CONTEXT_CHARS]],
+                    provider=_metered(client, db_factory(), job["owner_id"]),
                     cache_scope=job["owner_id"],
                 )
                 state = "ready" if vectors else "disabled"
@@ -1140,7 +1174,8 @@ def process_knowledge_job(db_factory, job):
                         db_factory, job, 30 + int(55 * completed / max(total, 1)),
                     )
                 vector_result = embedding_provider.embed_texts(
-                    pieces, provider=provider, on_batch=progress,
+                    pieces, provider=_metered(provider, db_factory(), job["owner_id"]),
+                    on_batch=progress,
                     cache_scope=job["owner_id"],
                 )
                 embedding_state = "ready" if vector_result else "disabled"
@@ -1857,7 +1892,7 @@ def router(database, current_customer):
                 setting and setting["external_context_allowed"]
             )
         vector = query_embedding(
-            body.query, owner=owner, external_authorized=external_authorized,
+            body.query, db=database(), owner=owner, external_authorized=external_authorized,
         )
         with database().transaction() as conn:
             recheck(conn, customer)

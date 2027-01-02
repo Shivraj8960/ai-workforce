@@ -4,10 +4,14 @@ import accounts
 import phase4_agent
 from billing import PUBLIC_ROUTES as BILLING_PUBLIC_ROUTES
 from billing import router as billing_router
+import first_task
+import team
 import workspace
 from knowledge import router as knowledge_router
 from workforce import api as workforce_api
+import spending
 from model_api import router as model_router
+from model_gateway import server_rates
 from workforce.app_sign_in import CLIENT_PATH
 from workforce.automation_api import HOOKS
 from workforce.automation_api import router as automation_router
@@ -553,10 +557,14 @@ def create_plan(
             with repository(Workforce, customer, write=True) as repo:
                 repo.call("Planner", info)
 
-        raw_plan = generate_plan(goal, observe=observe)
+        with spending.metered(
+                database(), customer["id"], "Planner", server_rates(), len(goal) // 4 + 500, 2048) as meter:
+            raw_plan = generate_plan(goal, observe=lambda info: observe(meter.observe(info)))
         planned_tasks = json.loads(_strip_json_code_fences(raw_plan))
     except HTTPException:
         raise
+    except spending.SpendingLimit as exc:
+        return {"goal": goal, "status": "planning_failed", "error": str(exc)}
     except Exception:
         return {
             "goal": goal,
@@ -1488,7 +1496,9 @@ _computer_commands = CommandDispatcher(
 app.include_router(accounts.router(database, get_current_customer, _agent_connections.revoke))
 app.include_router(billing_router(database, get_current_customer))
 app.include_router(workspace.router(database, get_current_customer))
-app.include_router(workforce_api.router(repository, get_current_customer))
+app.include_router(team.router(database, get_current_customer))
+app.include_router(first_task.router(database, get_current_customer))
+app.include_router(workforce_api.router(repository, get_current_customer, database))
 app.include_router(model_router(database, get_current_customer, repository))
 app.include_router(connection_router(database, get_current_customer, repository))
 app.include_router(automation_router(database, get_current_customer, repository))
