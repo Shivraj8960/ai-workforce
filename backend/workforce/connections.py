@@ -8,6 +8,7 @@ a task: the exact request is stored, and runs once if the customer approves that
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -15,10 +16,13 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import work_updates
 from ai_credentials import CredentialStorageError, decrypt, encrypt
 from database.repositories import Conflict, NotFound
 from . import app_sign_in, known_apps, mcp_client, outbound, whatsapp
 from .mcp_client import AppError, Refused, SignInNeeded
+
+log = logging.getLogger("nex.connections")
 
 
 PREFIX = "app:"
@@ -256,7 +260,8 @@ def refresh(db, owner, connection_id, *, signed_in=False):
         if row["auth"] == "token":
             raise SignInNeeded("The app did not accept the access token.") from None
         address, state, grant = app_sign_in.begin(
-            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]))
+            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]),
+            known_apps.issuer(secret["url"]))
         with db.transaction() as conn:
             Connections(conn, owner).remember_sign_in(connection_id, state, grant)
         return address
@@ -404,6 +409,8 @@ class Apps:
                   _digest("\n".join((action_id, self.ids[item["app"]], item["tool"], item["tool_digest"], arguments))),
                   ACTION_SECONDS))
             stored.append({"id": action_id, "app": item["app"], "tool": item["tool"]})
+        if stored:
+            work_updates.add(conn, self.owner, "workflow", workflow_id, delay=work_updates.PATIENCE)
         return stored
 
 
@@ -483,6 +490,7 @@ def perform(db, owner, row, tool):
     except AppError as exc:
         status, text = ("unknown", f"{exc} Check in the app whether this happened.") if exc.reached else ("pending", str(exc))
     except Exception:
+        log.exception("A request to a connected app failed inside the server")
         status, text = "unknown", "An internal error interrupted this. Check in the app whether it happened."
     with db.transaction() as conn:
         Actions(conn, owner).finish(row["id"], status, text)

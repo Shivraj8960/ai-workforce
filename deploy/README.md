@@ -240,6 +240,23 @@ Use the command sequence in [the release runbook](../docs/release-runbook.md).
 Its startup, deployment, restart, rollback, and database commands are operator
 instructions only; they were not run against an installed service or database.
 
+### Privacy policy and terms
+
+`deploy/legal` has drafts of both. They describe what this version of NEX AI stores and sends, but
+they are not legal advice. Copy them to a folder that the service can read, for example
+`/etc/nex-ai-legal` (directories `0755`, files `0644`; `/etc/nex-ai` is closed to the service).
+Everything in `[[double brackets]]` is open: your company, providers, countries and periods. Have a
+lawyer check the result, then set `NEX_LEGAL_DIR` to that folder and restart.
+
+The server refuses to start while a double bracket is left, so a draft cannot go live by accident.
+The texts appear at `/privacy.html` and `/terms.html`. New customers must accept them, and the
+version and time are stored in `legal_acceptances`. After a change and a restart, every customer sees
+a notice until they accept the new version. Work goes on meanwhile. Keep a copy of each version that
+you published: the database has only its number, which `GET /legal` shows as `version`.
+
+Google asks for the address of the privacy policy before it approves an app that reads Gmail or
+Drive. Keep the section about Google in it.
+
 ### Optional code runner
 
 The Developer employee can have the tests of its projects run before delivery,
@@ -286,6 +303,9 @@ with an access token. Google, GitHub and HubSpot need one client registered by t
 3. Put the client into `NEX_APP_OAUTH_CLIENTS` in `/etc/nex-ai/nex-ai.env`, with
    `https://accounts.google.com` as its key, and restart `nex-ai.service`.
 
+Registered clients are used only for the apps listed in the connect form. Other
+addresses at the same sign-in server need an access token.
+
 GitHub works without a registered client if the customer enters a fine-grained
 access token that is limited to the repositories they want to share.
 
@@ -329,6 +349,63 @@ Show recent backend logs:
 Follow logs live:
 
     sudo journalctl -u nex-ai.service -f
+
+Every line is one JSON object, so a log service can read it without a special setup. To
+send the logs to one, let its collector read the journal unit and the Nginx files. Nothing
+is sent anywhere by default.
+
+- Each request has a line with method, route template, status and time. Real paths, query
+  strings and customers are never in it.
+- Each answer carries its reference in `X-Request-ID`. Customers see the reference when
+  something fails on the server, and the Nginx log ends with it. Find everything about it:
+
+      sudo journalctl -u nex-ai.service -o cat | grep REFERENCE
+
+- An error has its type and the places in the code, but never its own text, because that
+  can quote a customer or a provider. Only `NEX_ENV=development` shows full texts.
+
+### Server errors
+
+Platform administrators see what failed inside the server under **Account, Server errors**:
+each different error once, with a count and the last reference. Marking one as solved hides
+nothing: it comes back if it happens again. With `NEX_ALERT_EMAIL` and a mail server the
+operator gets an email about new errors, at most one in 15 minutes, and a reminder after a
+day if an error goes on.
+
+The list is in `errors.db` beside the database. It is not part of backups, can be deleted at
+any time, keeps 30 days and at most 500 errors. Without signing in, as the service user:
+
+    cd backend && venv/bin/python -m observability /var/lib/nex-ai/workforce.db
+
+It cannot report a server that is down. An outside check of `/health` is still needed for that.
+
+### Platform: numbers, unusual use, and help
+
+Platform administrators see under **Platform** how many accounts are active, how much work finished
+or failed, what AI calls with your keys cost, and which AI providers fail. **Look at an account**
+shows its state, limits, failures and security events. Nothing there shows what customers wrote or
+stored, except what they write to you under **Help**.
+
+The server checks every hour, for the last 24 hours:
+
+| Sign | From |
+|---|---|
+| Wrong passwords at the sign-in of one account | 20 |
+| A right password with a wrong second step | 5 |
+| Wrong passwords or codes inside a signed-in account | 10 |
+| Old sign-in tokens used again | 5 |
+| Team invitations from one account | 20 |
+| AI calls of one account, if over ten times its usual number | 200 |
+| New accounts, if over five times the usual number | 30 |
+| Attempts blocked by a rate limit, for each kind | 100 |
+
+A sign also appears once a day among the server errors, and so in the email to `NEX_ALERT_EMAIL`,
+without naming the account. The server blocks nobody because of a sign. Look at the account first,
+then limit or deactivate it under **Account, Account administration** if that is needed.
+
+`NEX_ALERT_EMAIL` also gets an email when a customer asks for help and no other request waits.
+Customers get an email when you answer. Neither repeats a message. Without a mail server, customers
+see the answer in their notifications, and you have to look under **Platform** yourself.
 
 ### Troubleshooting
 

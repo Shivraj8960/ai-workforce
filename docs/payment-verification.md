@@ -1,8 +1,11 @@
 # Synthetic payment integration verification
 
+A record of the payment work in December 2026. Later changes are in the
+[changelog](../CHANGELOG.md).
+
 ## Scope
 
-Revision 12 remains the only new migration. All database exercises use
+Revision 12 was the only new migration of this work. All database exercises use
 disposable synthetic files; no customer database or production configuration
 is accessed. Billing remains disabled by default and rejects live configuration.
 No real provider requests, deployment, or automatic merge are part of this work.
