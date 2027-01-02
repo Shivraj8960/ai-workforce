@@ -14,6 +14,12 @@
   step the page is checked. At the first surprise the run stops, and the agent looks
   at the page and asks for approval of a new list. A step with an unknown outcome
   is never repeated.
+- Fixed desktop control on real screens, found by new tests with a real X session
+  and the real Wayland portal: dragging, focusing a window and typing text never
+  worked on X11; a mouse action at the pointer's current place failed after four
+  seconds; window titles with accents or other scripts were garbled; small scroll
+  amounts did nothing; and no mouse or keyboard action worked on Wayland. Typing now
+  stops when the focus moves to another field.
 - Added SQLite schema revision 18 for these step lists. It needs the documented
   offline migration.
 - Fixed: reading a long page in Hindi or another script that needs several bytes

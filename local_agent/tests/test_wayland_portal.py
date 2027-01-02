@@ -101,7 +101,7 @@ class FakePortalBus:
             session_token = options["session_handle_token"].value
             results = {
                 "session_handle": Variant(
-                    "o", f"{PORTAL_PATH}/session/{sender}/{session_token}",
+                    "s", f"{PORTAL_PATH}/session/{sender}/{session_token}",
                 ),
             }
         elif message.member == "SelectDevices":
