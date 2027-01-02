@@ -49,12 +49,12 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 | --- | --- |
 | Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification` |
 | Single-use grant | `POST /auth/refresh` (`refresh_token`), `POST /auth/verify-email` (`token`), `POST /auth/reset-password` (`token`, `new_password`), `POST /computer/agent/pair` (pairing code and device details) |
-| Customer session | `GET /auth/me`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate` |
+| Customer session | `GET /auth/me`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate`, `POST /auth/export` (ZIP file, five per hour), `POST /auth/delete` (`current_password`, `email`) |
 | Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET, POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject,pause,resume,cancel,assign}`, `GET /tasks/{id}/messages`, `GET, POST /agents`, `POST /agents/{name}/{configure,pause,resume}`, `GET /agents/{name}/{history,memory,activity}`, `GET /workforce`, `GET /workforce/{status,history,memory}`, `POST /workforce/run` |
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
 | Verified workspace or platform administrator | `GET /workspace/audit`, `DELETE /employees/{name}` for unused, non-built-in employees in the caller's workspace |
-| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean) |
+| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account) |
 | Dedicated device credential | The existing Local Agent uses its device bearer at `/computer/agent/ws`, then sends `agent_hello` with the matching device ID. The dashboard does not open this socket. |
 
 Workforce provider authorization, environment settings, built-in provider
@@ -84,7 +84,8 @@ reusing an old refresh token revokes that session, including its replacement.
 Only digests of refresh and email grants are stored. A password change/reset,
 role or status change revokes existing sessions and email grants. Deactivation
 also revokes devices and pairing codes and invalidates outstanding approvals.
-Reactivation requires a new sign-in.
+Reactivation requires a new sign-in. Deletion is permanent and frees the email
+address; see [backend storage](backend-storage.md#export-and-deletion-of-an-account).
 
 The dashboard keeps tokens in tab memory, coalesces concurrent refreshes,
 and locks after 30 minutes without a successful protected request. Reloading

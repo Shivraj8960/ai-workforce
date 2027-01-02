@@ -508,7 +508,7 @@ label { color: var(--text-soft); }
     .card { padding: 15px; }
     .command-form-row { grid-template-columns: 1fr 100px; }
     .command-submit { align-items: flex-start; flex-direction: column; }
-    .topbar .status { max-width: 120px; white-space: nowrap; }
+    .topbar .status { max-width: 120px; }
     .wf-task-top { align-items: flex-start; }
     .computer-card { padding: 12px; }
 }
@@ -758,7 +758,7 @@ label { color: var(--text-soft); }
     .wf-kanban { grid-template-columns: repeat(4, minmax(250px, 1fr)); }
 }
 
-.model-policy-card,.model-credentials-card,.model-usage-card,.model-provider-section {
+.model-spending-card,.model-policy-card,.model-credentials-card,.model-usage-card,.model-provider-section {
     margin: 12px 0;
 }
 .model-policy-form,.model-credential-form {
@@ -837,6 +837,9 @@ label { color: var(--text-soft); }
 .model-usage-stat { display: grid; gap: 5px; border: 1px solid var(--line); border-radius: 10px; padding: 11px; background: #0d1620; }
 .model-usage-stat strong { color: #e7eef6; font-size: 15px; }
 .model-usage-stat span { color: var(--text-muted); font-size: 9px; }
+.model-spending-bar { display: block; width: 100%; height: 8px; margin-bottom: 11px; accent-color: #3ba776; }
+.model-spending-bar[data-state="near"] { accent-color: #d9932f; }
+.model-spending-bar[data-state="reached"] { accent-color: #d9534f; }
 .model-evaluation-list h3 { font-size: 12px; }
 .model-evaluation-table { display: grid; gap: 5px; }
 .model-evaluation-row { display: grid; grid-template-columns: 1.5fr 1.3fr .7fr .6fr .7fr; gap: 8px; border-top: 1px solid var(--line); padding: 8px 0; color: var(--text-soft); font-size: 9px; overflow-wrap: anywhere; }

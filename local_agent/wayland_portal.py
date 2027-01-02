@@ -19,6 +19,8 @@ from dbus_next import Message, MessageType, Variant
 from dbus_next.aio import MessageBus
 from dbus_next.constants import BusType
 
+from .desktop_runtime import typing_parts
+
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -65,6 +67,8 @@ class _PortalRequests:
             ).connect()
             if not self.bus.unique_name:
                 raise PortalError("The portal connection is invalid.")
+            # The bus starts the portal on first use. Until then the name has no owner.
+            await self._dbus_call("StartServiceByName", "su", [PORTAL_BUS, 0])
             owner_reply = await self._dbus_call(
                 "GetNameOwner", "s", [PORTAL_BUS],
             )
@@ -343,7 +347,7 @@ class WaylandPortal:
                         "Typing is blocked because the focused control could not be "
                         "verified as a non-sensitive editable field."
                     )
-                await self._type_text(parameters["text"])
+                await self._type_text(parameters["text"], text_input_allowed)
                 return {
                     "characters_typed": len(parameters["text"]),
                     "capture_source": "wayland-portal",
@@ -371,7 +375,9 @@ class WaylandPortal:
                 },
             )
             handle = created.get("session_handle")
-            if not isinstance(handle, Variant) or handle.signature != "o":
+            # The specification declares this path as a string and keeps it so for compatibility.
+            if (not isinstance(handle, Variant) or handle.signature not in {"s", "o"}
+                    or not str(handle.value).startswith(PORTAL_PATH + "/session/")):
                 raise PortalError("The desktop portal returned an invalid session.")
             self.session_handle = handle.value
 
@@ -532,8 +538,18 @@ class WaylandPortal:
                     "Wayland portal could not release every pressed key."
                 ) from release_error
 
-    async def _type_text(self, text):
-        for character in text:
+    async def _type_text(self, text, allowed):
+        checks, position = set(), 0
+        for part in typing_parts(text):
+            checks.add(position)
+            position += len(part)
+        for position, character in enumerate(text):
+            if position and position in checks:
+                await asyncio.sleep(0.05)
+                if not allowed():
+                    raise PortalError(
+                        f"Typing stopped after {position} characters because the focus moved to another control."
+                    )
             if character == "\n":
                 keysym = 0xFF0D
             elif character == "\t":

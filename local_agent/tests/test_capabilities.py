@@ -18,7 +18,7 @@ class CapabilityTests(unittest.TestCase):
             "WAYLAND_DISPLAY": "wayland-synthetic",
             "XDG_SESSION_TYPE": "wayland",
             "DISPLAY": ":xwayland-synthetic",
-        }, clear=True):
+        }, clear=True), patch("platform.system", return_value="Linux"):
             result = detect_capabilities()
         self.assertEqual(result["display_server"], "wayland")
         self.assertFalse(result["features"]["keyboard_control"])

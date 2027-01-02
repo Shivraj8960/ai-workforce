@@ -1,4 +1,4 @@
-"""Permission-bound Linux desktop access for the Local Agent.
+"""Permission-bound Linux desktop access for the Local Agent. Windows: windows_desktop.py.
 
 Wayland is handled only through XDG Desktop Portals. X11 commands are used
 only in an X11 session, never against the compatibility display of a
@@ -67,6 +67,25 @@ _SHORTCUT_NAMES = {
 }
 
 
+def _same_window(window_id):
+    """xprop and wmctrl write the same window ID with and without leading zeros."""
+    return f"0x{int(window_id, 16):08x}"
+
+
+def _xprop_text(value):
+    """The text of an xprop value. In the C locale xprop writes other bytes than ASCII as octal escapes."""
+    data = re.sub(rb"\\([0-3][0-7]{2})", lambda match: bytes([int(match[1], 8)]), value.encode("utf-8"))
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def typing_parts(text):
+    """At most 20 characters at once, and never past a tab or a new line: those can move the focus."""
+    return re.findall(r"[^\t\n]{0,19}[\t\n]|[^\t\n]{1,20}", text)
+
+
 class DesktopRuntime:
     """Small, bounded X11 adapter plus consent-gated Wayland portal support."""
 
@@ -109,7 +128,8 @@ class DesktopRuntime:
     def capabilities(self, execution_enabled=False):
         if platform.system() != "Linux" or not execution_enabled:
             display_server = (
-                "wayland" if self._is_wayland()
+                "macos" if platform.system() == "Darwin"
+                else "wayland" if self._is_wayland()
                 else "x11" if self.environ.get("DISPLAY")
                 else "unknown"
             )
@@ -213,7 +233,7 @@ class DesktopRuntime:
         previous = getattr(self._action_generation, "value", None)
         self._action_generation.value = generation
         try:
-            return self._execute_x11(action, parameters)
+            return self._execute_here(action, parameters)
         finally:
             if previous is None:
                 del self._action_generation.value
@@ -252,7 +272,7 @@ class DesktopRuntime:
         return await portal.execute(
             action,
             parameters,
-            text_input_allowed=self._focused_text_input_is_safe,
+            text_input_allowed=self._typing_gate(),
         )
 
     @staticmethod
@@ -275,7 +295,7 @@ class DesktopRuntime:
             return "mouse_control"
         return "unknown"
 
-    def _execute_x11(self, action, parameters):
+    def _execute_here(self, action, parameters):
         available = self.capabilities(execution_enabled=True)
         feature = self._feature_for(action)
         if not available.get(feature, False):
@@ -332,7 +352,11 @@ class DesktopRuntime:
                 image = source.convert("RGB")
                 image.thumbnail((1024, 768), Image.Resampling.LANCZOS)
                 encoded = None
-                for quality in (35, 30, 25, 20):
+                # A screen full of detail does not fit at this size, so it gets smaller instead of failing.
+                for size, quality in (
+                        *((image.size, quality) for quality in (35, 30, 25, 20)),
+                        ((768, 576), 25), ((640, 480), 25), ((512, 384), 20)):
+                    image.thumbnail(size, Image.Resampling.LANCZOS)
                     output = BytesIO()
                     image.save(output, format="JPEG", quality=quality, optimize=True)
                     if output.tell() <= MAX_SCREENSHOT_BYTES:
@@ -375,7 +399,7 @@ class DesktopRuntime:
         match = re.search(r"window id # (0x[0-9a-fA-F]+)", output)
         if not active or active.returncode != 0 or not match or match.group(1).lower() == "0x0":
             return {"active": False, "capture_source": "x11"}
-        window_id = match.group(1)
+        window_id = _same_window(match.group(1))
         title_result = self._run(
             [executable, "-id", window_id, "_NET_WM_NAME", "WM_NAME"], timeout=3,
         )
@@ -387,13 +411,9 @@ class DesktopRuntime:
         for line in title_output.splitlines():
             if not re.match(r"^(?:_NET_WM_NAME|WM_NAME)\(", line):
                 continue
-            value = re.search(r'=\s*("(?:[^"\\]|\\.)*")\s*$', line)
+            value = re.search(r'=\s*"(.*)"\s*$', line)
             if value:
-                try:
-                    parsed = __import__("ast").literal_eval(value.group(1))
-                    title = parsed if isinstance(parsed, str) else ""
-                except (SyntaxError, ValueError):
-                    title = ""
+                title = _xprop_text(value.group(1))
                 break
         title = "".join(char for char in title if char.isprintable())[:500]
         return {
@@ -423,14 +443,15 @@ class DesktopRuntime:
                 continue
             if width <= 0 or height <= 0:
                 continue
+            window_id = _same_window(fields[0])
             windows.append({
-                "window_id": fields[0],
+                "window_id": window_id,
                 "desktop": desktop,
                 "x": x,
                 "y": y,
                 "width": width,
                 "height": height,
-                "active": fields[0].lower() == (active or "").lower(),
+                "active": window_id == active,
             })
             if len(windows) >= 100:
                 break
@@ -440,10 +461,8 @@ class DesktopRuntime:
         window_id = parameters.get("window_id")
         if not isinstance(window_id, str) or not _WINDOW_ID.fullmatch(window_id):
             raise RuntimeError("Invalid X11 window ID.")
-        windows = self._list_windows()
-        target = next((window for window in windows
-                       if window["window_id"].lower() == window_id.lower()), None)
-        if target is None:
+        window_id = _same_window(window_id)
+        if self._window(window_id) is None:
             raise RuntimeError("The selected X11 window is no longer available.")
         executable = self.which("wmctrl")
         if not executable:
@@ -453,7 +472,7 @@ class DesktopRuntime:
             result = self._run([executable, "-ia", window_id], timeout=4)
             if not result or result.returncode != 0:
                 raise RuntimeError("X11 could not focus the selected window.")
-            if self._active_window().get("window_id", "").lower() != window_id.lower():
+            if not self._eventually(lambda: self._active_window().get("window_id") == window_id):
                 raise RuntimeError("The window manager did not verify window focus.")
             return {"window_id": window_id, "focused": True, "verified": True}
 
@@ -467,13 +486,12 @@ class DesktopRuntime:
             ], timeout=4)
             if not result or result.returncode != 0:
                 raise RuntimeError("The X11 window state change failed.")
-            verified = self._window_state(window_id)
             expected = (
                 {"_NET_WM_STATE_HIDDEN"}
                 if action == "minimize_window"
                 else {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"}
             )
-            if not expected.issubset(verified):
+            if not self._eventually(lambda: expected <= self._window_state(window_id)):
                 raise RuntimeError("The window manager did not verify the requested state.")
             return {
                 "window_id": window_id,
@@ -484,23 +502,52 @@ class DesktopRuntime:
 
         if action == "resize_window":
             width, height = parameters["width"], parameters["height"]
+            before = self._window(window_id)
+            maximized = {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"}
+            if maximized & self._window_state(window_id):
+                # A window manager ignores a new size while the window is maximized.
+                self._run([
+                    executable, "-ir", window_id, "-b", "remove,maximized_vert,maximized_horz",
+                ], timeout=4)
+                if not self._eventually(lambda: not maximized & self._window_state(window_id)):
+                    raise RuntimeError("The X11 window could not leave its maximized state.")
+                before = self._window(window_id) or before
             result = self._run([
                 executable, "-ir", window_id, "-e",
                 f"0,-1,-1,{width},{height}",
             ], timeout=4)
             if not result or result.returncode != 0:
                 raise RuntimeError("The X11 window resize failed.")
-            updated = next((
-                window for window in self._list_windows()
-                if window["window_id"].lower() == window_id.lower()
-            ), None)
-            if not updated or (updated["width"], updated["height"]) != (width, height):
+
+            def size():
+                window = self._window(window_id)
+                return window and (window["width"], window["height"])
+
+            exact = self._eventually(lambda: size() == (width, height))
+            actual = size()
+            # Terminals, for example, only take sizes that fit whole characters.
+            if not actual or not exact and (
+                    actual == (before["width"], before["height"])
+                    or abs(actual[0] - width) > 32 or abs(actual[1] - height) > 32):
                 raise RuntimeError("The window manager did not verify the requested size.")
             return {
-                "window_id": window_id, "width": width, "height": height,
-                "verified": True,
+                "window_id": window_id, "width": actual[0], "height": actual[1],
+                "verified": True, "exact": exact,
             }
         raise RuntimeError("This X11 window action is not implemented.")
+
+    def _window(self, window_id):
+        return next((window for window in self._list_windows() if window["window_id"] == window_id), None)
+
+    def _eventually(self, check, seconds=1.0):
+        """A window manager answers a request a moment later."""
+        deadline = time.monotonic() + seconds
+        while not check():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+            self._require_generation()
+        return True
 
     def _window_state(self, window_id):
         executable = self.which("xprop")
@@ -526,11 +573,9 @@ class DesktopRuntime:
         if action in {"mouse_move", "mouse_click"}:
             x, y = parameters["x"], parameters["y"]
             self._check_bounds(x, y, width, height)
-            moved = self._run(
-                [executable, "mousemove", "--sync", str(x), str(y)], timeout=4,
-            )
-            if not moved or moved.returncode != 0:
-                raise RuntimeError("X11 pointer movement failed.")
+            # Checked before the click, so a click never lands somewhere else. xdotool's own
+            # --sync waits for a movement and hangs when the pointer is there already.
+            self._move_pointer(executable, x, y)
             if action == "mouse_click":
                 button = {"left": "1", "middle": "2", "right": "3"}[parameters["button"]]
                 try:
@@ -545,7 +590,7 @@ class DesktopRuntime:
                     )
                     if not released or released.returncode != 0:
                         raise RuntimeError("X11 pointer button release could not be verified.")
-            self._verify_pointer(executable, x, y)
+            self._require_generation()
             return {
                 "x": x, "y": y, "moved": True,
                 "clicked": action == "mouse_click",
@@ -564,31 +609,31 @@ class DesktopRuntime:
             self._check_bounds(x1, y1, width, height)
             self._check_bounds(x2, y2, width, height)
             self._require_generation()
-            start = self._run(
-                [executable, "mousemove", "--sync", str(x1), str(y1)], timeout=4,
-            )
-            if not start or start.returncode != 0:
-                raise RuntimeError("X11 drag could not reach its starting point.")
-            pressed = True
+            self._move_pointer(executable, x1, y1)
             try:
                 down = self._run([executable, "mousedown", "1"], timeout=3)
                 if not down or down.returncode != 0:
                     raise RuntimeError("X11 drag could not press its pointer button.")
                 duration = parameters["duration_ms"] / 1000
-                move = self._run([
-                    executable, "mousemove", "--sync", "--duration",
-                    f"{duration:.3f}", str(x2), str(y2),
-                ], timeout=max(3, duration + 2))
+                # Many small movements: programs recognise a drag only by them.
+                points = max(2, min(60, round(duration / 0.02)))
+                path = []
+                for point in range(1, points + 1):
+                    path += [
+                        "mousemove", str(round(x1 + (x2 - x1) * point / points)),
+                        str(round(y1 + (y2 - y1) * point / points)),
+                        "sleep", f"{duration / points:.3f}",
+                    ]
+                move = self._run([executable, *path], timeout=duration + 5)
                 if not move or move.returncode != 0:
                     raise RuntimeError("X11 drag movement failed.")
+                self._verify_pointer(executable, x2, y2)
             finally:
-                if pressed:
-                    released = self._run(
-                        [executable, "mouseup", "1"], timeout=3, cleanup=True,
-                    )
-                    if not released or released.returncode != 0:
-                        raise RuntimeError("X11 drag release could not be verified.")
-            self._verify_pointer(executable, x2, y2)
+                released = self._run(
+                    [executable, "mouseup", "1"], timeout=3, cleanup=True,
+                )
+                if not released or released.returncode != 0:
+                    raise RuntimeError("X11 drag release could not be verified.")
             return {
                 "from_x": x1, "from_y": y1, "to_x": x2, "to_y": y2,
                 "dragged": True, "capture_source": "x11",
@@ -596,26 +641,7 @@ class DesktopRuntime:
             }
 
         if action == "keyboard_type":
-            text = parameters["text"]
-            if not isinstance(text, str) or not 1 <= len(text) <= 500:
-                raise RuntimeError("Keyboard text is outside its permitted range.")
-            if _SENSITIVE_CONTROL.search(text):
-                raise RuntimeError("Text resembling credentials or recovery codes is blocked.")
-            if not self._focused_text_input_is_safe():
-                raise RuntimeError(
-                    "Typing is blocked because the focused control could not be "
-                    "verified as a non-sensitive editable field."
-                )
-            result = self._run([
-                executable, "type", "--clearmodifiers", "--delay", "1",
-                "--", text,
-            ], timeout=8)
-            if not result or result.returncode != 0:
-                raise RuntimeError("X11 keyboard input failed.")
-            return {
-                "characters_typed": len(text), "capture_source": "x11",
-                "verification": "typed_into_verified_editable_control",
-            }
+            return self._type(parameters["text"], "x11")
 
         if action == "keyboard_shortcut":
             keys = parameters["keys"]
@@ -653,7 +679,8 @@ class DesktopRuntime:
             for amount, positive_button, negative_button in (
                 (delta_y, 5, 4), (delta_x, 7, 6),
             ):
-                count = min(16, abs(amount) // 120)
+                # One turn of the wheel is the smallest movement there is.
+                count = min(16, max(1, abs(amount) // 120)) if amount else 0
                 if count:
                     button = positive_button if amount > 0 else negative_button
                     result = self._run([
@@ -668,11 +695,58 @@ class DesktopRuntime:
             }
         raise RuntimeError("This X11 input action is not implemented.")
 
+    def _type(self, text, capture_source):
+        if not isinstance(text, str) or not 1 <= len(text) <= 500:
+            raise RuntimeError("Keyboard text is outside its permitted range.")
+        if _SENSITIVE_CONTROL.search(text):
+            raise RuntimeError("Text resembling credentials or recovery codes is blocked.")
+        field = self._focused_field()
+        allowed = self._typing_gate(field)
+        if field is None:
+            raise RuntimeError(
+                "Typing is blocked because the focused control could not be "
+                "verified as a non-sensitive editable field."
+            )
+        # A letter that the keyboard layout lacks is mapped to a spare key first. Programs
+        # need a moment for that, or they lose letters.
+        delay = 12 if text.isascii() else 25
+        typed = 0
+        for part in typing_parts(text):
+            # The person, or a click that arrives late, can move the focus at any time.
+            if typed:
+                time.sleep(0.05)
+                if not allowed():
+                    raise RuntimeError(
+                        f"Typing stopped after {typed} characters because the focus moved to another control."
+                    )
+            self._type_part(part, delay)
+            typed += len(part)
+        return {
+            "characters_typed": len(text), "capture_source": capture_source,
+            "verification": "typed_into_verified_editable_control",
+            # None: the program does not say what the field holds.
+            "text_arrived": self._text_arrived(field, text),
+        }
+
+    def _type_part(self, part, delay):
+        result = self._run([
+            self.which("xdotool"), "type", "--clearmodifiers", "--delay", str(delay),
+            "--", part,
+        ], timeout=5)
+        if not result or result.returncode != 0:
+            raise RuntimeError("X11 keyboard input failed.")
+
     @staticmethod
     def _check_bounds(x, y, width, height):
         if (type(x) is not int or type(y) is not int or x < 0 or y < 0
                 or width is None or height is None or x >= width or y >= height):
-            raise RuntimeError("Pointer coordinates are outside the reported X11 display bounds.")
+            raise RuntimeError("Pointer coordinates are outside the reported display bounds.")
+
+    def _move_pointer(self, executable, x, y):
+        moved = self._run([executable, "mousemove", str(x), str(y)], timeout=4)
+        if not moved or moved.returncode != 0:
+            raise RuntimeError("X11 pointer movement failed.")
+        self._verify_pointer(executable, x, y)
 
     def _verify_pointer(self, executable, expected_x, expected_y):
         result = self._run([executable, "getmouselocation", "--shell"], timeout=3)
@@ -695,56 +769,77 @@ class DesktopRuntime:
         )
 
     @staticmethod
-    def _accessibility_available():
-        try:
-            import pyatspi  # noqa: F401
-            return True
-        except ImportError:
-            try:
-                import gi
-                gi.require_version("Atspi", "2.0")
-                from gi.repository import Atspi  # noqa: F401
-                return True
-            except (ImportError, ValueError):
-                return False
+    def _atspi():
+        """The accessibility interface of the desktop, from the system's own Python bindings."""
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        return Atspi
 
-    @staticmethod
-    def _focused_text_input_is_safe():
-        """Permit typing only into a focused, editable, non-protected control."""
+    @classmethod
+    def _accessibility_available(cls):
         try:
-            try:
-                import pyatspi as atspi
-            except ImportError:
-                import gi
-                gi.require_version("Atspi", "2.0")
-                from gi.repository import Atspi as atspi
-            state_type = atspi.StateType
-            focused_state = state_type.FOCUSED
-            editable_state = state_type.EDITABLE
-            protected_state = state_type.PROTECTED
-            desktop = atspi.get_desktop(0)
-            pending = deque([(desktop, 0)])
-            visited = 0
+            cls._atspi()
+            return True
+        except (ImportError, ValueError):
+            return False
+
+    @classmethod
+    def _focused_text_input_is_safe(cls):
+        """Permit typing only into a focused, editable, non-sensitive control of the active window."""
+        return cls._focused_field() is not None
+
+    def _text_arrived(self, field, text):
+        """Compare the field with the typed text. What the field holds never leaves this method."""
+        def holds():
+            content = self._field_text(field)
+            return " ".join(text.split()) in " ".join(content.split())
+
+        try:
+            return self._eventually(holds)
+        except Exception:
+            self._require_generation()
+            return None
+
+    def _field_text(self, field):
+        return self._atspi().Text.get_text(field, 0, -1)
+
+    def _typing_gate(self, field=None):
+        """A check that holds while the same safe field has the focus."""
+        def allowed():
+            nonlocal field
+            now = self._focused_field()
+            if field is None:
+                field = now
+            return now is not None and now == field
+        return allowed
+
+    @classmethod
+    def _focused_field(cls):
+        try:
+            atspi = cls._atspi()
+            states = atspi.StateType
+            # Level 1 are programs and level 2 their windows. Only the active window gets the keys;
+            # other windows may still remember a focused control of their own.
+            pending, visited, editable = deque([(atspi.get_desktop(0), 0)]), 0, []
             while pending and visited < 2500:
                 accessible, depth = pending.popleft()
                 visited += 1
                 try:
                     state = accessible.get_state_set()
-                    if state.contains(focused_state):
+                    if depth == 2 and not state.contains(states.ACTIVE):
+                        continue
+                    if depth > 2 and state.contains(states.FOCUSED):
+                        # A password field has a role of its own, "password text".
                         role = str(accessible.get_role_name()).lower()
                         name = str(accessible.get_name() or "")
-                        if (_SENSITIVE_CONTROL.search(role)
-                                or _SENSITIVE_CONTROL.search(name)
-                                or "password" in role
-                                or state.contains(protected_state)):
-                            return False
-                        return (
-                            role in {"entry", "text", "editable text"}
-                            and state.contains(editable_state)
-                        )
+                        if _SENSITIVE_CONTROL.search(role) or _SENSITIVE_CONTROL.search(name):
+                            return None
+                        if (role in {"entry", "text", "editable text"}
+                                and state.contains(states.EDITABLE)):
+                            editable.append(accessible)
                     if depth < 24:
-                        count = min(max(0, accessible.get_child_count()), 200)
-                        for index in range(count):
+                        for index in range(min(max(0, accessible.get_child_count()), 200)):
                             try:
                                 child = accessible.get_child_at_index(index)
                             except Exception:
@@ -753,9 +848,9 @@ class DesktopRuntime:
                                 pending.append((child, depth + 1))
                 except Exception:
                     continue
-            return False
+            return editable[0] if len(editable) == 1 else None
         except Exception:
-            return False
+            return None
 
     def _run(self, arguments, *, timeout, cleanup=False):
         if self.runner is not None:
@@ -777,6 +872,8 @@ class DesktopRuntime:
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
                 start_new_session=True,
+                # Window titles come in one known form. Typing needs the real locale.
+                env={**os.environ, "LC_ALL": "C"} if os.path.basename(arguments[0]) == "xprop" else None,
             )
         except OSError:
             return None

@@ -15,7 +15,9 @@ from local_agent_protocol import MAX_MESSAGE_BYTES, parse_message, validate_comm
 from desktop_runtime import desktop_execution_enabled
 from browser_runtime import browser_automation_enabled
 from browser_security import configured_browser_domains, validate_browser_url
-from vision_engine import MAX_SCREENSHOT_BYTES, VisionEngine
+import spending
+from model_gateway import configured_rate
+from vision_engine import IMAGE_TOKENS, MAX_SCREENSHOT_BYTES, VisionEngine
 from computer_planner import (
     MIN_ACTION_CONFIDENCE,
     OPERATION_ACTIONS,
@@ -45,7 +47,9 @@ DESKTOP_EXECUTION_ENABLED = desktop_execution_enabled()
 BROWSER_AUTOMATION_ENABLED = browser_automation_enabled()
 AGENT_COMMAND_TIMEOUT_SECONDS = 15
 AGENT_BROWSER_TIMEOUT_SECONDS = 25
-AGENT_SCREEN_ANALYSIS_TIMEOUT_SECONDS = 35
+# Covers the capture, its upload and the vision provider, and stays below the 75
+# seconds after which the reverse proxy gives up.
+AGENT_SCREEN_ANALYSIS_TIMEOUT_SECONDS = 70
 AGENT_APPROVAL_TTL_SECONDS = 300
 OBSERVATION_TTL_SECONDS = 900
 ACTION_PROPOSAL_TTL_SECONDS = 300
@@ -67,6 +71,25 @@ def database():
     # Resolve the application factory at call time, including during recovery.
     from main import database as app_database
     return app_database()
+
+
+def _screen_analysis_meter(owner_id):
+    """Counts a paid vision service against the customer's monthly AI spending limit."""
+    def run(name, provider, call):
+        rates = {name: configured_rate(name, provider.model)}
+        with spending.metered(
+                database(), owner_id, "Screen analysis", rates,
+                IMAGE_TOKENS[name], provider.max_tokens) as meter:
+            try:
+                return call()
+            finally:
+                used = provider.used
+                meter.observe({
+                    "provider": name, "outcome": "completed" if used else "provider_error",
+                    "input_tokens": used[0] if used else 0, "output_tokens": used[1] if used else 0,
+                    "uncertain_attempts": int(not used and not provider.refused),
+                })
+    return run
 
 
 def get_db():
@@ -1638,12 +1661,15 @@ async def upload_agent_observation(
         raise HTTPException(status_code=422, detail="Active-window identity is invalid")
     try:
         observation = await asyncio.to_thread(
-            VisionEngine().analyze_screenshot,
+            VisionEngine(meter=_screen_analysis_meter(owner_id)).analyze_screenshot,
             bytes(body),
             device_id,
             approved_payload.get("vision_provider", "mock"),
             approved_payload.get("redaction_boxes"),
         )
+    except spending.SpendingLimit as exc:
+        _audit_agent_protocol_failure(owner_id, device_id, "AI spending limit")
+        raise HTTPException(422, str(exc)) from None
     except (ValueError, RuntimeError):
         _audit_agent_protocol_failure(owner_id, device_id, "screenshot validation or analysis failed")
         raise HTTPException(422, "Screenshot validation or analysis failed") from None

@@ -70,7 +70,7 @@ class Job(Assignment):
         return self
 
 
-def router(repository, current_customer):
+def router(repository, current_customer, database):
     api = APIRouter()
     current = Depends(current_customer)
 
@@ -191,5 +191,5 @@ def router(repository, current_customer):
             workforce.control(task_id, action)
             return {"task": Tasks(workforce.conn, workforce.owner_id).get(task_id)}
 
-    api.include_router(workflow_router(repository, current_customer))
+    api.include_router(workflow_router(repository, current_customer, database))
     return api

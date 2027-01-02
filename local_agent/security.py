@@ -6,6 +6,8 @@ import re
 import time
 import uuid
 
+from .sign_ins import inside, valid_site
+
 
 MAX_MESSAGE_BYTES = 64 * 1024
 ALLOWED_SERVER_MESSAGES = {
@@ -159,7 +161,9 @@ def parse_server_message(raw: str) -> dict:
 
 def _validate_v2_parameters(action, params):
     if (not isinstance(action, str) or action not in _PARAMETERS
-            or not isinstance(params, dict) or set(params) != _PARAMETERS[action]):
+            or not isinstance(params, dict)
+            # Only opening a window can name a saved sign-in.
+            or set(params) - ({"sign_in"} if action == "browser_open" else set()) != _PARAMETERS[action]):
         raise ValueError("Invalid action parameters")
     if action in {"mouse_move", "mouse_click"} and any(
         type(params[key]) is not int or not 0 <= params[key] <= 10000 for key in ("x", "y")
@@ -237,6 +241,10 @@ def _validate_v2_parameters(action, params):
         if (host == "localhost" or host.endswith(".localhost")
                 or (address is not None and not address.is_global)):
             raise ValueError("Private network URLs are blocked")
+        if "sign_in" in params and (
+            not valid_site(params["sign_in"]) or not inside(host.rstrip("."), params["sign_in"])
+        ):
+            raise ValueError("This sign-in does not belong to that page")
     if action.startswith("browser_") and (
         not isinstance(params.get("session_id"), str)
         or not re.fullmatch(r"[0-9a-f]{32}", params["session_id"])
