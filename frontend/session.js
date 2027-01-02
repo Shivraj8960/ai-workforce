@@ -47,9 +47,10 @@ const customerSession = (() => {
         "/auth/login", "/auth/register", "/auth/verify-email", "/auth/resend-verification",
         "/auth/forgot-password", "/auth/reset-password"
     ]);
-    const publicReadRoutes = new Set(["/billing/plans"]);
+    const queries = { "/admin/overview": ["days"], "/admin/support": ["closed", "offset"] };
+    const publicReadRoutes = new Set(["/billing/plans", "/legal"]);
     const backgroundRoutes = new Set([
-        "/workforce/status", "/workflows", "/automations", "/projects", "/knowledge/bases",
+        "/workforce/status", "/first-task", "/legal/acceptance", "/support/requests", "/workflows", "/automations", "/projects", "/knowledge/bases",
         "/workforce/approvals", "/files", "/knowledge/memories", "/knowledge/usage",
         "/knowledge/settings", "/computer/agent/commands", "/billing/overview",
         "/billing/notifications", "/billing/invoices", "/billing/usage",
@@ -103,7 +104,7 @@ const customerSession = (() => {
     }
 
     async function send(path, {
-        method = "GET", body, headers: customHeaders, offset, signal,
+        method = "GET", body, headers: customHeaders, offset, query, signal,
     } = {}, bearer) {
         if (customHeaders) throw new Error("Custom request headers are not permitted.");
         const url = new URL(buildApiUrl(path));
@@ -113,6 +114,16 @@ const customerSession = (() => {
                 throw new Error("Invalid page offset.");
             }
             url.searchParams.set("offset", offset);
+        }
+        // Numbers and switches only. Addresses end up in the logs of web servers.
+        for (const [name, value] of Object.entries(query || {})) {
+            const listed = method === "GET" ? queries[path]?.includes(name)
+                : method === "PUT" && name === "version" && /^\/workflows\/[^/]+\/plan$/.test(path);
+            if (!listed
+                || !(typeof value === "boolean" || Number.isSafeInteger(value) && value >= 0)) {
+                throw new Error("Invalid query.");
+            }
+            url.searchParams.set(name, value);
         }
         const headers = {};
         if (bearer) headers.Authorization = "Bearer " + bearer;
@@ -198,17 +209,22 @@ const customerSession = (() => {
         }
     }
 
-    async function download(path) {
-        if (!active() || !/^\/workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-[a-f0-9]{32}$/.test(path)) {
-            throw new Error(expired);
-        }
+    async function download(path, body) {
+        const file = body === undefined
+            ? /^\/(workflows\/WF-[a-f0-9]{32}\/deliverables\/DEL-|team\/shares\/[a-f0-9]{32}\/files\/)[a-f0-9]{32}$/.test(path)
+            : path === "/auth/export";
+        if (!active() || !file) throw new Error(expired);
         const start = generation;
         if (credentials.until - Date.now() < 60000 || rotating) await rotate();
         if (generation !== start) throw new Error(expired);
         const access = credentials.access;
         try {
             const response = await fetch(new URL(buildApiUrl(path)), {
-                method: "GET", headers: { Authorization: "Bearer " + access },
+                method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+                headers: {
+                    Authorization: "Bearer " + access,
+                    ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+                },
                 credentials: "omit", redirect: "error", cache: "no-store",
                 referrerPolicy: "no-referrer"
             });

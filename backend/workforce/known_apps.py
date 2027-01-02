@@ -49,3 +49,8 @@ def offered():
 def usual_scopes(url):
     """The access a listed app needs. Providers often publish everything they have instead."""
     return next((list(app["scopes"]) for app in APPS if app["url"] == url), [])
+
+
+def issuer(url):
+    """The sign-in server of a listed app. None for every other address."""
+    return next((app["issuer"] for app in APPS if app["url"] == url), None)

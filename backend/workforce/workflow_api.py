@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import time
+from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
@@ -13,6 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import Field
 
 import accounts
+import model_gateway
 from accounts import Input
 from billing import consume_entitlement
 from database import identity
@@ -130,9 +132,12 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
     return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
 
 
-def router(repository, current_customer):
+def router(repository, current_customer, database):
     api = APIRouter()
     current = Depends(current_customer)
+
+    def ask_planner(customer):
+        return partial(model_gateway.ask, database(), customer["id"], "Planner")
 
     @api.post("/workflows/analyze", status_code=201)
     def analyze(body: planning.Objective, customer=current):
@@ -155,14 +160,15 @@ def router(repository, current_customer):
                 raise HTTPException(422, "Selected agents must belong to this workspace")
             selected_names = [available[name.casefold()] for name in body.agent_names]
         analysis = planning.analyze_objective(body.objective)
+        ask = ask_planner(customer)
         if body.planner_provider:
             plan = planning.generate_plan(
                 body.objective, analysis, selected_names, provider=body.planner_provider,
-                token_budget=body.token_budget, roster=roster,
+                token_budget=body.token_budget, roster=roster, ask=ask,
             )
         else:
             plan = planning.generate_plan(
-                body.objective, analysis, selected_names, token_budget=body.token_budget, roster=roster,
+                body.objective, analysis, selected_names, token_budget=body.token_budget, roster=roster, ask=ask,
             )
         plan = add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
@@ -202,6 +208,7 @@ def router(repository, current_customer):
     @api.put("/workflows/{workflow_id}/objective")
     def clarify(workflow_id: str, body: Clarification, customer=current):
         analysis = planning.analyze_objective(body.objective)
+        ask = ask_planner(customer)
         with repository(Workforce, customer) as workforce:
             prior = Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             names = [r["name"] for r in workforce.conn.execute(
@@ -214,7 +221,7 @@ def router(repository, current_customer):
             roster = agent_tools.roster(workforce.conn, workforce.owner_id)
         attachments = _readable(files)
         plan = planning.generate_plan(
-            body.objective, analysis, names, token_budget=prior["token_budget"], roster=roster,
+            body.objective, analysis, names, token_budget=prior["token_budget"], roster=roster, ask=ask,
         )
         plan = add_attachment_tasks(plan, attachments, names)
         if attachments:
@@ -231,11 +238,25 @@ def router(repository, current_customer):
                 workflow_id, body.objective, analysis, plan
             )}
 
+    @api.get("/workforce/plan-options")
+    def plan_options(customer=current):
+        """What a plan edited by hand may use today: employees and the tools each of them may hold."""
+        with repository(Workforce, customer) as workforce:
+            roster = agent_tools.roster(workforce.conn, workforce.owner_id)
+        attachments = agent_tools.lookup("read_attachment").specialists
+        return {
+            "agents": [{"name": name, **agent, "reads_attachments": agent["specialty"] in attachments}
+                       for name, agent in roster.items()],
+            "formats": [extension for extension, _ in planning.DELIVERABLE_TYPES.values()],
+            "max_tasks": planning.MAX_TASKS,
+        }
+
     @api.put("/workflows/{workflow_id}/plan")
-    def edit_plan(workflow_id: str, body: planning.Plan, customer=current):
+    def edit_plan(workflow_id: str, body: planning.Plan, version: int | None = Query(default=None, ge=1),
+                  customer=current):
         with repository(Workforce, customer, write=True) as workforce:
             workflow = Workflows(workforce.conn, workforce.owner_id)
-            return {"workflow": workflow.update_plan(workflow_id, body)}
+            return {"workflow": workflow.update_plan(workflow_id, body, version)}
 
     @api.post("/workflows/{workflow_id}/approve")
     def approve_plan(workflow_id: str, customer=current):
@@ -255,7 +276,7 @@ def router(repository, current_customer):
             failures = workflows.failures(workflow_id)
             roster = agent_tools.roster(workforce.conn, workforce.owner_id)
         # A model may propose how to split the failed tasks. It is called outside the transaction.
-        suggestions = planning.suggest_steps(plan, failures, roster)
+        suggestions = planning.suggest_steps(plan, failures, roster, ask_planner(customer))
         with repository(Workforce, customer, write=True) as workforce:
             return {"workflow": Workflows(workforce.conn, workforce.owner_id).request_replan(workflow_id, suggestions)}
 

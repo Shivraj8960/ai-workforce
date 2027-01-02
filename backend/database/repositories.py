@@ -33,7 +33,8 @@ class Customers:
 
     def get(self, customer_id):
         return self.conn.execute(
-            "SELECT id, email, role, is_active, email_verified_at, verification_required FROM customers WHERE id = ?",
+            """SELECT id, email, role, is_active, email_verified_at, verification_required, deleted_at
+               FROM customers WHERE id = ?""",
             (customer_id,)
         ).fetchone()
 

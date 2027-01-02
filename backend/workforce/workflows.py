@@ -8,6 +8,7 @@ from graphlib import TopologicalSorter
 
 from fastapi import HTTPException
 
+import work_updates
 from database.repositories import Conflict, History, NotFound, Owned
 from database.tasks import Tasks
 from models import Task
@@ -128,10 +129,12 @@ class Workflows(Owned):
         self.event(workflow_id, "plan.updated", {"status": status, "task_count": len(candidate.tasks)})
         return self._row(workflow_id)
 
-    def update_plan(self, workflow_id, candidate):
+    def update_plan(self, workflow_id, candidate, version=None):
         row = self._row(workflow_id)
         if row["status"] not in ("draft", "needs_clarification"):
             raise Conflict("An approved workflow plan is immutable")
+        if version is not None and version != row["version"]:
+            raise Conflict("This plan was changed somewhere else in the meantime. Open it again to see the new plan.")
         plan = planning.validate_plan(self.conn, self.owner_id, row, candidate)
         prior = self.conn.execute("""
             SELECT idempotency_key,tool,arguments,token_budget,status
@@ -657,6 +660,7 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.completed", {"task_count": summary["total"]})
+            work_updates.add(self.conn, self.owner_id, "workflow", workflow_id)
             from knowledge import record_workflow_template
             record_workflow_template(self.conn, self.owner_id, workflow_id)
         elif summary["failed"] and not summary["running"] and not summary["pending"]:
@@ -665,3 +669,4 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.failed", {"task_id": task_id, "blocked_tasks": summary["pending"]})
+            work_updates.add(self.conn, self.owner_id, "workflow", workflow_id)

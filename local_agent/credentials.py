@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .identity import state_directory
+from .private_files import is_private, make_private
 
 SERVICE_NAME = "nex-ai-local-agent"
 ACCOUNT_NAME = "device-token"
@@ -26,7 +27,7 @@ def _load_metadata() -> dict[str, Any]:
         info = path.lstat()
     except FileNotFoundError:
         return {}
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not is_private(path):
         raise PermissionError("Local Agent configuration file permissions are unsafe")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -51,8 +52,8 @@ def _write_metadata(value: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        make_private(temporary)
         os.replace(temporary, path)
-        os.chmod(path, 0o600)
     except Exception:
         try:
             temporary.unlink()

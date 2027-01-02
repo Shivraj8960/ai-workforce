@@ -17,6 +17,7 @@ async function loadDashboard() {
         document.getElementById("headerStatusDot")?.classList.toggle("online", connected);
 
         if (customerSession.active()) {
+            void loadFirstTask();
             const [workforce, approvalResult] = await Promise.all([
                 api("/workforce/status"),
                 api("/workforce/approvals").catch(() => ({ approvals: [] })),
@@ -293,6 +294,9 @@ function setupWorkspaceChrome() {
                 ownerId = me.id;
                 const profile = document.getElementById("profileMenuLabel");
                 if (profile) profile.textContent = me.email;
+                // Only hides a page that would be empty. The server checks the role on every request.
+                document.querySelector('.nav-item[data-view="Platform"]').hidden =
+                    !(me.role === "platform_admin" && me.email_verified);
                 const avatar = document.querySelector(".profile-avatar");
                 if (avatar) avatar.textContent = String(me.email || "N").slice(0, 1).toUpperCase();
             }
@@ -345,6 +349,15 @@ function setupWorkspaceChrome() {
                 detail: `${item.name} · ${item.paused_reason}`,
                 when: item.runs[0] ? new Date(item.runs[0].created_at * 1000).toLocaleString() : "",
             }));
+            const supportData = await api("/support/requests", options).catch(() => null);
+            const answers = (supportData?.requests || []).filter(item => item.status === "answered").map(item => ({
+                key: `support:${item.id}:${item.updated_at}`,
+                id: item.id,
+                view: "Help",
+                title: "Your request for help was answered",
+                detail: item.subject,
+                when: new Date(item.updated_at * 1000).toLocaleString(),
+            }));
             const billingData = await api("/billing/notifications", options)
                 .catch(() => ({ notifications: [] }));
             const billing = (billingData.notifications || []).map(item => ({
@@ -357,7 +370,7 @@ function setupWorkspaceChrome() {
                 billing: true,
                 read: Boolean(item.read_at),
             }));
-            notificationItems = [...approvals, ...deviceApprovals, ...paused, ...workflows, ...billing].slice(0, 50);
+            notificationItems = [...approvals, ...deviceApprovals, ...answers, ...paused, ...workflows, ...billing].slice(0, 50);
             renderNotifications();
         } catch (error) {
             if (error.name !== "AbortError" && notificationList?.isConnected) {
@@ -466,6 +479,7 @@ function setupWorkspaceChrome() {
             searchRequest?.abort();
             ownerId = "";
             notificationItems = [];
+            document.querySelector('.nav-item[data-view="Platform"]').hidden = true;
             notificationCount.hidden = true;
             if (searchDialog?.open) searchDialog.close();
             if (notificationDialog?.open) notificationDialog.close();
@@ -771,7 +785,8 @@ function formatExecutionResult(value) {
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
-                    renderKnowledgeDashboard("documents");
+                    renderKnowledgeDashboard(window.nexOpenKnowledgeSection || "documents");
+                    delete window.nexOpenKnowledgeSection;
                 } else if (item.textContent.trim() === "Execution") {
                     renderExecution();
                 } else if (item.textContent.trim() === "Devices") {
@@ -786,6 +801,12 @@ function formatExecutionResult(value) {
                     renderDeliverables();
                 } else if (item.textContent.trim() === "Account") {
                     renderAccount();
+                } else if (item.textContent.trim() === "Help") {
+                    renderHelp();
+                } else if (item.textContent.trim() === "Platform") {
+                    renderPlatform();
+                } else if (item.textContent.trim() === "Shared with team") {
+                    renderTeam();
                 } else if (item.textContent.trim() === "Billing & Team") {
                     renderBilling();
                 } else if (item.textContent.trim() === "Dashboard") {
@@ -2190,17 +2211,22 @@ async function renderApprovals() {
             <span class="task-meta">Approving an item authorizes only the server-recorded request shown below.</span></div>
             <button class="wf-secondary" id="approvalRefresh">Refresh</button></div>
             <p class="model-message" id="approvalMessage" role="status" aria-live="polite"></p>
-            <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>`;
+            <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>
+        <section class="card wf-gap" id="approvalRules" hidden></section>`;
     const holder = document.getElementById("approvalWorkspace");
     const count = document.getElementById("approvalSummary");
+    const ruleHolder = document.getElementById("approvalRules");
     const load = async () => {
         holder.textContent = "Loading approval queue…";
         try {
-            const [approvalData, commandData] = await Promise.all([
+            const [approvalData, commandData, ruleData] = await Promise.all([
                 api("/workforce/approvals", { signal }),
                 api("/computer/agent/commands", { signal }),
+                api("/computer/rules", { signal }),
             ]);
             if (signal.aborted || !holder.isConnected) return;
+            ruleHolder.innerHTML = renderComputerRules(ruleData.rules || []);
+            ruleHolder.hidden = !ruleHolder.innerHTML;
             const approvals = approvalData.approvals || [];
             const commands = (commandData.commands || []).filter(command =>
                 ["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(command.state));
@@ -2264,6 +2290,17 @@ async function renderApprovals() {
         }
     };
     document.getElementById("approvalRefresh").addEventListener("click", load);
+    ruleHolder.addEventListener("click", async event => {
+        const button = event.target.closest("[data-rule-delete]");
+        if (!button) return;
+        button.disabled = true;
+        let text = "Rule deleted. You will be asked again.";
+        try { await api(`/computer/rules/${encodeURIComponent(button.dataset.ruleDelete)}`, { method: "DELETE" }); }
+        catch (error) { text = error.message || "The rule could not be deleted."; }
+        if (signal.aborted) return;
+        await load();
+        document.getElementById("approvalMessage").textContent = text;
+    });
     holder.addEventListener("click", async event => {
         const plan = event.target.closest("[data-approval-plan]");
         const task = event.target.closest("[data-approval-task]");

@@ -203,7 +203,8 @@ For a current-schema data recovery, use the exact `SNAPSHOT` from the approved
 backup and keep its `STAMP` in the same shell. Stop writes only through an
 approved incident procedure, verify the snapshot, and restore to a new path.
 Restore invalidates sessions and device grants; never restore over the active
-file.
+file. Afterwards delete the accounts again that were deleted since the snapshot, see
+[backend storage](backend-storage.md#export-and-deletion-of-an-account).
 
 ```sh
 cd /home/shiva/nex-ai/backend

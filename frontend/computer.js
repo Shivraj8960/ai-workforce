@@ -149,6 +149,13 @@
                     ? " · Wayland actions require separate desktop-portal consent"
                     : ""}</div>
             <div class="computer-badges">${featureBadges || '<span class="computer-badge off">No capabilities reported</span>'}</div>
+            ${features.browser_sign_ins ? `<details class="computer-meta" data-device-sign-ins><summary>Saved website sign-ins: ${
+                (device.capabilities.sign_ins || []).map(item => esc(item.site)).join(", ") || "none"}</summary>
+                <p>To let approved jobs work in your own account on a website, sign in yourself on that computer. Run this there
+                    and use the browser window that opens:</p>
+                <p><code>python -m local_agent sign-in https://example.com</code></p>
+                <p>NEX AI never receives your password or the saved sign-in, only the website's name. A job uses it only if you
+                    choose it. To delete one: <code>python -m local_agent sign-in --remove example.com</code></p></details>` : ""}
             <div class="computer-meta">Grant only the abilities this device needs. Computer-use permissions can be revoked at any time.</div>
             <form class="computer-form" data-permission-form="${esc(id)}">
                 <label>Capability<select name="capability">${permissionOptions}</select></label>
@@ -169,7 +176,7 @@
                 </label>
                 <label>Existing workflow ID (optional)<input name="workflow_id" maxlength="80" autocomplete="off"></label>
                 <label>Existing task ID (optional)<input name="task_id" maxlength="69" autocomplete="off"></label>
-                <div class="computer-note">Actions run only while the paired agent is enabled. Input and window changes require one-time approval. Wayland input uses the system portal and needs its separate consent; unsupported native-window operations stay disabled. Typing is blocked unless accessibility confirms a non-sensitive editable field. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
+                <div class="computer-note">Actions run only while the paired agent is enabled. Input and window changes require one-time approval. Wayland input uses the system portal and needs its separate consent; unsupported native-window operations stay disabled. Typing is blocked unless accessibility confirms a non-sensitive editable field. Macs have no desktop control yet. Browser sessions use an isolated temporary profile; CAPTCHA and MFA are never automated. File operations stay within the Local Agent workspace.</div>
                 <button class="computer-button" type="submit">Request action</button>
                 <div class="computer-error" data-command-error></div>
             </form>` : '<div class="computer-note">This Local Agent has execution disabled or has not reported a supported feature. Presence remains available.</div>'}
