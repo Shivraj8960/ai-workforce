@@ -39,6 +39,18 @@ BUSY_WAITS = (20, 45, 90)
 PAUSED = {"circuit_open", "provider_paused"}
 
 
+def reviewer_decision(text):
+    """The verdict and the feedback of a review. Anything that is not clearly a decision is refused."""
+    decision = json.loads(artifacts.unfence(text), strict=False)
+    verdict, feedback = str(decision["verdict"]).strip().lower(), decision["feedback"] or ""
+    if not isinstance(feedback, str):  # A list of findings, for example.
+        feedback = json.dumps(feedback, ensure_ascii=False)
+    feedback = feedback.strip()[:4000]
+    if verdict not in ("accept", "revise") or not feedback:
+        raise ValueError("No usable verdict")
+    return {"verdict": verdict, "feedback": feedback}
+
+
 class ProviderPaused(Exception):
     """No request may go to the provider for a moment."""
 
@@ -46,6 +58,10 @@ class ProviderPaused(Exception):
 LONG_TASK_FACTOR = 5  # Drafting, tools, review and corrections are separate calls.
 TEST_OUTPUT_CHARS = 4000
 REVIEW_EVIDENCE_CHARS = 6000
+REVIEW_AGAIN = (
+    "\n\nYour last answer could not be read. Answer again with one JSON object and nothing else: "
+    '{"verdict":"accept","feedback":"a short reason"} or {"verdict":"revise","feedback":"what to change"}.'
+)
 _workers = ThreadPoolExecutor(max_workers=12, thread_name_prefix="agent-io")
 _capacity = threading.BoundedSemaphore(12)
 _schedulers = set()
@@ -539,19 +555,23 @@ class Execution:
                              "customer decides about each one after this review:\n"
                              + json.dumps(apps.waiting(), ensure_ascii=False)[:REVIEW_EVIDENCE_CHARS * 2] + "\n\n")
             notes = artifacts.review_notes(self.specs, self.files if rendered else ())
-            review = self.call(self.work.reviewer, self.task.description,
-                               evidence + notes + scope + output["result"], review=True)
-            if review["status"] != "completed":
-                return review
-            try:
-                decision = json.loads(artifacts.unfence(review["result"]))
-                feedback = decision["feedback"]
-                if (set(decision) != {"feedback", "verdict"} or decision["verdict"] not in ("accept", "revise")
-                        or not isinstance(feedback, str) or not 0 < len(feedback.strip()) <= 4000):
-                    raise ValueError
-            except (ValueError, TypeError, KeyError, RecursionError):
-                return {"status": "failed", "result": "Invalid reviewer decision."}
-            self.update("Reviewed", 90, ("Reviewer", author["name"], "feedback", review["result"]))
+            for again in ("", REVIEW_AGAIN):
+                review = self.call(self.work.reviewer, self.task.description,
+                                   evidence + notes + scope + output["result"] + again, review=True)
+                if review["status"] != "completed":
+                    return review
+                try:
+                    decision = reviewer_decision(review["result"])
+                    break
+                except (ValueError, TypeError, KeyError, RecursionError) as exc:
+                    log.warning("A review could not be read: %s", type(exc).__name__)
+            else:
+                return {"status": "failed", "failure_analysis": {"failure_type": "review_unreadable"},
+                        "result": "The Reviewer's answer could not be read, twice in a row. Try again, or "
+                                  "choose another model for the Reviewer under AI Models."}
+            feedback = decision["feedback"]
+            self.update("Reviewed", 90, ("Reviewer", author["name"], "feedback", json.dumps(
+                decision, ensure_ascii=False)))
             if decision["verdict"] == "accept":
                 output = {**output, "review": decision, "corrections": cycle}
                 return output if rendered else self.package(output, sources)

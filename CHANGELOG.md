@@ -14,6 +14,11 @@
   used only when they are about the same topic. The knowledge search looked only at the first
   twelve words, most of them the planner's own; it now uses the customer's words.
 - Tasks that deliver a file get most of the token budget, because they are reviewed and corrected.
+- Fixed: a job failed when the Reviewer's answer was not exactly in the expected form. Small
+  differences are accepted now, and an answer that cannot be read is asked for once more.
+- PDF files are made with an installed Google Chrome when the system does not let the own
+  browser start, as on an Ubuntu desktop.
+- Fixed: employees took file names of earlier jobs for those of the current one.
 - A used-up daily limit or credit at the AI provider is told apart from a short limit: the task
   stops at once and says so, instead of waiting and trying again.
 - Failed tasks show the reason right on their card. A task that could not start names the

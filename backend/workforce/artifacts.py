@@ -292,12 +292,24 @@ def _markup(name, text):
     )
 
 
+def _browser(runtime):
+    """The browser of this installation, or else an installed Google Chrome.
+
+    Ubuntu lets only programs it knows use the sandbox. It knows an installed Chrome.
+    """
+    try:
+        return runtime.chromium.launch(chromium_sandbox=True, timeout=15000)
+    except Exception as exc:
+        logger.warning("The own browser could not start: %s. Trying Google Chrome.", type(exc).__name__)
+        return runtime.chromium.launch(channel="chrome", chromium_sandbox=True, timeout=15000)
+
+
 def _pdf(name, text):
     try:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as runtime:
-            browser = runtime.chromium.launch(chromium_sandbox=True, timeout=15000)
+            browser = _browser(runtime)
             try:
                 page = browser.new_page(java_script_enabled=False, offline=True, service_workers="block")
                 page.route("**/*", lambda route: route.abort())

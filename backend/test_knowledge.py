@@ -528,7 +528,7 @@ def planned_job(team, objective, title="Confirm requirements and completion crit
 def test_earlier_work_is_remembered_only_for_the_same_topic(team, monkeypatch):
     contexts, answers = [], iter([
         "Goal: a polite and a firmer payment reminder. Assumptions: the invoice is two weeks late, small company.",
-        "Goal: one page for Sunrise Bakery with opening hours and contact details that the owner fills in. "
+        "Goal: deliverable-90e234c4.html, one page for Sunrise Bakery with opening hours and contact details that the owner fills in. "
         "Assumptions: the costs of breads are unknown, members of staff are not named.",
         "Goal: a report for a small gym about members who stopped coming, with costs and a 30-day plan.",
         "Goal: a winter menu for the bakery.",
@@ -550,6 +550,7 @@ def test_earlier_work_is_remembered_only_for_the_same_topic(team, monkeypatch):
         assert team.run(planned_job(team, objective))["task"]["status"] == "completed"
     assert contexts[:3] == ["", "", ""]
     assert "Sunrise Bakery" in contexts[3] and "gym" not in contexts[3] and "invoice" not in contexts[3]
+    assert "(earlier .html file)" in contexts[3] and "90e234c4" not in contexts[3]
 
 
 def test_the_topic_finds_a_document_when_it_comes_late_in_a_long_request(team, monkeypatch):

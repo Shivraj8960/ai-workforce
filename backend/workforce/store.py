@@ -336,7 +336,7 @@ class Workforce(Owned):
                          f"{dep.id}: {handoff}", claim.run_id)
             context.append({"dependency": dep.id, "from": dep.assigned_to, "handoff": handoff})
         if include_private_context:
-            from knowledge import about
+            from knowledge import about, without_file_names
             from .planning import topic
 
             memory = self.conn.execute("""
@@ -348,7 +348,7 @@ class Workforce(Owned):
             wanted = topic(task.title, task.description)
             related = (row for row in memory if about(
                 wanted, topic(row["title"], row["description"]) + "\n" + row["memory"]))
-            context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in islice(related, 5))
+            context.extend({"memory": without_file_names(row["memory"])[:800], "task": row["task_id"]} for row in islice(related, 5))
         shared = json.dumps(context, ensure_ascii=False)[:30000] if context else ""
         if shared:
             self.message(task_id, "Manager", agent["name"], "context", shared, claim.run_id)

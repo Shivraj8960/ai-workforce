@@ -651,7 +651,7 @@ def test_live_control_fences_late_completion(team, monkeypatch, action):
     team(route + "/cancel", status=409)
 
 
-@pytest.mark.parametrize("accept_after,expected_calls", [(1, 4), (10, 6), (None, 2)])
+@pytest.mark.parametrize("accept_after,expected_calls", [(1, 4), (10, 6), (None, 3)])
 def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_calls):
     task = team.job("Write a proposal", review=True)
     calls = []
@@ -660,6 +660,7 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
         calls.append((agent, context))
         if agent == "Reviewer":
             assert "Draft number" in context and options["review"]
+            assert ("could not be read" in context) == (len(calls) == 3 and accept_after is None)
             if accept_after is None:
                 return {"status": "completed", "result": "bogus"}
             verdict = "accept" if len(calls) // 2 > accept_after else "revise"
@@ -672,7 +673,7 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
     data = team.run(task)
     assert len(calls) == expected_calls
     assert data["task"]["status"] == ("completed" if accept_after == 1 else "failed")
-    assert profile(team, "Reviewer")["metrics"]["calls"] == expected_calls // 2
+    assert profile(team, "Reviewer")["metrics"]["calls"] == sum(agent == "Reviewer" for agent, _ in calls)
     if accept_after is not None:
         assert "Add a concrete example" in calls[2][1]
         assert any(m["kind"] == "feedback" for m in team.get(f"/tasks/{task['id']}/messages")["messages"])
@@ -681,6 +682,36 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
         assert result(data) == "Draft number 3"
     else:
         assert not team.get("/agents/Writer/memory")["memories"]
+
+
+@pytest.mark.parametrize("answer, verdict, feedback", [
+    ('{"verdict":"accept","feedback":"Good"}', "accept", "Good"),
+    ('```json\n{"verdict": "Accept", "feedback": "Two\nlines", "score": 9}\n```', "accept", "Two\nlines"),
+    ('{"verdict":"accept","feedback":""}', None, None),
+    ('Here it is: {"verdict":"accept","feedback":"Good"}', None, None),
+    ('{"verdict":"revise","feedback":["Add a date","Shorten it"]}', "revise", '["Add a date", "Shorten it"]'),
+    ('{"verdict":"revise","feedback":"%s"}' % ("x" * 5000), "revise", "x" * 4000),
+    ('{"verdict":"revise","feedback":""}', None, None),
+    ('{"verdict":"maybe","feedback":"Hm"}', None, None),
+    ('{"verdict":"revise","feedback":"A"} {"verdict":"accept","feedback":"B"}', None, None),
+    ("I accept this.", None, None),
+    ('["accept"]', None, None),
+])
+def test_a_verdict_is_read_also_when_the_form_is_not_exact(answer, verdict, feedback):
+    from workforce.engine import reviewer_decision
+
+    if verdict:
+        assert reviewer_decision(answer) == {"verdict": verdict, "feedback": feedback}
+    else:
+        with pytest.raises((ValueError, TypeError, KeyError)):
+            reviewer_decision(answer)
+
+
+def test_an_unreadable_review_is_asked_for_again(team, monkeypatch):
+    answers = iter(["A draft", "Looks fine to me!", '{"verdict":"accept","feedback":"Good"}'])
+    monkeypatch.setattr(main, "execute_agent", lambda *args: {"status": "completed", "result": next(answers)})
+    data = team.run(team.job("Write a proposal", review=True))
+    assert data["task"]["status"] == "completed" and result(data) == "A draft"
 
 
 def test_provider_retries_token_metrics_and_persisted_history(team, monkeypatch):
