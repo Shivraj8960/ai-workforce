@@ -15,6 +15,8 @@ APP_ALLOWLIST = {
 _WINDOWS = {"firefox": "firefox.exe", "google-chrome": "chrome.exe", "libreoffice": "soffice.exe"}
 _MACOS = {"firefox": "Firefox.app", "google-chrome": "Google Chrome.app", "libreoffice": "LibreOffice.app"}
 
+_MACOS_FOLDER = Path("/Applications")
+
 
 def find_app(app):
     """The installed program, or None. Never a program that merely lies in the current folder."""
@@ -26,7 +28,7 @@ def find_app(app):
     if system == "Windows":
         return _registered(_WINDOWS[app]) if app in _WINDOWS else None
     if system == "Darwin" and app in _MACOS:
-        for folder in (Path("/Applications"), Path.home() / "Applications"):
+        for folder in (_MACOS_FOLDER, Path.home() / "Applications"):
             if (folder / _MACOS[app]).is_dir():
                 return str(folder / _MACOS[app])
     return None
