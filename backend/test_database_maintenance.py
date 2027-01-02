@@ -326,7 +326,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
     migrate(snapshot, upgraded, approved=True)
     db = Database(upgraded)
     with db.transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 18
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == schema.VERSION == 19
         conn.execute("""
             INSERT INTO ai_model_preferences(owner_id,execution_mode)
             VALUES ('synthetic-owner','local_only')
@@ -378,7 +378,7 @@ def test_schema14_upgrade_backup_restore_and_v7_rollback_are_isolated(tmp_path, 
         rollback(snapshot14, tmp_path / "unsafe-v14-rollback.db")
     restore(snapshot14, restored14)
     with Database(restored14).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
         assert conn.execute("""
             SELECT execution_mode FROM ai_model_preferences WHERE owner_id='synthetic-owner'
         """).fetchone()[0] == "local_only"
@@ -441,7 +441,7 @@ def test_schema8_snapshot_rolls_back_and_upgrades_to_schema14_in_isolation(tmp_p
     upgraded = tmp_path / "synthetic-v14-from-v8.db"
     migrate(snapshot, upgraded, approved=True)
     with Database(upgraded).read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 19
         assert conn.execute("""
             SELECT id FROM billing_plans WHERE slug='free'
         """).fetchone()[0] == "plan_free"
@@ -616,4 +616,43 @@ def test_revision18_adds_computer_proposals_and_keeps_automations(tmp_path, monk
         new = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL")}
         assert old.items() <= new.items() and "computer_proposals" in new
         assert conn.execute("SELECT id FROM customers").fetchone()[0] == "a"
+        schema.verify_integrity(conn)
+
+
+def test_revision19_keeps_step_lists_and_adds_recordings_and_rules(tmp_path, monkeypatch):
+    source, snapshot = tmp_path / "v18.db", tmp_path / "v18.snapshot"
+    with monkeypatch.context() as v18:
+        v18.setattr(schema, "REVISIONS", schema.REVISIONS[:18])
+        with closing(sqlite3.connect(source)) as conn, atomic(conn):
+            schema.install(conn)
+            Customers(conn).create("a", "a@test.invalid", "unused")
+            # The task and the device are not part of this check.
+            conn.execute("PRAGMA defer_foreign_keys=ON")
+            conn.execute("""
+                INSERT INTO devices(id,owner_id,device_id,device_name,token_hash,status,created_at)
+                VALUES ('d','a','11111111-1111-4111-8111-111111111111','Laptop',?,'active',1)
+            """, ("0" * 64,))
+            conn.execute("""
+                INSERT INTO workflows(id,owner_id,objective,analysis_json,plan_json,deadline_at)
+                VALUES ('WF-1','a','o','{}','{"tasks":[]}',1)
+            """)
+            conn.execute("""
+                INSERT INTO tasks(id,owner_id,title,description,assigned_to,workflow_id,idempotency_key)
+                VALUES ('TASK-1','a','t','d','Writer','WF-1','k')
+            """)
+            conn.execute("""
+                INSERT INTO computer_proposals(id,owner_id,workflow_id,task_id,device_record_id,round,goal,steps_json,digest)
+                VALUES (?,'a','WF-1','TASK-1','d',1,'g','[]',?)
+            """, ("CMP-" + "0" * 32, "0" * 64))
+    backup(source, snapshot)
+    upgraded = tmp_path / "v19.db"
+    migrate(snapshot, upgraded, approved=True)
+    with Database(upgraded).transaction() as conn:
+        assert tuple(conn.execute("SELECT goal,status,rule_id FROM computer_proposals").fetchone()) == ("g", "waiting", None)
+        assert conn.execute("SELECT count(*) FROM computer_recordings").fetchone()[0] == 0
+        conn.execute("""INSERT INTO computer_rules(id,owner_id,device_record_id,kind,label,hosts_json,created_at,expires_at)
+            VALUES (?,'a','d','looking','g','[]',1,2)""", ("RUL-" + "0" * 32,))
+        for change in ("expires_at=expires_at+1", "kind='exact'", "hosts_json='[1]'", "owner_id='b'"):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("UPDATE computer_rules SET " + change)
         schema.verify_integrity(conn)

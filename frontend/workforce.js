@@ -99,7 +99,11 @@ function renderWorkforce(agentOnly = false) {
     let refreshing = false;
     let selectedWorkflow = requestedWorkflow;
     let workflowCursor = 0;
-    const current = () => main.querySelector("#wfAgents")?.isConnected && customerSession.active();
+    // The newest events of the workflow on screen. The live stream moves workflowCursor on its own.
+    let shown = { id: null, cursor: 0, events: [] };
+    // Only this page. After leaving and coming back, a newer page has its own timer and choice.
+    const ownAgents = main.querySelector("#wfAgents");
+    const current = () => ownAgents.isConnected && customerSession.active();
     const say = (element, text) => { if (element?.isConnected) element.textContent = text; };
     const fail = error => { if (error.status === 401) return; return error.message || "Request failed."; };
     stop.signal.addEventListener("abort", () => streamController?.abort(), { once: true });
@@ -164,9 +168,10 @@ function renderWorkforce(agentOnly = false) {
                 return;
             }
             const id = selectedWorkflow;
+            if (shown.id !== id) shown = { id, cursor: 0, events: [] };
             const [detail, eventData, artifacts] = await Promise.all([
                 api(`/workflows/${encodeURIComponent(id)}`, options),
-                api(`/workflows/${encodeURIComponent(id)}/events/after/${workflowCursor}`, options),
+                api(`/workflows/${encodeURIComponent(id)}/events/after/${shown.cursor}`, options),
                 api(`/workflows/${encodeURIComponent(id)}/deliverables`, options)
             ]);
             if (!detail || !eventData || !artifacts || !current() || selectedWorkflow !== id) return;
@@ -175,8 +180,10 @@ function renderWorkforce(agentOnly = false) {
                 ? await api(`/workflows/${encodeURIComponent(id)}/computer`, options) : { proposals: [] };
             if (!stepData || !current() || selectedWorkflow !== id) return;
             const computerSteps = stepData.proposals || [];
-            const events = eventData.events || [];
-            if (events.length) workflowCursor = eventData.last_event_id;
+            const fresh = (eventData.events || []).filter(event => event.id > shown.cursor);
+            if (fresh.length) shown = { id, cursor: fresh.at(-1).id, events: [...shown.events, ...fresh].slice(-12) };
+            workflowCursor = Math.max(workflowCursor, shown.cursor);
+            const events = shown.events;
             const status = item.status;
             const draft = status === "draft" || status === "needs_clarification";
             if (["approved", "queued", "running", "paused"].includes(status)) followWorkflow(id);
@@ -219,13 +226,15 @@ function renderWorkforce(agentOnly = false) {
                             task.allowed_tools.filter(name => name.startsWith("app:"))
                                 .map(name => escapeHtml(name.slice(4))).join(", ")}. Changes you marked “Ask me first” wait for your approval.</p>` : ""}
                         ${task.computer ? `<p>Works in a browser on your computer, only on: ${task.computer.hosts.map(escapeHtml).join(", ")}.
-                            It asks you before every list of steps.</p>` : ""}</div></div>`).join("");
+                            ${task.computer.sign_ins ? `It uses your saved sign-in for ${task.computer.sign_ins.map(escapeHtml).join(", ")}.` : ""}
+                            ${task.computer.steps ? `It begins with ${task.computer.steps.length} recorded steps.` : ""}
+                            It asks you before every list of steps, unless you made a rule for it.</p>` : ""}</div></div>`).join("");
             const files = (artifacts.deliverables || []).map(file => `
                 <div class="wf-event"><b>${escapeHtml(file.name || file.format)}</b> · ${file.size} bytes ·
                     ${file.accepted ? "QA accepted" : "pending review"} ·${testLabel(file)} SHA-256 ${escapeHtml(file.sha256)}
                     <a href="#" data-wf-download="${escapeHtml(file.download)}"
                        data-wf-name="${escapeHtml(file.name || "deliverable")}">Download</a></div>`).join("");
-            document.getElementById("wfAutonomousDetail").innerHTML = `
+            const html = `
                 <article class="wf-task" data-wf-workflow="${escapeHtml(id)}">
                     <div class="wf-task-top"><div><h3>Plan review · ${escapeHtml(status)}</h3>
                         <span class="task-meta">${item.task_counts.completed} completed · ${item.task_counts.failed} failed ·
@@ -246,13 +255,23 @@ function renderWorkforce(agentOnly = false) {
                     ${draft ? '<button class="wf-secondary" data-wf-save-plan>Save plan edits</button>' : ""}
                     <div class="wf-buttons">${controls.join("")}</div>
                     ${computerSteps.length ? `<h3>Steps on your computer</h3>${computerSteps.map(steps => renderComputerSteps(steps, {
-                        stop: ["queued", "running"].includes(status) })).join("")}` : ""}
+                        stop: ["queued", "running"].includes(status) })).join("")}${
+                        ["completed", "failed", "cancelled", "stopped"].includes(status) ? renderRecordingForms(computerSteps) : ""}` : ""}
                     <h3>Deliverables</h3>${files || '<p class="task-meta">No artifacts published yet.</p>'}
                     <h3>Recent execution events</h3>
-                    ${(events.slice(-12).reverse()).map(event => `<div class="wf-event"><b>${escapeHtml(event.kind)}</b>
+                    ${[...events].reverse().map(event => `<div class="wf-event"><b>${escapeHtml(event.kind)}</b>
                         · ${escapeHtml(event.created_at)}<div>${escapeHtml(JSON.stringify(event.payload))}</div></div>`).join("") ||
-                        '<p class="task-meta">No new events.</p>'}
+                        '<p class="task-meta">No events yet.</p>'}
                 </article>`;
+            const holder = document.getElementById("wfAutonomousDetail");
+            // This runs every few seconds. Without a change, what the person is typing or choosing stays.
+            if (holder.shownHtml === html && holder.childElementCount) return;
+            const choices = [...holder.querySelectorAll("[data-steps-remember]")].map(item => [item.dataset.stepsRemember, item.value]);
+            holder.innerHTML = holder.shownHtml = html;
+            for (const [id, value] of choices) {
+                const select = holder.querySelector(`[data-steps-remember="${CSS.escape(id)}"]`);
+                if (select) select.value = value;
+            }
         } catch (error) {
             say(document.getElementById("wfObjectiveMessage"), fail(error));
         }
@@ -578,6 +597,12 @@ function renderWorkforce(agentOnly = false) {
         await loadAutonomous();
     });
     document.getElementById("wfAutonomousDetail")?.addEventListener("submit", async event => {
+        if (event.target.matches("[data-record-task]")) {
+            event.preventDefault();
+            try { say(document.getElementById("wfObjectiveMessage"), await saveRecording(event.target)); }
+            catch (error) { say(document.getElementById("wfObjectiveMessage"), fail(error)); }
+            return;
+        }
         if (event.target.id !== "wfClarifyForm") return;
         event.preventDefault();
         const id = selectedWorkflow;

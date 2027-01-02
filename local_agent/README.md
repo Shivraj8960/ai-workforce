@@ -52,18 +52,50 @@ It does not attach to a personal browser profile. Host allowlists, public-IP
 checks, and explicit approvals restrict network actions. CAPTCHA and MFA
 challenges are not automated or bypassed.
 
+### Saved sign-ins
+
+Browser windows start signed out. To let an approved job work in your own account
+on a website, sign in yourself once:
+
+```sh
+python -m local_agent sign-in https://shop.example.com/login
+python -m local_agent sign-in --list
+python -m local_agent sign-in --remove shop.example.com
+```
+
+The first command opens a browser window. Sign in there, including any code the
+website asks for, and then confirm in the terminal. Use `--site example.com` when
+the sign-in page belongs to another address than the website. Only the cookies and
+stored data of that website are kept, for 30 days, in a private file under
+`~/.local/state/nex-ai-agent/sign-ins`. With a system keyring the file is encrypted
+with a key from the keyring. Without one, anyone who can read your files can use it.
+NEX AI learns the name of the website and the expiry date, and nothing else.
+
+A job uses a sign-in only if you choose it for that job, and every step that opens a
+page with it says so. At most 20 can be saved. Removing the computer in NEX AI
+deletes all of them. Some websites refuse automated browsers or ask for a new
+sign-in on every visit; those cannot be used this way.
+
 Linux desktop support uses an already-active X11 display. When the display is
 reachable, ImageMagick `import` enables bounded screen capture, `xprop` enables
 active-window inspection, `xdotool` enables bounded pointer/scroll and allowlisted
 shortcut actions, and `wmctrl` enables supported window management. Window
 changes are checked against the window manager's reported state or geometry.
+A program that takes only certain sizes, such as a terminal, may end up a little
+smaller; the result then has the real size and `exact` is false.
 Window enumeration omits titles. Text entry is available only when AT-SPI
-confirms a focused, editable, non-protected control; credential-like text is
-rejected, and typing fails closed if focus cannot be verified.
-Text entry is advertised only when AT-SPI bindings are available to the Local
-Agent; each action also verifies the live focused control. Without the bindings
-or a safe focus result, keyboard shortcuts remain available but typing fails
-closed.
+confirms one focused, editable field in the active window that is not a password
+field; credential-like text is rejected, and typing fails closed if focus cannot
+be verified. The focus is checked again after every tab and new line and at
+least every 20 characters, and typing stops if it moved, so at most 20
+characters can reach another field. Afterwards the field is compared with the
+typed text and the result says in `text_arrived` whether they match. The content
+of the field is not returned. The bindings come with the system (`python3-gi`
+and `gir1.2-atspi-2.0` on Debian and Ubuntu), so a virtual environment needs
+`--system-site-packages` to use them. Text entry is advertised only when AT-SPI
+bindings are available to the Local Agent; each action also verifies the live
+focused control. Without the bindings or a safe focus result, keyboard shortcuts
+remain available but typing fails closed.
 
 GNOME Wayland does not use its XWayland compatibility display. Screen capture
 uses the interactive XDG Screenshot portal. Pointer, scroll, and keyboard input
@@ -76,6 +108,9 @@ Each feature is reported independently. A portal capability means the supported
 portal mechanism and dependencies are present; the user's desktop can still
 deny or cancel consent. Screen capture requires an explicit NEX device grant,
 and every pointer, keyboard, or window-changing action also waits for the
-existing one-time owner approval. No desktop session was used in automated
-testing; the X11 and portal tests use synthetic responses. Keep the Local Agent
+existing one-time owner approval. The tests run every X11 action in a real X
+session with the Openbox window manager and a GTK program, and every Wayland
+action through the real `xdg-desktop-portal` service with a stand-in for the
+compositor and the consent window. GNOME, KDE, other window managers and a real
+consent window were not tried. Keep the Local Agent
 running only while you intend to permit owner-approved actions.

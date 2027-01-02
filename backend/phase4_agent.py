@@ -45,7 +45,9 @@ DESKTOP_EXECUTION_ENABLED = desktop_execution_enabled()
 BROWSER_AUTOMATION_ENABLED = browser_automation_enabled()
 AGENT_COMMAND_TIMEOUT_SECONDS = 15
 AGENT_BROWSER_TIMEOUT_SECONDS = 25
-AGENT_SCREEN_ANALYSIS_TIMEOUT_SECONDS = 35
+# Covers the capture, its upload and the vision provider, and stays below the 75
+# seconds after which the reverse proxy gives up.
+AGENT_SCREEN_ANALYSIS_TIMEOUT_SECONDS = 70
 AGENT_APPROVAL_TTL_SECONDS = 300
 OBSERVATION_TTL_SECONDS = 900
 ACTION_PROPOSAL_TTL_SECONDS = 300

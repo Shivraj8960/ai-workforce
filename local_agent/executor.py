@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import platform
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 from .browser_runtime import BrowserOperationError, BrowserRuntime
 from .desktop_runtime import DesktopRuntime
 from .file_store import FileOperationError, WorkspaceFiles
+from .sign_ins import SignIns
 
 
 APP_ALLOWLIST = {
@@ -20,6 +22,7 @@ APP_ALLOWLIST = {
 }
 MAX_RESULT_BYTES = 48 * 1024
 MAX_COMMAND_SECONDS = 30
+logger = logging.getLogger("nex.local_agent")
 
 
 class CommandExecutor:
@@ -29,7 +32,7 @@ class CommandExecutor:
         if root is None:
             root = Path.home() / ".local" / "state" / "nex-ai-agent" / "workspaces" / "unpaired"
         self.workspace_files = workspace_files or WorkspaceFiles(Path(root))
-        self.browser = browser or BrowserRuntime(self.workspace_files)
+        self.browser = browser or BrowserRuntime(self.workspace_files, SignIns.for_workspace(root))
         self.desktop = desktop or DesktopRuntime()
 
     async def execute(self, command):
@@ -163,14 +166,15 @@ def local_capabilities(execution_enabled=False):
             from playwright.sync_api import sync_playwright
             with sync_playwright() as runtime:
                 browser_installed = Path(runtime.chromium.executable_path).is_file()
-        except Exception:
-            browser_installed = False
+        except Exception as exc:
+            logger.warning("The browser could not be looked up: %s", type(exc).__name__)
     return {
         "features": {
             "application_launch": bool(execution_enabled and is_linux and any(
                 shutil.which(app) for app in APP_ALLOWLIST
             ) and desktop["application_launch"]),
             "browser_automation": bool(execution_enabled and is_linux and browser_installed),
+            "browser_sign_ins": bool(execution_enabled and is_linux and browser_installed),
             "file_operations": bool(execution_enabled and is_linux),
             "screen_capture": bool(execution_enabled and is_linux and desktop["screen_capture"]),
             "mouse_control": bool(execution_enabled and is_linux and desktop["mouse_control"]),
