@@ -277,3 +277,34 @@ def test_local_model_discovery_returns_identifiers_only(monkeypatch):
 
     monkeypatch.setattr(providers.http.client, "HTTPConnection", Connection)
     assert providers.discover_models("ollama") == ["llama3.2:3b"]
+
+
+def test_reports_how_many_attempts_may_have_been_charged(transport, monkeypatch):
+    _, responses = transport
+    monkeypatch.setattr(providers.time, "sleep", lambda seconds: None)
+    good = json.dumps({"choices": [{"message": {"content": "Good"}, "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+
+    def attempts(*answers):
+        seen = []
+        responses[:] = answers
+        try:
+            providers.generate("p", stream=False, retry_budget=1, observe=seen.append,
+                               health_scope=secrets.token_hex(8))
+        except providers.ProviderError:
+            pass
+        return seen[-1]["outcome"], seen[-1].get("uncertain_attempts", 0)
+
+    assert attempts((200, good)) == ("completed", 0)
+    assert attempts((503, b"{}"), (200, good)) == ("completed", 0)
+    assert attempts((429, b"{}"), (429, b"{}")) == ("rate_limited", 0)
+    assert attempts((200, b"not json")) == ("invalid_response", 1)
+    connection = providers.http.client.HTTPSConnection
+    for error, outcome in ((ConnectionRefusedError, "network"), (TimeoutError, "timeout")):
+        # The request never left, or nobody knows what became of it.
+        for name, charged in (("request", 0), ("getresponse", 2)):
+            def fail(self, *args, **kwargs):
+                raise error
+            with monkeypatch.context() as broken:
+                broken.setattr(connection, name, fail)
+                assert attempts() == (outcome, charged)

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException
 
 import providers
+import spending
 from agent_executor import AGENT_CONFIG, extract_handoff_context
 from database.repositories import Agents, Conflict, History, NotFound, Owned, Projects
 from database.tasks import Claim, Tasks
@@ -426,6 +427,7 @@ class Workforce(Owned):
             )
         )
         cost = sum(known_costs) if cost_is_known else reservation["cost_micros"]
+        spending.settle(self.conn, reservation.get("spending"), observations)
 
         changed = self.conn.execute("""
             UPDATE tasks SET tokens_used=tokens_used+?,
@@ -473,8 +475,9 @@ class Workforce(Owned):
     def snapshot(self):
         rows = self.conn.execute("""
             SELECT id,title,project_id,assigned_to,state,phase,progress,dependencies,
-                effective_approval AS approval_status,review,tool,started_at
-            FROM workflow_tasks WHERE owner_id=? ORDER BY queue_position
+                effective_approval AS approval_status,review,tool,started_at,
+                (SELECT good FROM task_ratings r WHERE r.owner_id=w.owner_id AND r.task_id=w.id) AS good
+            FROM workflow_tasks w WHERE owner_id=? ORDER BY queue_position
         """, (self.owner_id,))
         tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
         agents = self.profiles()

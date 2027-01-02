@@ -2,12 +2,95 @@
 
 ## Unreleased
 
+- Security: a browser window that leaves the websites of a plan is closed, and the page
+  is checked again before an approved list of steps goes on in an open window.
+- Security: the approval view says when a step names a button or field by a hidden
+  test ID or CSS selector instead of a name that is visible on the page.
+- Security: clients in `NEX_APP_OAUTH_CLIENTS` are used only for the apps that NEX AI
+  lists. Another address can no longer ask for a sign-in in the operator's name.
 - The Computer Agent can work inside a workflow. The customer chooses a paired
   computer and the websites for the job. The agent writes an exact list of browser
   steps, and nothing happens until the customer approves that list. After every
   step the page is checked. At the first surprise the run stops, and the agent looks
   at the page and asks for approval of a new list. A step with an unknown outcome
   is never repeated.
+- Customers can sign in to a website themselves on their own computer
+  (`python -m local_agent sign-in URL`) and choose for each job whether the Computer
+  Agent may use that sign-in. It is kept for 30 days on that computer only, encrypted
+  when the system has a keyring, and never sent to NEX AI. Removing the computer
+  deletes it.
+- Steps that worked can be saved as a recording and used again in another job, with
+  other addresses and texts if needed.
+- While approving steps, customers can choose not to be asked again for 30 days, for
+  one exact list or for lists that only look at pages. Lists that send a form always
+  ask. Rules are listed and can be deleted under Approvals.
+- Claude can read screenshots for the Computer Agent, as a second provider beside
+  OpenAI (`NEX_VISION_PROVIDER=anthropic`). Redaction boxes are required as before.
+  Analysis may now take up to 50 seconds instead of 20. Update Local Agents as well.
+- The Local Agent supports Windows: browser work, saved sign-ins, files, opening Firefox,
+  Chrome or LibreOffice, and desktop control. On macOS the same works except desktop
+  control. Windows was tested in Wine and macOS not at all so far; a new workflow job
+  runs the tests on both.
+- Fixed: the Local Agent never told NEX AI that it can control a browser, so no job could
+  use one on a real computer. Update the Local Agent to get this.
+- Fixed: an error or a strange answer from a vision provider could end in an internal
+  server error. It is now a failed capture, and nothing is stored.
+- New customers see a guide on the dashboard, from choosing a model to downloading the first
+  finished file, with three examples to begin with. It also says before the first plan when
+  the AI models need a setting, such as permission to send texts to an outside provider.
+  Until now that showed only after an approved plan had failed.
+- The server writes its log as one JSON object per line, without texts of customers or errors.
+  Every answer has a reference, which customers see when something fails on the server.
+- Errors that were hidden so far are recorded. Platform administrators see them under Account,
+  and `NEX_ALERT_EMAIL` gets an email about new ones.
+- **Scores for AI employees**: customers rate finished work as good or not good. Each employee gets a
+  score from these ratings, finished work, and work that the Reviewer accepted the first time.
+  There is no score before five jobs in 90 days, and outages do not count against an employee.
+- **Plan builder**: customers can change a plan before they approve it by dragging steps, employees
+  and connections, with the mouse, a finger or the keyboard. The server checks every saved plan as
+  before, and it still needs approval. A plan that changed in another window is not overwritten.
+- Fixed: labels and messages of many forms were hardly readable in the light theme.
+- **Help** lets customers ask the operator and read the answers in the app. Emails only say that
+  there is news.
+- **Platform** shows platform administrators the use of the whole platform, failing AI providers,
+  unusual activity, requests for help, and the state of one account. It never shows what customers
+  wrote or stored, and never blocks anybody by itself.
+- The operator can publish a privacy policy and terms (`NEX_LEGAL_DIR`), with drafts in
+  `deploy/legal`. New customers accept them, and everybody is asked again after a change.
+- Fixed: the Local Agent in a release package lacked five of its files and could not start.
+- Fixed: in the light theme, the text of a green button could not be read under the mouse.
+- Customers can download all their data as a ZIP file under Account, without passwords and
+  keys.
+- Customers can delete their account for good. Everything they stored is erased and
+  overwritten, and only payment records stay, without name and address. Platform
+  administrators can do the same for a deactivated account.
+- Deleted content is overwritten in the database file from now on.
+- AI spending can be limited for each customer and month. Customers set their own limit
+  under AI Models, and the operator can set one for calls with the operator's keys
+  (`NEX_AI_MONTHLY_LIMIT_USD`, or for one customer under Account). Every AI call counts,
+  the billing contacts are warned at 80 percent, and work stops before a call would pass
+  the limit. Without a limit nothing changes.
+- Team members can share projects, employees and files with each other. Teammates can look,
+  download and make their own copy, and never change the original. Members can leave a team.
+- Customers can protect their account with two-step sign-in: a code from an authenticator
+  app, and recovery codes for a lost phone. The operator can turn it off for a customer.
+  This adds the package `segno`, which draws the QR code.
+- Customers get an email when their work is finished, has failed or waits for their
+  approval. They can turn these emails off under Account. This starts with the upgrade for
+  every confirmed address when a mail server is configured.
+- Added SQLite schema revisions 19 (recordings and rules), 20 (account deletion), 21
+  (AI spending), 22 (emails about work), 23 (two-step sign-in), 24 (team
+  sharing), 25 (accepted terms), 26 (requests for help) and
+  27 (ratings). They need the documented offline migration.
+- Fixed: the Workforce page redrew the chosen workflow every three seconds, which
+  threw away edits to the plan and emptied the list of recent events. Returning to
+  the page quickly could also show the workflow that was chosen before.
+- Fixed desktop control on real screens, found by new tests with a real X session
+  and the real Wayland portal: dragging, focusing a window and typing text never
+  worked on X11; a mouse action at the pointer's current place failed after four
+  seconds; window titles with accents or other scripts were garbled; small scroll
+  amounts did nothing; and no mouse or keyboard action worked on Wayland. Typing now
+  stops when the focus moves to another field.
 - Added SQLite schema revision 18 for these step lists. It needs the documented
   offline migration.
 - Fixed: reading a long page in Hindi or another script that needs several bytes

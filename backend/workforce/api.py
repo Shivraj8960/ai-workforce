@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from accounts import Input
 from database.tasks import Tasks
+from . import scores
 from .store import Workforce
 from .workflow_api import router as workflow_router
 
@@ -54,6 +55,10 @@ class Assignment(Input):
     assigned_to: Name | None = None
 
 
+class Rating(Input):
+    good: bool | None
+
+
 class Job(Assignment):
     title: Role
     description: str = Field(default="", max_length=16000)
@@ -70,7 +75,7 @@ class Job(Assignment):
         return self
 
 
-def router(repository, current_customer):
+def router(repository, current_customer, database):
     api = APIRouter()
     current = Depends(current_customer)
 
@@ -185,11 +190,22 @@ def router(repository, current_customer):
             """, (workforce.owner_id, task.id))
             return {"task": task, "arguments": args, "messages": [dict(r) for r in rows][::-1]}
 
+    @api.get("/workforce/scores")
+    def employee_scores(customer=current):
+        with repository(Workforce, customer) as workforce:
+            return scores.overview(workforce.conn, workforce.owner_id)
+
+    @api.post("/tasks/{task_id}/rating")
+    def rate(task_id: str, body: Rating, customer=current):
+        with repository(Workforce, customer, write=True) as workforce:
+            scores.rate(workforce.conn, workforce.owner_id, task_id, body.good)
+            return {"task_id": task_id, "good": body.good}
+
     @api.post("/tasks/{task_id}/{action}")
     def control(task_id: str, action: Literal["pause", "resume", "cancel"], customer=current):
         with repository(Workforce, customer, write=True) as workforce:
             workforce.control(task_id, action)
             return {"task": Tasks(workforce.conn, workforce.owner_id).get(task_id)}
 
-    api.include_router(workflow_router(repository, current_customer))
+    api.include_router(workflow_router(repository, current_customer, database))
     return api
