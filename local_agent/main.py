@@ -20,7 +20,51 @@ def _parser():
         action="store_true",
         help="Explicitly enable bounded, server-approved local actions for this process",
     )
+    sign_in_parser = subparsers.add_parser(
+        "sign-in", help="Sign in to a website yourself, so that approved jobs can use it")
+    sign_in_parser.add_argument("url", nargs="?", help="Address of the website or of its sign-in page")
+    sign_in_parser.add_argument(
+        "--site", help="Website to save, such as example.com, if it is not the one in the address")
+    other = sign_in_parser.add_mutually_exclusive_group()
+    other.add_argument("--list", action="store_true", help="Show the saved sign-ins")
+    other.add_argument("--remove", metavar="SITE", help="Delete a saved sign-in")
     return parser
+
+
+def _sign_in(args):
+    from datetime import datetime
+    from urllib.parse import urlsplit
+
+    from .sign_ins import KEPT_SECONDS, SignIns, sign_in, valid_site
+
+    store = SignIns.for_workspace(AgentConfig.from_environment().workspace_directory)
+    if args.remove:
+        print(f"Removed {args.remove}." if store.forget(args.remove) else f"Nothing is saved for {args.remove}.")
+        return
+    if args.list or not args.url:
+        saved = store.list()
+        for item in saved:
+            print(f"{item['site']}  until {datetime.fromtimestamp(item['expires_at']):%Y-%m-%d}")
+        if not saved:
+            print("No sign-in is saved on this computer.")
+        return
+    url = args.url if "://" in args.url else "https://" + args.url
+    parsed = urlsplit(url)
+    site = (args.site or (parsed.hostname or "").removeprefix("www.")).lower().rstrip(".")
+    if parsed.scheme != "https" or parsed.username or parsed.password or not valid_site(site):
+        raise ValueError("Use an address such as https://example.com/login")
+    print(f"A browser window opens. Sign in to {site} there, as you always do. NEX AI does not see what you type.\n"
+          "Leave the window open when you are signed in.")
+
+    async def done():
+        await asyncio.to_thread(input, "Then press Enter here to save the sign-in: ")
+
+    protected = asyncio.run(sign_in(store, url, site, done=done))
+    print(f"Saved the sign-in for {site} on this computer for {KEPT_SECONDS // 86400} days"
+          + (", encrypted with a key from your system keyring." if protected == "os_keyring"
+             else " in a private file. No system keyring was found, so the file is not encrypted.")
+          + "\nA job uses it only if you choose it there. You can delete it with: "
+          f"python -m local_agent sign-in --remove {site}")
 
 
 def main(argv=None):
@@ -45,6 +89,23 @@ def main(argv=None):
             f"Credential storage: {result['storage']}. "
             "No device credential was printed."
         )
+        return
+
+    if args.mode == "sign-in":
+        try:
+            _sign_in(args)
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("\nNothing was saved.") from None
+        except (ImportError, ValueError, RuntimeError, OSError) as exc:
+            raise SystemExit(f"Sign-in was not saved: {exc}") from None
+        except Exception as exc:
+            if not type(exc).__module__.startswith("playwright"):
+                raise
+            # Playwright errors can contain addresses and paths.
+            logging.debug("Browser error", exc_info=True)
+            raise SystemExit("Sign-in was not saved: the browser window could not be opened or the page did not "
+                             "load. A desktop session and Chromium are needed: python -m playwright install chromium"
+                             ) from None
         return
 
     if args.enable_execution:
