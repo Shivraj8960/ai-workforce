@@ -369,6 +369,20 @@ class AnthropicProviderTests(unittest.TestCase):
 
 
 class RemoteProviderErrorTests(unittest.TestCase):
+    def test_openai_requests_have_the_form_that_the_model_accepts(self):
+        for model, expected in (
+            ("", {"max_completion_tokens": 8000, "reasoning_effort": "low"}),
+            ("gpt-4o-2024-11-20", {"max_tokens": 3000, "temperature": 0}),
+        ):
+            settings = {"NEX_VISION_MODEL": model} if model else {}
+            with self.subTest(model=model), provider_server(
+                "openai", openai_answer('{"elements":[]}'), **settings
+            ) as requests:
+                analyze()
+            sent = requests[0][2]
+            names = ("max_tokens", "max_completion_tokens", "temperature", "reasoning_effort")
+            self.assertEqual({key: sent[key] for key in names if key in sent}, expected)
+
     def test_the_tokens_of_a_call_are_known_afterwards(self):
         screen = screenshot_bytes()
         for name, answer in (("openai", openai_answer('{"elements":[]}')), ("anthropic", claude_answer([]))):

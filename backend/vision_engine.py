@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from local_agent_protocol import VISION_PROVIDERS
+from providers import thinks
 
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ def _api_key(provider: str) -> str:
     return api_key
 
 
-_DEFAULT_MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-opus-5-6"}
+_DEFAULT_MODELS = {"openai": "gpt-6.1-terra", "anthropic": "claude-opus-5-6"}
 
 
 def vision_model(provider: str) -> str:
@@ -118,7 +119,7 @@ class OpenAIVisionProvider:
             options["base_url"] = base_url
         self.client = OpenAI(**options)
         self.model = vision_model("openai")
-        self.max_tokens = 3000
+        self.max_tokens = 8000 if thinks(self.model) else 3000
         self.used, self.refused = None, False
 
     def analyze(self, image_bytes: bytes, screen_width: int, screen_height: int):
@@ -136,10 +137,14 @@ class OpenAIVisionProvider:
 
     def _request(self, image_bytes: bytes, screen_width: int, screen_height: int):
         encoded = base64.b64encode(image_bytes).decode("ascii")
+        if thinks(self.model):
+            # These models refuse max_tokens and temperature.
+            limits = {"max_completion_tokens": self.max_tokens, "reasoning_effort": "low"}
+        else:
+            limits = {"max_tokens": self.max_tokens, "temperature": 0}
         return self.client.chat.completions.create(
             model=self.model,
-            temperature=0,
-            max_tokens=self.max_tokens,
+            **limits,
             response_format={"type": "json_object"},
             messages=[
                 {

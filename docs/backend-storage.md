@@ -277,7 +277,7 @@ not offer search and agents are told that they cannot search.
 
 Each task's token limit is its share of the approved workflow budget. File
 output is also capped by the model's configured `max_output_tokens` (4,096 when
-unknown). Set it in `NEX_AI_MODEL_METADATA` for models that should write longer
+unknown, 16,384 for models that think). Set it in `NEX_AI_MODEL_METADATA` for models that should write longer
 files.
 
 Reviews use JSON mode when a model has passed the structured-output evaluation,
@@ -304,17 +304,30 @@ overrides use `<PROVIDER>_MODEL`.
 
 | Provider | Credential setting | Default model |
 | --- | --- | --- |
-| OpenAI | `OPENAI_API_KEY` | `gpt-4o-mini` |
-| Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` |
-| Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` |
-| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
-| NVIDIA NIM | `NVIDIA_API_KEY` | `meta/llama-3.3-70b-instruct` |
-| OpenRouter | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6-luna` |
+| Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` |
+| Gemini | `GEMINI_API_KEY` | `gemini-3.8-flash` |
+| Groq | `GROQ_API_KEY` | `openai/gpt-oss-120b` |
+| NVIDIA NIM | `NVIDIA_API_KEY` | none, set `NIM_MODEL` (its catalog changes often) |
+| OpenRouter | `OPENROUTER_API_KEY` | `openai/gpt-6-luna` |
 | Mercury | `INCEPTION_API_KEY` | `mercury-2` |
 | DeepSeek | `DEEPSEEK_API_KEY` | none, set `DEEPSEEK_MODEL` |
 | Mistral | `MISTRAL_API_KEY` | none, set `MISTRAL_MODEL` |
 | `compatible`, any service with OpenAI's interface | `NEX_AI_OPENAI_COMPAT_API_KEY` | none, set `NEX_AI_OPENAI_COMPAT_MODEL` and `NEX_AI_OPENAI_COMPAT_BASE_URL` |
 | Ollama | None (local loopback only) | `llama3.2:3b` |
+
+Providers retire models. When one is gone, tasks say so, and the next configured
+fallback is used. Set `<PROVIDER>_MODEL` to change a model without an update.
+
+Many models think before they answer, and thinking is charged as output. NEX AI asks
+for little of it (`NEX_AI_THINKING_EFFORT`: `low`, `medium` or `high`) and allows up to
+4,096 output tokens more for these models, so that thinking does not cut answers short.
+OpenAI offers tools for its newest models only on another interface, so their
+tool-calling evaluation under AI Models can fail. Work of employees does not need it.
+
+When a provider asks to slow down, a task waits up to 65 seconds for each call, and that
+time does not count against the task. Rate limits of free plans can still be too small
+for several tasks at once.
 
 Provider credentials belong in the backend's secret manager/environment, never
 the browser or SQLite. External provider calls remain disabled unless an

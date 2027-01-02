@@ -308,3 +308,82 @@ def test_reports_how_many_attempts_may_have_been_charged(transport, monkeypatch)
             with monkeypatch.context() as broken:
                 broken.setattr(connection, name, fail)
                 assert attempts() == (outcome, charged)
+
+
+def answer(content="ok", **usage):
+    return 200, json.dumps({
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, **usage},
+    }).encode()
+
+
+CLAUDE_ANSWER = 200, b'{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}'
+
+
+@pytest.mark.parametrize("name,model,limit,effort", [
+    ("openai", "gpt-6-luna", "max_completion_tokens", "low"),
+    ("openai", "gpt-4o-2024-11-20", "max_completion_tokens", None),
+    ("gemini", "gemini-3.8-flash", "max_tokens", "low"),
+    ("gemini", "gemini-2.5-flash-lite", "max_tokens", None),
+    ("groq", "openai/gpt-oss-120b", "max_tokens", "low"),
+    ("openrouter", "openai/gpt-6-luna", "max_tokens", None),
+    ("anthropic", "claude-sonnet-5-6", "max_tokens", "low"),
+    ("anthropic", "claude-sonnet-4-5", "max_tokens", None),
+])
+def test_requests_have_the_form_that_current_models_accept(name, model, limit, effort, transport, monkeypatch):
+    calls, responses = transport
+    monkeypatch.setenv("NEX_AI_PROVIDER", name)
+    monkeypatch.setenv(name.upper() + "_MODEL", model)
+    responses.append(CLAUDE_ANSWER if name == "anthropic" else answer())
+    providers.generate("content", stream=False, token_limit=700)
+    payload = calls[0][4]
+    assert payload[limit] == 700
+    assert len({"max_tokens", "max_completion_tokens"} & set(payload)) == 1
+    assert payload.get("reasoning_effort", payload.get("output_config", {}).get("effort")) == effort
+    assert not {"temperature", "top_p", "thinking"} & set(payload)
+
+
+def test_openai_gets_tools_without_thinking_and_the_effort_can_be_raised(transport, monkeypatch):
+    calls, responses = transport
+    tools = [{"name": "lookup", "description": "x", "parameters": {"type": "object", "properties": {}}}]
+    monkeypatch.setenv("NEX_AI_THINKING_EFFORT", "high")
+    responses.extend([answer(), answer()])
+    providers.generate("content", stream=False, tools=tools)
+    providers.generate("content", stream=False)
+    assert [call[4]["reasoning_effort"] for call in calls] == ["none", "high"]
+    monkeypatch.setenv("NEX_AI_THINKING_EFFORT", "endless")
+    with pytest.raises(providers.ProviderError, match="configuration"):
+        providers.generate("content", stream=False)
+
+
+def test_thinking_outside_the_reported_output_is_counted(transport):
+    _, responses = transport
+    responses.append(answer(total_tokens=513))
+    assert providers.generate("content", stream=False)["output_tokens"] == 503
+    responses.append(answer(total_tokens=13))
+    assert providers.generate("content", stream=False)["output_tokens"] == 3
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_retired_model_does_not_keep_the_fallback_from_answering(status, transport, monkeypatch):
+    _, responses = transport
+    monkeypatch.setenv("NEX_AI_FALLBACKS", "anthropic")
+    seen = []
+    responses.extend([(status, b"{}"), CLAUDE_ANSWER])
+    assert providers.generate("content", stream=False, observe=seen.append)["provider"] == "anthropic"
+    assert seen[0]["outcome"] == "model_unavailable" and "uncertain_attempts" not in seen[0]
+
+
+def test_rate_limits_do_not_close_a_provider(transport):
+    calls, responses = transport
+    responses.extend([(429, b"{}")] * 4 + [answer("done")])
+    for _ in range(4):
+        with pytest.raises(providers.ProviderError, match="rate_limited"):
+            providers.generate("content", stream=False)
+    assert providers.generate("content", stream=False)["result"] == "done"
+
+
+def test_no_default_model_is_known_to_be_retired():
+    retired = {"gpt-4o-mini", "openai/gpt-4o-mini", "gemini-2.5-flash", "llama-3.3-70b-versatile",
+               "meta/llama-3.3-70b-instruct", "claude-sonnet-4-6"}
+    assert not retired & {spec.model for spec in providers.ENDPOINTS.values()}

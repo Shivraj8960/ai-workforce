@@ -134,7 +134,7 @@ control:
 | `NEX_DESKTOP_CAPTURE_DIR` | unset | Restricted directory used for short-lived local captures. |
 | `NEX_VISION_PROVIDER` | `mock` | `mock`, `openai` or `anthropic`; server configuration controls selection. |
 | `NEX_VISION_API_KEY` | unset | Backend-only credential for the chosen vision provider. |
-| `NEX_VISION_MODEL` | `gpt-4o-mini` or `claude-opus-5-6` | Vision model name; the default depends on the provider. Change it together with the provider. |
+| `NEX_VISION_MODEL` | `gpt-6.1-terra` or `claude-opus-5-6` | Vision model name; the default depends on the provider. Change it together with the provider. |
 | `NEX_VISION_BASE_URL` | provider default | Optional endpoint that is compatible with the chosen provider. |
 | `NEX_COMPUTER_AGENT_PLANNING_ENABLED` | disabled | Explicitly enables the Computer Agent to use structured observations to draft one grounded proposal. |
 | `NEX_BROWSER_AUTOMATION_ENABLED` | disabled | Must be `true` to expose browser execution. |

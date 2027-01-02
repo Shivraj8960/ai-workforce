@@ -422,6 +422,12 @@ FAILURES = {
         "The AI model reached its output limit before it finished. Use a model with a larger "
         "output limit, or split the work into smaller files."
     ),
+    "rate_limited": (
+        "The AI provider's usage limit is reached. Try again later, or raise the limit at the provider."
+    ),
+    "model_unavailable": (
+        "The AI provider does not offer this model any more. Choose another one under AI Models."
+    ),
     "manual_model_required": "Manual model mode is on, but no model is selected under AI Models.",
 }
 

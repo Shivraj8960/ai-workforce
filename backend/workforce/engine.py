@@ -32,6 +32,7 @@ log = logging.getLogger("nex.work")
 
 MAX_CORRECTIONS = 2
 FILE_OUTPUT_TOKENS = 8192
+BUSY_WAITS = (20, 45)  # Seconds to wait when the AI provider asks to slow down.
 LONG_TASK_FACTOR = 5  # Drafting, tools, review and corrections are separate calls.
 TEST_OUTPUT_CHARS = 4000
 REVIEW_EVIDENCE_CHARS = 6000
@@ -176,7 +177,8 @@ class Execution:
         tool = self.task.tool
         retries = 0 if tool else agent["retries"]
         deadline = min(self.deadline, time.monotonic() + agent["timeout_seconds"])
-        for attempt in range(retries + 1):
+        attempt, busy = 0, iter(() if tool else BUSY_WAITS)
+        while True:
             self.attempts += 1
             token_limit, budget_error, reservation = self.resource_allowance(
                 agent, description, context, tool, review=review
@@ -255,12 +257,31 @@ class Execution:
                 if review:
                     repo.conn.execute("UPDATE agents SET last_state=? WHERE owner_id=? AND name='Reviewer'",
                                       (result["status"], self.owner))
-            if (result["status"] == "completed" or not result.get("retryable") or attempt == retries
-                    or time.monotonic() >= deadline):
+            if result["status"] == "completed":
+                return result
+            if outcome.get("failure_type") == "rate_limited":
+                seconds = next(busy, None)
+                if seconds is None:
+                    return result
+                # Waiting is not work, so it does not use up the time for the task.
+                deadline += seconds
+                self.deadline += seconds
+                self.pause(seconds)
+                continue
+            if not result.get("retryable") or attempt == retries or time.monotonic() >= deadline:
                 return result
             self.update("Retrying", 15, ("Manager", agent["name"], "retry", f"Retry {attempt+1}"))
             context += "\nPrevious provider call failed. Retry the same request."
             time.sleep(min(0.1 * (2**attempt), max(0, deadline-time.monotonic())))
+            attempt += 1
+
+    def pause(self, seconds):
+        """Keep the task while the AI provider has no room. Stopping it still works."""
+        until = time.monotonic() + seconds
+        self.update("Waiting for the AI provider", 25)
+        while (left := until - time.monotonic()) > 0:
+            self.heartbeat()
+            time.sleep(min(2, left))
 
     def resource_allowance(self, agent, description, context, tool, *, review=False):
         """Reserve a conservative input envelope and hard-cap provider output."""
@@ -270,7 +291,7 @@ class Execution:
             len(description) + len(context) + len(agent["instructions"]) + 2000
         ) // 4)
         from model_gateway import (
-            PROVIDER_RETRY_BUDGET, ModelRoutingError, select as select_model,
+            PROVIDER_RETRY_BUDGET, ModelRoutingError, select as select_model, thinking_room,
         )
 
         with self.db.read() as conn:
@@ -312,6 +333,7 @@ class Execution:
                     "No model with configured prices and capabilities can honor the execution budget."
                     if budgeted else FAILURES.get(code, "No AI model can run this task.")
                 ), None
+        room = thinking_room(self.db, self.owner, model_selection)
         with self.db.transaction() as conn:
             row = conn.execute("""
                 SELECT t.token_budget,t.tokens_used,t.cost_budget_micros task_cost_budget,
@@ -338,7 +360,7 @@ class Execution:
                 )
             if available <= input_reserve:
                 return 0, "Execution token budget exhausted.", None
-            output_limit = min(FILE_OUTPUT_TOKENS if self.specs and not review else 2048,
+            output_limit = min((FILE_OUTPUT_TOKENS if self.specs and not review else 2048) + room,
                                available - input_reserve)
             if self.specs and self.work.reviewer and not review:
                 # The reviewer must still be able to read the whole draft.

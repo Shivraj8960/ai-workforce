@@ -395,7 +395,8 @@ def router(database, current_customer, repository):
         )}
         try:
             with spending.metered(
-                    database(), owner, "Model evaluation", rates, 400, 128) as meter:
+                    database(), owner, "Model evaluation", rates, 400,
+                    128 + (providers.THINKING_TOKENS if providers.thinks(body.model) else 0)) as meter:
                 result = providers.generate(
                     case["prompt"],
                     provider=body.provider, candidates=[body.provider], model=body.model,

@@ -219,7 +219,9 @@ def test_a_failed_call_counts_only_if_it_may_have_been_charged(paid, error, char
     paid.service.answers = [error, error]
     with pytest.raises(ModelRoutingError):
         ask(token_limit=100)
-    assert rows() == [("Writer", charged * (1000 + 100 * 10), charged * (1000 + 100 * 10), 1)]
+    # The default model thinks first, and that may have been charged as well.
+    cost = charged * (1000 + (100 + providers.THINKING_TOKENS) * 10)
+    assert rows() == [("Writer", cost, cost, 1)]
 
 
 def test_an_unreachable_service_is_not_counted(paid):

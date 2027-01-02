@@ -34,7 +34,7 @@ MESSAGES = {
 # Outcomes for which no provider charges: the request was refused, or never sent.
 _FREE = frozenset({
     "authentication", "rate_limited", "temporary", "request_rejected", "configuration", "circuit_open",
-    "invalid_request", "input_limit", "unsent", "no_eligible_model", "manual_model_required",
+    "model_unavailable", "invalid_request", "input_limit", "unsent", "no_eligible_model", "manual_model_required",
     "agent_unavailable", "unsupported_capability", "external_context_not_authorized",
     *MESSAGES,
 })

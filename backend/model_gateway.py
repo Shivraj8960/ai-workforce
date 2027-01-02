@@ -35,6 +35,7 @@ PROVIDER_LABELS = {
 _CONFIG_VERSION = "nex-model-gateway-v1"
 PROVIDER_RETRY_BUDGET = 1
 DEFAULT_OUTPUT_TOKENS = 4096  # For models whose real limit is not recorded.
+DEFAULT_THINKING_OUTPUT_TOKENS = 16384  # The same for models that think. All of them allow more.
 
 
 class ModelRoutingError(Exception):
@@ -181,7 +182,7 @@ def record_provider_health(conn, owner, provider, outcome):
     if outcome == "completed":
         failures, open_until = 0, 0
     elif outcome in {
-        "rate_limited", "temporary", "timeout", "network",
+        "temporary", "timeout", "network",
         "authentication", "provider_error",
     }:
         row = conn.execute("""
@@ -529,12 +530,36 @@ def unpriced(conn, owner):
     return names
 
 
+def thinking_room(db, owner, selection=None):
+    """Output tokens to allow on top of the answer, when a model that may be used thinks first."""
+    if selection is not None:
+        models = selection.model_by_provider.values()
+    else:
+        with db.read() as conn:
+            models = [
+                item["model"] for item in registry_for_connection(conn, owner)["models"]
+                if item["configuration_status"] == "configured" and item["enabled_by_policy"]
+                and item["availability"] != "unavailable"
+            ]
+    return providers.THINKING_TOKENS if any(map(providers.thinks, models)) else 0
+
+
+def _server_thinking_room():
+    for name in providers.allowed():
+        try:
+            if providers.thinks(providers.model_for(name)):
+                return providers.THINKING_TOKENS
+        except providers.ProviderError:
+            continue
+    return 0
+
+
 def ask(db, owner, kind, prompt, **options):
     """One request with the operator's default models, outside of any task."""
     observe = options.pop("observe", None)
     with spending.metered(
             db, owner, kind, server_rates(), max(1, (len(prompt) + 3) // 4),
-            options.pop("token_limit", 2048)) as meter:
+            options.pop("token_limit", 2048) + _server_thinking_room()) as meter:
         def record(info):
             meter.observe(info)
             if observe:
@@ -734,7 +759,9 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         },
         max_output_tokens=min(
             32768, chosen["metadata"].get("max_output_tokens")
-            if type(chosen["metadata"].get("max_output_tokens")) is int else DEFAULT_OUTPUT_TOKENS,
+            if type(chosen["metadata"].get("max_output_tokens")) is int
+            else DEFAULT_THINKING_OUTPUT_TOKENS if providers.thinks(chosen["model"])
+            else DEFAULT_OUTPUT_TOKENS,
         ),
         input_price_micros_per_million=chosen["metadata"].get(
             "input_price_micros_per_million"
@@ -841,6 +868,8 @@ def generate(db, owner, agent, prompt, *, external_context_allowed, task_id=None
     elif (not isinstance(selection, Selection)
           or (not external_context_allowed and selection.execution_mode != "local_only")):
         raise ModelRoutingError("configuration")
+    if not held:
+        token_limit += thinking_room(db, owner, selection)
     token_limit = min(token_limit, selection.max_output_tokens)
     request_for_cache = {
         "prompt": prompt,

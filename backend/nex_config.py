@@ -174,6 +174,8 @@ def _validate_ai_provider(env, mode):
         model = env.get(model_name, endpoint.model).strip()
         if not re.fullmatch(r"[\w./:-]{1,160}", model, re.ASCII):
             raise ConfigurationError(f"{model_name} must be configured")
+    if env.get("NEX_AI_THINKING_EFFORT", "").strip().lower() not in {"", "low", "medium", "high"}:
+        raise ConfigurationError("NEX_AI_THINKING_EFFORT must be low, medium or high")
 
 
 def _validate_search(env):

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New default AI models: several old ones are or soon will be switched off by their providers
+  (OpenAI's `gpt-4o-mini` on January 14, 2027). NVIDIA has no default any more; set `NIM_MODEL`.
+- Fixed: every current OpenAI model refused our requests, for tasks and for screenshots.
+- Models that think first get room for it, so that answers are not cut off.
+  `NEX_AI_THINKING_EFFORT` sets how much they think.
+- Tasks wait and go on when an AI provider asks to slow down, instead of failing. A retired
+  model is named as the reason, and no longer keeps the fallback from being used.
 - Security: a browser window that leaves the websites of a plan is closed, and the page
   is checked again before an approved list of steps goes on in an open window.
 - Security: the approval view says when a step names a button or field by a hidden
