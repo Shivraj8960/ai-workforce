@@ -247,8 +247,13 @@ class WindowsDesktopTests(unittest.TestCase):
                 ({"delta_x": 240, "delta_y": 0}, True, 120, 2)):
             self.program.events.clear()
             self.do("scroll", **parameters)
-            wait(lambda: len(self.program.of("wheel")) >= count, "The wheel did not turn")
-            self.assertEqual([(e["sideways"], e["amount"]) for e in self.program.of("wheel")], [(sideways, amount)] * count)
+            # Windows may join turns that follow each other quickly, so only their sum is certain.
+            deadline, turned = time.monotonic() + 8, 0
+            while turned != amount * count and time.monotonic() < deadline:
+                time.sleep(0.05)
+                turned = sum(event["amount"] for event in self.program.of("wheel"))
+            self.assertEqual(turned, amount * count, self.program.events)
+            self.assertEqual({event["sideways"] for event in self.program.of("wheel")}, {sideways})
 
     def test_places_outside_the_screen_are_refused(self):
         size = self.runtime.capabilities(execution_enabled=True)["desktop_dimensions"]
