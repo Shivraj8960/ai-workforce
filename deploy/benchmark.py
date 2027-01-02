@@ -4,6 +4,7 @@ import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
 import json
 import math
@@ -40,7 +41,7 @@ def request(conn, path, email, token):
         body = json.loads(data)
         if path == "/auth/me" and body.get("email") != email:
             return "owner mismatch"
-        if path == "/agents" and len(body["agents"]) != 6:
+        if path == "/agents" and len(body["agents"]) != 11:
             return "missing agents"
         if path == "/files" and body["files"] != []:
             return "unexpected files"
@@ -57,7 +58,9 @@ def request(conn, path, email, token):
 def register(port, count):
     users = []
     for index in range(count):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        # Like customers in different places: each address may register only a few times.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10,
+                                          source_address=(f"127.0.1.{index + 1}", 0))
         try:
             email = f"bench-{index}@test.invalid"
             conn.request("POST", "/auth/register", json.dumps({
@@ -121,7 +124,9 @@ def measure(pid, port, users, rounds):
     }
 
 
-def run(home, rounds):
+@contextmanager
+def server(home, settings=()):
+    """A backend of its own in this folder: the process and its port."""
     # Never accept a target URL, a database path, or inherited credentials.
     env = {
         "HOME": home, "TMPDIR": home, "PATH": os.defpath, "LANG": "C.UTF-8",
@@ -135,6 +140,7 @@ def run(home, rounds):
         "NEX_SMTP_HOST": "smtp.test.invalid", "NEX_SMTP_FROM": "nex@test.invalid",
         "NEX_ALLOW_PUBLIC_REGISTRATION": "true", "NEX_REQUIRE_EMAIL_VERIFICATION": "false",
         "NEX_BILLING_PROVIDER": "disabled", "NEX_BILLING_LIVE_ENABLED": "false",
+        **dict(settings),
     }
     with socket.socket() as listener:
         # Uvicorn's --fd path wraps even TCP sockets as AF_UNIX, so asyncio
@@ -161,8 +167,7 @@ def run(home, rounds):
                 time.sleep(0.05)
         else:
             raise RuntimeError("Startup timed out")
-        users = register(port, 8)
-        return [measure(proc.pid, port, users[:size], rounds) for size in (1, 4, 8)]
+        yield proc, port
     finally:
         proc.terminate()
         try:
@@ -170,6 +175,12 @@ def run(home, rounds):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+def run(home, rounds):
+    with server(home) as (proc, port):
+        users = register(port, 8)
+        return [measure(proc.pid, port, users[:size], rounds) for size in (1, 4, 8)]
 
 
 if __name__ == "__main__":
