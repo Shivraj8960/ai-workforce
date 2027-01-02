@@ -33,6 +33,52 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/package/
 
+  real-desktop:
+    # The system's own Python, because the desktop bindings exist only there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install a small desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 \
+            imagemagick openbox python3-dbus-next python3-gi python3-pil wmctrl \
+            x11-utils xdg-desktop-portal xdotool xvfb
+      - name: Desktop control on real X11 and through the real Wayland portal
+        env:
+          NEX_REQUIRE_REAL_DESKTOP: "1"
+        run: >-
+          /usr/bin/python3 -m unittest -v
+          local_agent.tests.test_real_desktop local_agent.tests.test_real_portal
+
+  windows-and-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the Local Agent
+        run: |
+          python -m pip install -r local_agent/requirements.txt pytest==9.1.1
+          python -m pip check
+          python -m playwright install chromium
+      - name: Local Agent tests, with a real browser and on Windows a real desktop
+        env:
+          NEX_REQUIRE_REAL_DESKTOP: "1"
+        run: python -m pytest -q -rs local_agent/tests
+
   regression-tests:
     # The 24.04 image restricts user namespaces for Playwright's downloaded
     # headless shell. Keep Chromium sandboxed on a compatible hosted VM.

@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from database.repositories import Conflict, History, NotFound
 from database.tasks import Tasks
+import work_updates
 from . import automations
 from .engine import Execution
 from .store import Workforce
@@ -107,6 +108,7 @@ def claim_next(db, max_concurrent_workflows=None):
             Workflows(conn, workflow["owner_id"]).event(
                 workflow["id"], "workflow.deadline", {"status": "failed"}
             )
+            work_updates.add(conn, workflow["owner_id"], "workflow", workflow["id"])
 
         row = conn.execute("""
             SELECT q.owner_id,q.workflow_id,q.task_id
@@ -200,11 +202,20 @@ class WorkflowWorker:
     def _index_memory(self, job):
         process_memory_job(self.db_factory, job)
 
+    def _send_updates(self):
+        try:
+            work_updates.deliver(self.db_factory())
+        except Exception:
+            log.exception("Emails about work could not be sent")
+
     def _run(self):
         futures = set()
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
         prefer_knowledge = False
         last_expiry_sweep = last_automation_tick = 0
+        # A slow mail server must not hold up the work, so emails have their own thread.
+        mail = ThreadPoolExecutor(max_workers=1, thread_name_prefix="work-updates")
+        sending = None
         try:
             while not self.stop_event.is_set():
                 futures = {future for future in futures if not future.done()}
@@ -220,6 +231,8 @@ class WorkflowWorker:
                     except Exception:
                         log.exception("Automations could not be checked")
                     last_automation_tick = time.monotonic()
+                    if sending is None or sending.done():
+                        sending = mail.submit(self._send_updates)
                 dispatched = False
                 while len(futures) < self.concurrency and not self.stop_event.is_set():
                     knowledge_job = None
@@ -265,3 +278,4 @@ class WorkflowWorker:
                     self.stop_event.wait(0.2)
         finally:
             executor.shutdown(wait=False, cancel_futures=False)
+            mail.shutdown(wait=False, cancel_futures=True)

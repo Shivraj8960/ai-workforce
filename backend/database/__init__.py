@@ -36,6 +36,8 @@ class Database:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA synchronous = FULL")
+            # Overwrite deleted customer data instead of only marking its place as free.
+            conn.execute("PRAGMA secure_delete = ON")
             return conn
         except BaseException:
             conn.close()

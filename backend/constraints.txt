@@ -10,6 +10,7 @@ PyJWT==2.15.1
 dbus-next==0.2.3
 websockets==17.4
 pypdf==7.4.2
+segno==1.6.6
 cryptography==50.0.2
 pytest==9.1.1
 aiosmtpd==1.4.6
@@ -17,4 +18,5 @@ playwright==1.65.2
 httpx2==2.13.0
 Pillow==13.0.0
 openai==3.72.0
+anthropic==2.25.0
 markdown-it-py==4.4.0

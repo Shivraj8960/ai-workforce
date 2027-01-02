@@ -15,6 +15,9 @@ REVISIONS = (
     "013_html_deliverables.sql", "014_more_employees.sql",
     "015_larger_files.sql", "016_app_connections.sql",
     "017_automations.sql", "018_computer_proposals.sql",
+    "019_recordings_and_rules.sql", "020_account_deletion.sql",
+    "021_ai_spending.sql", "022_work_updates.sql",
+    "023_two_step_sign_in.sql",
 )
 VERSION = len(REVISIONS)
 SECURITY_VERSION = 2
@@ -61,7 +64,19 @@ OWNED_TABLES = {
     16: ("app_connections", "app_tools", "app_sign_ins", "app_actions"),
     17: ("automations", "automation_runs"),
     18: ("computer_proposals",),
+    19: ("computer_recordings", "computer_rules"),
+    20: (),
+    21: ("ai_spending_limits", "ai_spending"),
+    22: ("email_settings", "email_updates"),
+    23: ("two_step_sign_in", "two_step_recovery_codes"),
 }
+# Accounting records outlive a deleted account, without its name or address. The ledgers cannot
+# be changed or shortened by anyone, and payment providers may still report a late refund.
+ACCOUNTING_TABLES = frozenset({
+    "billing_subscriptions", "billing_checkout_sessions", "billing_invoices", "billing_refunds",
+    "billing_credit_journals", "billing_credit_entries", "billing_provider_operation_events",
+    "billing_reconciliation_runs",
+})
 
 
 def verify_integrity(conn):
@@ -108,4 +123,14 @@ def install(conn, *, standalone=False, current=0):
                 END
             """)
         conn.execute(f"PRAGMA user_version = {version}")
+    if "deleted_at" in {row[1] for row in conn.execute("PRAGMA table_info(customers)")}:
+        # Work that was still running when its account was deleted ends here, without an error.
+        for table in sorted({name for version, names in OWNED_TABLES.items() if version <= len(revisions)
+                             for name in names} - ACCOUNTING_TABLES):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS {table}_closed BEFORE INSERT ON {table}
+                WHEN EXISTS(SELECT 1 FROM customers WHERE id=NEW.owner_id AND deleted_at IS NOT NULL) BEGIN
+                    SELECT RAISE(IGNORE);
+                END
+            """)
     conn.execute(f"PRAGMA application_id = {SECURITY_ID if standalone else APP_ID}")

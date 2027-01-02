@@ -170,5 +170,5 @@ def password_accepted(conn, reservation):
     # Release only this successful password check. Concurrent guesses and the
     # per-IP request budget still count, including after process restarts.
     conn.execute("""
-        DELETE FROM rate_limit_events WHERE id=? AND scope IN ('auth:login:account','auth:reauth:account')
+        DELETE FROM rate_limit_events WHERE id=? AND scope IN ('auth:login:account','auth:reauth:account','auth:code:account')
     """, (reservation,))
