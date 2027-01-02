@@ -256,7 +256,8 @@ def refresh(db, owner, connection_id, *, signed_in=False):
         if row["auth"] == "token":
             raise SignInNeeded("The app did not accept the access token.") from None
         address, state, grant = app_sign_in.begin(
-            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]))
+            secret["url"], exc.challenge, row["scope"], known_apps.usual_scopes(secret["url"]),
+            known_apps.issuer(secret["url"]))
         with db.transaction() as conn:
             Connections(conn, owner).remember_sign_in(connection_id, state, grant)
         return address

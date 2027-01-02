@@ -62,7 +62,7 @@ downloads, and website or browser security bypasses are explicitly unsupported.
 | Screenshot | ImageMagick capture, reduced in memory to a 28 KiB JPEG limit. | Interactive XDG Screenshot portal; reduced in memory to the same transfer limit. |
 | Pointer, click, double-click, drag, scroll | `xdotool`, bounded to the reported X11 root dimensions. | XDG RemoteDesktop/ScreenCast portal, with a fresh desktop consent prompt for each command and a user-selected monitor. |
 | Keyboard shortcuts | Fixed allowlist; keys are released even after an error. | Fixed allowlist through the RemoteDesktop portal; keys are released even after an error. Clipboard copy/paste shortcuts are not allowed. |
-| Text typing | Available only when AT-SPI confirms a focused editable, non-protected control. Credential-like text is rejected. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
+| Text typing | Available only when AT-SPI confirms one focused editable field in the active window that is not a password field. Credential-like text is rejected. Typing stops when the focus moves. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
 | Active window / window list | `xprop`/`wmctrl`; list results omit titles. | Not exposed: XDG Desktop Portals do not provide supported active-window enumeration. |
 | Focus, minimize, maximize, resize | `wmctrl` action followed by X11 state/geometry verification. | Not exposed; no compositor-private or XWayland fallback. |
 | Coordinates and scaling | Reports root-window dimensions and the screenshot-to-coordinate ratio; compositor display scaling itself is not guessed. | Reports the selected monitor's logical dimensions after portal consent; physical display scale is not guessed. |
@@ -316,13 +316,52 @@ steps before approving them.
 The device needs the permissions `browser.navigate` (with the websites) and
 `browser.read`, plus `browser.interact` and `browser.submit` for the other steps.
 
+### Saved sign-ins
+
+Windows are signed out unless the customer chooses a sign-in that they saved on that
+computer with `python -m local_agent sign-in` (see `local_agent/README.md`). The
+server knows only the website and the expiry date. The approved plan names the
+sign-in, the system adds it to each matching step that opens a page, and the agent
+cannot ask for another one. What the pages show then comes from the customer's own
+account and reaches their AI provider.
+
+Pages may load data, but may send data (POST) only through a form that the customer
+approved. Websites that load their content with POST requests in the background
+therefore stay partly empty.
+
+### Recordings
+
+`POST /computer/recordings` keeps the steps of a finished task that really worked, in
+their order, with the websites and sign-ins of the job. Typed texts are part of it.
+For a new objective the customer picks a recording and may change addresses and
+texts. Its steps become the first list of the new task, without a call to the AI
+provider, and wait for approval like any other list. If a page looks different, the
+run stops and the agent goes on from there with a new list.
+
+### Approval rules
+
+With an approval the customer may choose not to be asked again for 30 days:
+
+- **exact**: this exact list, if it begins by opening a page.
+- **looking**: lists that only open, read and scroll pages, without a saved sign-in
+  and without a question mark in an address, because such an address can carry data.
+
+A rule holds for one computer and for the websites of the job where it was made, or
+fewer. A list that sends a form is never covered. Nothing is approved by a rule while
+the computer is not connected or the emergency stop is active. Every use is recorded
+in the audit log and shown in the workflow. Rules cannot be changed, only deleted,
+under Approvals or with `DELETE /computer/rules/{rule_id}`.
+
 ## Tests and limitations
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
 approval, migration, Local Agent, and existing ownership regression tests.
-The Phase 4 adapter tests use synthetic responses. Separate mandatory
-integration tests launch real, sandboxed Chromium. No desktop session or
-live vision provider is required.
+The Phase 4 adapter tests use synthetic responses. `test_real_desktop.py` adds every
+X11 action in a real X session and `test_real_portal.py` every Wayland action through
+the real portal service with a stand-in compositor. Separate mandatory
+integration tests launch real, sandboxed Chromium. The real desktop tests start
+their own virtual screen and have a CI job of their own. No live vision provider
+is required.
 
 The initial vision provider is a structured detector interface with a mock
 default and one OpenAI-compatible provider. It does not guarantee accessibility
@@ -331,8 +370,8 @@ reviewed. Remote-provider redaction boxes are explicit rather than automatic. Th
 Computer Agent can draft one action at a time from structured observations
 when explicitly enabled. Work with several steps exists only for browsers, as
 described in "Browser steps inside a workflow"; desktop actions stay single.
-CAPTCHA/MFA support, persistent browser
-sessions, Firefox/WebKit, multi-worker command routing, and unrestricted
+CAPTCHA/MFA support, attaching to
+the customer's own browser profile, Firefox/WebKit, multi-worker command routing, and unrestricted
 network access are not supported.
 
 Troubleshoot without enabling broader permissions:
