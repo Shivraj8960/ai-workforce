@@ -79,8 +79,8 @@ def recover(env, snapshot_id, destination, expected=None):
             verify_integrity(conn)
 
 
-def publish(env, source, directory, keep):
-    snapshot = create_backup(source, directory)
+def publish(env, source, directory, keep, keep_local=0):
+    snapshot = create_backup(source, directory, keep=keep_local)
     checksum = Path(str(snapshot) + ".sha256")
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         work = Path(tmp)
@@ -108,6 +108,7 @@ def main():
     backup = commands.add_parser("backup")
     backup.add_argument("--source", type=Path, required=True)
     backup.add_argument("--directory", type=Path, required=True)
+    backup.add_argument("--keep", type=int, default=0, help="Local snapshots to keep, 0 for all")
     recovery = commands.add_parser("recover")
     recovery.add_argument("snapshot_id")
     recovery.add_argument("destination", type=Path)
@@ -118,7 +119,7 @@ def main():
         if args.operation == "init":
             restic(env, "init")
         elif args.operation == "backup":
-            snapshot_id = publish(env, args.source, args.directory, keep)
+            snapshot_id = publish(env, args.source, args.directory, keep, args.keep)
             print(f"Encrypted snapshot verified by restore: {snapshot_id}")
         else:
             if args.destination.parent.stat().st_mode & 0o077:

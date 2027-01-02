@@ -39,7 +39,8 @@ def browser_origin(inbox, monkeypatch):
         if scope["type"] == "http" and scope["path"] in {
             "/", "/session.js", "/account.js", "/app.js", "/app.css", "/workforce.js", "/workforce.css",
             "/knowledge.js", "/knowledge.css", "/computer.js", "/computer.css",
-            "/models.js", "/connections.js", "/automations.js", "/steps.js", "/connected.html", "/connected.js", "/billing.js", "/pricing.html", "/pricing.js",
+            "/models.js", "/connections.js", "/automations.js", "/steps.js", "/connected.html", "/connected.js", "/billing.js", "/team.js", "/first-task.js", "/pricing.html", "/pricing.js",
+            "/legal.js", "/support.js", "/platform.js", "/builder.js", "/scores.js", "/privacy.html", "/terms.html",
         }:
             return await frontend(scope, receive, send)
         await main.app(scope, receive, send)
@@ -53,7 +54,7 @@ def browser_origin(inbox, monkeypatch):
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
         monkeypatch.setenv("NEX_PUBLIC_ORIGIN", origin)
-        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="none"))
+        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="websockets-sansio"))
         worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
         try:
@@ -552,6 +553,8 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
         if options["review"]:
             return {"status": "completed", "provider": "synthetic",
                     "result": '{"verdict":"accept","feedback":"Ready for delivery"}'}
+        if "must fail" in title:
+            return {"status": "failed", "result": "The provider has <b>no room</b> left."}
         return {"status": "completed", "provider": "synthetic",
                 "result": f"Reviewed deliverable for {title}\nNEXT AGENT CONTEXT\nEvidence-backed handoff"}
 
@@ -602,6 +605,17 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             card.get_by_text("View handoffs and history").click()
             expect(page.locator("#wfActivity")).to_contain_text("feedback")
             expect(page.locator("#wfActivity")).to_contain_text("Ready for delivery")
+            expect(card.locator(".wf-problem")).to_have_count(0)
+
+            task.locator("[name=title]").fill("This job must fail")
+            task.locator("[name=review]").uncheck()
+            task.locator("#wfCreateTask").click()
+            broken = page.locator(".wf-task").filter(has_text="This job must fail")
+            expect(broken).to_contain_text("assigned")
+            page.locator("#wfRun").click()
+            expect(broken.locator(".wf-problem")).to_have_text(
+                "Why it failed: The provider has <b>no room</b> left.")
+            expect(broken).to_contain_text("Stopped")
 
             task.locator("[name=title]").fill("Pause and cancel browser task")
             task.locator("[name=assigned_to]").select_option("Designer")

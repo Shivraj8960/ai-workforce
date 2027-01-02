@@ -244,7 +244,17 @@ def _default_grants(objective, agent, roster):
             or f" {connections.grant(name).replace('-', ' ')} " in words][:11]
 
 
-def build_plan(objective, analysis, agent_names, roster=None):
+# What the planner adds to the customer's words. It says nothing about the topic.
+TASK_FOCUS = "\n\nTask focus: "
+
+
+def topic(title, description):
+    """The customer's own words. The planner's are the same in every plan and would find anything."""
+    objective, planned, _ = description.partition(TASK_FOCUS)
+    return objective if planned else f"{title}\n{objective}"
+
+
+def build_plan(objective, analysis, agent_names, roster=None, token_budget=50000):
     """Build a conservative, editable DAG; AI output is never directly trusted."""
     by_specialty = {}
     for name in agent_names:
@@ -284,6 +294,8 @@ def build_plan(objective, analysis, agent_names, roster=None):
     if len(specs) > MAX_TASKS:
         raise HTTPException(422, "Objective exceeds the workflow task limit")
 
+    converted = " The server itself makes PDF and ZIP files from written text, so nobody needs tools for that." * bool(
+        {"pdf", "zip"}.intersection(formats))
     tasks = []
     for index, (key, title, specialty, dependencies, files) in enumerate(specs):
         agent = by_specialty.get(specialty) or by_specialty.get("writer") or next(iter(agent_names), None)
@@ -302,7 +314,8 @@ def build_plan(objective, analysis, agent_names, roster=None):
         tasks.append({
             "key": key,
             "title": title,
-            "description": f"{objective}\n\nTask focus: {title}. Do not claim actions or evidence not actually completed.",
+            "description": f"{objective}{TASK_FOCUS}{title}. Do not claim actions or evidence not actually completed."
+                           + ("" if files else converted),
             "assigned_to": agent,
             "dependencies": dependencies,
             "priority": "high" if index == 0 else "medium",
@@ -319,6 +332,12 @@ def build_plan(objective, analysis, agent_names, roster=None):
             "estimated_seconds": max(30, analysis["estimated_seconds"] // len(specs)),
             "retry_limit": 1,
         })
+    # A file is drafted, reviewed and possibly corrected twice. The other tasks are one answer.
+    weighted = [task["estimated_tokens"] * (3 if task["deliverables"] else 1) for task in tasks]
+    fits = sum(weighted) <= token_budget
+    if fits:
+        for task, estimate in zip(tasks, weighted):
+            task["estimated_tokens"] = min(200000, estimate)
     return Plan(
         objective=objective,
         requirements=analysis["requirements"],
@@ -335,7 +354,7 @@ def build_plan(objective, analysis, agent_names, roster=None):
         completion_criteria=["All required tasks completed.", "Reviewer accepts the final deliverable."],
         estimated_tokens=max(
             analysis["estimated_tokens"],
-            sum(task["estimated_tokens"] for task in tasks) if any(
+            sum(task["estimated_tokens"] for task in tasks) if fits or any(
                 task["allowed_tools"] for task in tasks) else 0,
         ),
         estimated_seconds=analysis["estimated_seconds"],
@@ -343,11 +362,11 @@ def build_plan(objective, analysis, agent_names, roster=None):
     )
 
 
-def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000, roster=None):
+def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000, roster=None, ask=None):
     """Use a server-opted-in model planner, with schema validation and safe fallback."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         analysis["planning_method"] = "bounded_rules"
-        return build_plan(objective, analysis, agent_names, roster)
+        return build_plan(objective, analysis, agent_names, roster, token_budget)
 
     import providers
 
@@ -384,7 +403,7 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
         options = {"stream": False, "token_limit": 4096}
         if provider is not None:
             options["provider"] = provider
-        raw = providers.generate(prompt, **options)["result"]
+        raw = (ask or providers.generate)(prompt, **options)["result"]
         # The customer's own wording is authoritative, whatever the model echoed.
         candidate = Plan.model_validate({**json.loads(unfence(raw)), "objective": objective})
         # Provider estimates may not lower the deterministic reserve.
@@ -402,7 +421,7 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
     except Exception:
         analysis["planning_method"] = "bounded_rules_fallback"
         analysis["provider_plan_rejected"] = True
-        return build_plan(objective, analysis, agent_names, roster)
+        return build_plan(objective, analysis, agent_names, roster, token_budget)
 
 
 RETRY_NOTE = "\n\nThe previous attempt failed: "
@@ -423,7 +442,7 @@ class Steps(Input):
     steps: list[Step] = Field(min_length=1, max_length=3)
 
 
-def suggest_steps(plan, failures, roster):
+def suggest_steps(plan, failures, roster, ask=None):
     """Ask the configured planner how to split failed tasks. An unusable answer is ignored."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         return {}
@@ -450,7 +469,7 @@ def suggest_steps(plan, failures, roster):
                 "assigned_to": item.assigned_to, "failure": reason}, ensure_ascii=False)
         )
         try:
-            raw = providers.generate(prompt, stream=False, token_limit=2048)["result"]
+            raw = (ask or providers.generate)(prompt, stream=False, token_limit=2048)["result"]
             steps = Steps.model_validate(json.loads(unfence(raw))).steps
         except Exception:
             continue
@@ -527,7 +546,8 @@ def add_computer_task(plan, request, token_budget):
         assigned_to="Computer Agent",
         dependencies=[] if first else [task.key for task in plan.tasks if task.key not in needed][:16],
         priority="high" if first else "medium",
-        computer=computer_work.Grant(device_record_id=request.device_record_id, hosts=request.hosts), review=False,
+        computer=computer_work.Grant.model_validate(request.model_dump(include=set(computer_work.Grant.model_fields))),
+        review=False,
         completion_criteria=["Report only what the pages showed and which steps were really done."],
         # It reads pages and writes a new list of steps after each look.
         estimated_tokens=max(4096, min(20000, room)), estimated_seconds=300, retry_limit=1,

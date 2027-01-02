@@ -97,6 +97,22 @@ def test_pdf_failure_is_reported_without_internal_detail(monkeypatch):
     assert "/private" not in str(error.value)
 
 
+def test_an_installed_chrome_makes_the_pdf_when_the_own_browser_may_not_start():
+    from types import SimpleNamespace
+
+    asked = []
+
+    def launch(**options):
+        asked.append(options)
+        if "channel" not in options:
+            raise RuntimeError("Target closed")
+        return "chrome"
+
+    assert artifacts._browser(SimpleNamespace(chromium=SimpleNamespace(launch=launch))) == "chrome"
+    assert [item.get("channel") for item in asked] == [None, "chrome"]
+    assert all(item["chromium_sandbox"] is True for item in asked)
+
+
 def test_archive_bytes_are_reproducible():
     source = [(spec("a.zip"), {"b.txt": "b", "a.txt": "a"})]
     assert artifacts.build(source)[0]["content"] == artifacts.build(source)[0]["content"]

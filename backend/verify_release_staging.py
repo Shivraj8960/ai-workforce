@@ -126,6 +126,15 @@ def _check_storage(run_dir, db_path, check):
         16: "name='app_connections'",
         17: "name='automation_runs'",
         18: "name='computer_proposals'",
+        19: "name='computer_rules'",
+        20: "name='customers' AND instr(sql,'deleted_at')>0",
+        21: "name='ai_spending'",
+        22: "name='email_updates'",
+        23: "name='two_step_sign_in'",
+        24: "name='team_shares'",
+        25: "name='legal_acceptances'",
+        26: "name='support_requests'",
+        27: "name='task_ratings'",
     }
     check(
         current == len(schema.REVISIONS)

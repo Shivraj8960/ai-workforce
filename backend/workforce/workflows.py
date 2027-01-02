@@ -8,6 +8,7 @@ from graphlib import TopologicalSorter
 
 from fastapi import HTTPException
 
+import work_updates
 from database.repositories import Conflict, History, NotFound, Owned
 from database.tasks import Tasks
 from models import Task
@@ -128,10 +129,12 @@ class Workflows(Owned):
         self.event(workflow_id, "plan.updated", {"status": status, "task_count": len(candidate.tasks)})
         return self._row(workflow_id)
 
-    def update_plan(self, workflow_id, candidate):
+    def update_plan(self, workflow_id, candidate, version=None):
         row = self._row(workflow_id)
         if row["status"] not in ("draft", "needs_clarification"):
             raise Conflict("An approved workflow plan is immutable")
+        if version is not None and version != row["version"]:
+            raise Conflict("This plan was changed somewhere else in the meantime. Open it again to see the new plan.")
         plan = planning.validate_plan(self.conn, self.owner_id, row, candidate)
         prior = self.conn.execute("""
             SELECT idempotency_key,tool,arguments,token_budget,status
@@ -613,7 +616,13 @@ class Workflows(Owned):
                 return
         while True:
             blocked = self.conn.execute("""
-                SELECT t.id,t.assigned_to FROM tasks t JOIN workflow_queue q
+                SELECT t.id,t.assigned_to,(
+                    SELECT p.title FROM task_dependencies d JOIN tasks p
+                      ON p.owner_id=d.owner_id AND p.id=d.depends_on
+                    WHERE d.owner_id=t.owner_id AND d.task_id=t.id
+                      AND (p.status='failed' OR p.control='cancelled') ORDER BY p.rowid LIMIT 1
+                  ) AS cause
+                FROM tasks t JOIN workflow_queue q
                   ON q.owner_id=t.owner_id AND q.task_id=t.id
                 WHERE t.owner_id=? AND t.workflow_id=? AND t.status='pending' AND q.state='pending'
                   AND EXISTS (
@@ -626,7 +635,7 @@ class Workflows(Owned):
             if not blocked:
                 break
             for item in blocked:
-                reason = "Blocked because a required dependency failed."
+                reason = f"Not started, because it needs the result of “{item['cause']}”, which was not finished."
                 self.conn.execute("""
                     UPDATE tasks SET status='failed',result=?,phase='',progress=100
                     WHERE owner_id=? AND id=? AND status='pending'
@@ -657,6 +666,7 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.completed", {"task_count": summary["total"]})
+            work_updates.add(self.conn, self.owner_id, "workflow", workflow_id)
             from knowledge import record_workflow_template
             record_workflow_template(self.conn, self.owner_id, workflow_id)
         elif summary["failed"] and not summary["running"] and not summary["pending"]:
@@ -665,3 +675,4 @@ class Workflows(Owned):
                 WHERE owner_id=? AND id=? AND status IN ('queued','running')
             """, (self.owner_id, workflow_id))
             self.event(workflow_id, "workflow.failed", {"task_id": task_id, "blocked_tasks": summary["pending"]})
+            work_updates.add(self.conn, self.owner_id, "workflow", workflow_id)

@@ -1,9 +1,11 @@
 """Backup and healthcheck tooling is exercised only on synthetic local state."""
 
 import asyncio
+import base64
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import threading
@@ -96,6 +98,44 @@ def test_verified_backup_uses_private_unique_artifacts_and_refuses_unsafe_paths(
         create_backup(source, directory)
 
 
+def test_only_the_newest_daily_backups_stay_and_a_failed_one_costs_nothing(tmp_path, monkeypatch):
+    source = tmp_path / "synthetic.db"
+    Database(source).initialize()
+    directory = tmp_path / "backups"
+    directory.mkdir(mode=0o700)
+    others = ["prechange.db", "nex-ai-notes.db", "nex-ai-20200101T000000.000000Z.db.old"]
+    for name in others:
+        (directory / name).touch()
+    taken = [create_backup(source, directory, minimum_free_mib=64, keep=2) for _ in range(4)]
+    kept = {path.name for path in directory.glob("nex-ai-2*Z.db")}
+    assert kept == {taken[2].name, taken[3].name}
+    assert {path.name for path in directory.glob("*.sha256")} == {name + ".sha256" for name in kept}
+    assert all((directory / name).exists() for name in others)
+
+    monkeypatch.setattr("deploy.backup_database.verify", lambda path: (_ for _ in ()).throw(ValueError("broken")))
+    with pytest.raises(ValueError, match="broken"):
+        create_backup(source, directory, minimum_free_mib=64, keep=2)
+    assert kept <= {path.name for path in directory.iterdir()}
+    for wrong in (1, -1, True, 3651):
+        with pytest.raises(ValueError, match="retention"):
+            create_backup(source, directory, minimum_free_mib=64, keep=wrong)
+
+
+def test_the_example_settings_pass_the_preflight_once_the_secrets_are_filled_in():
+    settings = {}
+    for line in (ROOT / "deploy/nex-ai.env.example").read_text().splitlines():
+        if line and not line.startswith("#"):
+            name, value = line.split("=", 1)
+            settings[name] = value.replace("example.com", "test.invalid").replace("example.net", "test.invalid")
+    for name in ("NEX_JWT_SECRET", "NEX_API_KEY", "NEX_RATE_LIMIT_SECRET", "OPENAI_API_KEY"):
+        settings[name] = secrets.token_hex(32)
+    settings["NEX_AI_CREDENTIAL_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+    settings |= {"NEX_DATABASE_PATH": "/var/lib/nex-ai/workforce.db", "PYTHON_DOTENV_DISABLED": "1"}
+    result = subprocess.run([sys.executable, "-I", "-B", ROOT / "deploy/cloud/preflight.py"],
+                            env=settings, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_local_healthcheck_is_loopback_only_and_read_only(tmp_path):
     database = tmp_path / "health.db"
     db = Database(database)
@@ -121,7 +161,7 @@ def test_local_healthcheck_is_loopback_only_and_read_only(tmp_path):
         assert requests == ["/health"]
         with closing(db.connect()) as conn:
             assert conn.execute("SELECT count(*) FROM customers").fetchone()[0] == 0
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 18
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 27
         for url in (
             f"https://127.0.0.1:{server.server_port}/health",
             "http://127.0.0.1:0/health",

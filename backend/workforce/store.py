@@ -5,10 +5,12 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from itertools import islice
 
 from fastapi import HTTPException
 
 import providers
+import spending
 from agent_executor import AGENT_CONFIG, extract_handoff_context
 from database.repositories import Agents, Conflict, History, NotFound, Owned, Projects
 from database.tasks import Claim, Tasks
@@ -334,13 +336,19 @@ class Workforce(Owned):
                          f"{dep.id}: {handoff}", claim.run_id)
             context.append({"dependency": dep.id, "from": dep.assigned_to, "handoff": handoff})
         if include_private_context:
+            from knowledge import about, without_file_names
+            from .planning import topic
+
             memory = self.conn.execute("""
-                SELECT m.task_id,m.memory FROM agent_memory m
+                SELECT m.task_id,m.memory,t.title,t.description FROM agent_memory m
                 JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
                 WHERE m.owner_id=? AND m.agent=? AND t.project_id IS ?
-                ORDER BY m.id DESC LIMIT 5
+                ORDER BY m.id DESC LIMIT 50
             """, (self.owner_id, agent["name"], task.project_id))
-            context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in memory)
+            wanted = topic(task.title, task.description)
+            related = (row for row in memory if about(
+                wanted, topic(row["title"], row["description"]) + "\n" + row["memory"]))
+            context.extend({"memory": without_file_names(row["memory"])[:800], "task": row["task_id"]} for row in islice(related, 5))
         shared = json.dumps(context, ensure_ascii=False)[:30000] if context else ""
         if shared:
             self.message(task_id, "Manager", agent["name"], "context", shared, claim.run_id)
@@ -401,6 +409,9 @@ class Workforce(Owned):
         """Replace a pre-call reservation with measured or conservative usage."""
         if not claim or not reservation:
             return
+        spending.settle(self.conn, reservation.get("spending"), observations)
+        refused = bool(observations) and all(map(spending.free, observations))
+        observations = [item for item in observations if not spending.free(item)]
         reported = all(
             type(item.get("input_tokens")) is int and type(item.get("output_tokens")) is int
             for item in observations
@@ -426,6 +437,8 @@ class Workforce(Owned):
             )
         )
         cost = sum(known_costs) if cost_is_known else reservation["cost_micros"]
+        if refused:  # Otherwise waiting for a busy provider would use up the budget.
+            tokens = cost = 0
 
         changed = self.conn.execute("""
             UPDATE tasks SET tokens_used=tokens_used+?,
@@ -473,10 +486,13 @@ class Workforce(Owned):
     def snapshot(self):
         rows = self.conn.execute("""
             SELECT id,title,project_id,assigned_to,state,phase,progress,dependencies,
-                effective_approval AS approval_status,review,tool,started_at
-            FROM workflow_tasks WHERE owner_id=? ORDER BY queue_position
+                effective_approval AS approval_status,review,tool,started_at,
+                CASE WHEN state='failed' THEN result END AS problem,
+                (SELECT good FROM task_ratings r WHERE r.owner_id=w.owner_id AND r.task_id=w.id) AS good
+            FROM workflow_tasks w WHERE owner_id=? ORDER BY queue_position
         """, (self.owner_id,))
-        tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
+        tasks = [dict(row, dependencies=json.loads(row["dependencies"]),
+                      problem=text_result(row["problem"])[:600] or None) for row in rows]
         agents = self.profiles()
         completed = sum(t["state"] == "completed" for t in tasks)
         controls = self.conn.execute(

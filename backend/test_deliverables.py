@@ -26,16 +26,19 @@ class Model:
     def __init__(self, drafts, review=ACCEPT):
         self.drafts, self.review = list(drafts), review
         self.author_prompts, self.review_options = [], []
+        self.review_prompts, self.other_prompts = [], []
 
     def __call__(self, prompt, **options):
         if "For this verification step" in prompt:
             self.review_options.append(options)
+            self.review_prompts.append(prompt)
             text = self.review
         elif "Task title:\nPrepare the requested deliverable" in prompt:
             self.author_prompts.append(prompt)
             draft = self.drafts.pop(0) if len(self.drafts) > 1 else self.drafts[0]
             text = draft(prompt) if callable(draft) else draft
         else:
+            self.other_prompts.append(prompt)
             text = "1. SUMMARY\nRequirements recorded." + HANDOFF
         usage = {"input_tokens": len(prompt) // 4, "output_tokens": len(text) // 4, "estimated": False}
         if options.get("observe"):
@@ -104,6 +107,18 @@ def test_pdf_is_rendered_from_reviewed_markdown(deliver):
     text = "\n".join(page.extract_text() for page in pypdf.PdfReader(io.BytesIO(response.content)).pages)
     assert "Market report" in text and "42" in text
     assert "NEXT AGENT" not in text and "upsell" not in text
+
+
+def test_the_team_knows_that_the_server_makes_the_pdf(deliver):
+    # With a real model the reviewer refused every PDF, because the draft "is only Markdown".
+    draft = block("result.pdf", "# Report\n\n" + "A line of text.\n\n" * 60) + HANDOFF
+    model = Model([draft])
+    _, files, _ = deliver("Write a two-page report about bread as PDF", model)
+    pages = len(pypdf.PdfReader(io.BytesIO(files["result.pdf"][1].content)).pages)
+    assert pages > 1
+    assert f"The server makes the real PDF from it, which has {pages} pages." in model.review_prompts[0]
+    assert "never ask for a converted or binary file" in model.review_prompts[0]
+    assert all("The server itself makes PDF and ZIP files" in prompt for prompt in model.other_prompts)
 
 
 def test_zip_is_built_from_declared_files(deliver):
@@ -227,3 +242,15 @@ def test_model_plan_is_used_when_valid_and_replaced_when_not(team, monkeypatch, 
     assert created["plan"]["objective"] == objective
     assert any(item["format"] == "html" for task in created["plan"]["tasks"] for item in task["deliverables"])
     team(f"/workflows/{created['id']}/approve")
+
+
+@pytest.mark.parametrize("budget,shares", [(50000, (12500, 37500)), (5000, (2500, 2500))])
+def test_a_file_gets_most_of_the_budget_because_it_is_reviewed_and_corrected(team, budget, shares):
+    workflow = team("/workflows/analyze", {
+        "objective": "Write a report about bread as PDF.", "token_budget": budget}, status=201)["workflow"]
+    team(f"/workflows/{workflow['id']}/approve")
+    with main.database().read() as conn:
+        rows = conn.execute("""
+            SELECT token_budget FROM tasks WHERE workflow_id=? ORDER BY rowid
+        """, (workflow["id"],)).fetchall()
+    assert tuple(row[0] for row in rows) == shares

@@ -45,15 +45,22 @@ retry. The fresh screenshot is compared in memory and is not retained.
 |---|---|---|
 | Vision | `mock` | Default; returns an empty element list for development and tests. |
 | Vision | `openai` | Server-side API key; explicit redaction boxes are mandatory. |
+| Vision | `anthropic` | Claude 4.7 or later. Server-side API key; explicit redaction boxes are mandatory. |
 | Browser | Playwright Chromium | Headless, ephemeral contexts; no user profile, cookies, or storage state. |
 | Phase 4 desktop adapter | X11 | Screenshot-grounded click requires an unchanged approved observation. |
 | Phase 4 desktop capture | Wayland | Uses its separately configured capture adapter; it does not grant input access. |
 | Local Agent desktop | GNOME Wayland | Screenshot uses the interactive Screenshot portal. Pointer, scroll and keyboard actions use RemoteDesktop/ScreenCast portals and require the portal's separate consent. No XWayland fallback is used. |
+| Local Agent desktop | Windows | Uses the input, window and UI Automation functions of Windows, on the main screen. Tested in Wine, not yet on a real Windows computer. |
+| Local Agent desktop | macOS | Not available. Browser work, files and opening a program are; they have not run on a Mac yet. |
 | Local Agent desktop | X11 | Uses bounded `xdotool`, `xprop` and `wmctrl` adapters in an X11 session. |
 
 Firefox and WebKit are not supported by this initial browser adapter. CAPTCHA,
 MFA, browser password stores, saved credentials, private profiles, arbitrary
 downloads, and website or browser security bypasses are explicitly unsupported.
+
+The Local Agent is the exception for sign-ins. A customer can sign in to a website once on
+their own computer and let an approved job use that sign-in. See
+[Saved sign-ins](local_agent/README.md#saved-sign-ins).
 
 ### Local Agent Linux compatibility
 
@@ -62,7 +69,7 @@ downloads, and website or browser security bypasses are explicitly unsupported.
 | Screenshot | ImageMagick capture, reduced in memory to a 28 KiB JPEG limit. | Interactive XDG Screenshot portal; reduced in memory to the same transfer limit. |
 | Pointer, click, double-click, drag, scroll | `xdotool`, bounded to the reported X11 root dimensions. | XDG RemoteDesktop/ScreenCast portal, with a fresh desktop consent prompt for each command and a user-selected monitor. |
 | Keyboard shortcuts | Fixed allowlist; keys are released even after an error. | Fixed allowlist through the RemoteDesktop portal; keys are released even after an error. Clipboard copy/paste shortcuts are not allowed. |
-| Text typing | Available only when AT-SPI confirms a focused editable, non-protected control. Credential-like text is rejected. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
+| Text typing | Available only when AT-SPI confirms one focused editable field in the active window that is not a password field. Credential-like text is rejected. Typing stops when the focus moves. | Same focus check, followed by portal consent. If focus cannot be verified, typing fails closed. |
 | Active window / window list | `xprop`/`wmctrl`; list results omit titles. | Not exposed: XDG Desktop Portals do not provide supported active-window enumeration. |
 | Focus, minimize, maximize, resize | `wmctrl` action followed by X11 state/geometry verification. | Not exposed; no compositor-private or XWayland fallback. |
 | Coordinates and scaling | Reports root-window dimensions and the screenshot-to-coordinate ratio; compositor display scaling itself is not guessed. | Reports the selected monitor's logical dimensions after portal consent; physical display scale is not guessed. |
@@ -125,10 +132,10 @@ control:
 | `NEX_DESKTOP_EXECUTION_PROFILE` | unset | Must be `approved`; execution is also blocked for root. |
 | `NEX_DESKTOP_ALLOW_WAYLAND_CAPTURE` | disabled | Explicitly enables Wayland screenshot capture only. |
 | `NEX_DESKTOP_CAPTURE_DIR` | unset | Restricted directory used for short-lived local captures. |
-| `NEX_VISION_PROVIDER` | `mock` | `mock` or `openai`; server configuration controls selection. |
-| `NEX_VISION_API_KEY` | unset | Backend-only credential for the OpenAI vision provider. |
-| `NEX_VISION_MODEL` | `gpt-4o-mini` | Server-side OpenAI-compatible vision model name. |
-| `NEX_VISION_BASE_URL` | provider default | Optional OpenAI-compatible endpoint. |
+| `NEX_VISION_PROVIDER` | `mock` | `mock`, `openai` or `anthropic`; server configuration controls selection. |
+| `NEX_VISION_API_KEY` | unset | Backend-only credential for the chosen vision provider. |
+| `NEX_VISION_MODEL` | `gpt-6.1-terra` or `claude-opus-5-6` | Vision model name; the default depends on the provider. Change it together with the provider. |
+| `NEX_VISION_BASE_URL` | provider default | Optional endpoint that is compatible with the chosen provider. |
 | `NEX_COMPUTER_AGENT_PLANNING_ENABLED` | disabled | Explicitly enables the Computer Agent to use structured observations to draft one grounded proposal. |
 | `NEX_BROWSER_AUTOMATION_ENABLED` | disabled | Must be `true` to expose browser execution. |
 | `NEX_BROWSER_AUTOMATION_PROFILE` | unset | Must be `approved`; execution is also blocked for root. |
@@ -178,7 +185,7 @@ Never put credentials in URLs or logs.
    }
    ```
 
-   For `openai`, include bounded normalized `redaction_boxes` in the
+   For `openai` and `anthropic`, include bounded normalized `redaction_boxes` in the
    *approved capture payload*. The screenshot is uploaded by the Local Agent
    only after that command is approved and analyzed on the backend. The
    completed command result contains the observation ID, not screenshot bytes.
@@ -248,6 +255,12 @@ select controls; password, hidden, and file inputs are excluded.
   include explicit redaction boxes; redaction is applied in memory before the
   configured server-side provider sees the image. Review redaction coverage
   before enabling a remote provider.
+- Each screenshot is sent to the provider once, without a retry. An error, a
+  refusal or an incomplete answer stores no observation. The server log gets
+  only the kind of error and its status, not the provider's text.
+- Check the provider's data retention before customers use it. The default
+  Claude model requires 30 days of retention; an account with zero data
+  retention needs another model, such as `claude-opus-5-5`.
 - Screenshots are capped at 5 MiB, 4096 pixels per side, and 12 million pixels.
   At most 100 bounded detections are accepted. Invalid images and malformed
   provider results fail closed.
@@ -316,30 +329,79 @@ steps before approving them.
 The device needs the permissions `browser.navigate` (with the websites) and
 `browser.read`, plus `browser.interact` and `browser.submit` for the other steps.
 
+### Saved sign-ins
+
+Windows are signed out unless the customer chooses a sign-in that they saved on that
+computer with `python -m local_agent sign-in` (see `local_agent/README.md`). The
+server knows only the website and the expiry date. The approved plan names the
+sign-in, the system adds it to each matching step that opens a page, and the agent
+cannot ask for another one. What the pages show then comes from the customer's own
+account and reaches their AI provider.
+
+Pages may load data, but may send data (POST) only through a form that the customer
+approved. Websites that load their content with POST requests in the background
+therefore stay partly empty.
+
+### Recordings
+
+`POST /computer/recordings` keeps the steps of a finished task that really worked, in
+their order, with the websites and sign-ins of the job. Typed texts are part of it.
+For a new objective the customer picks a recording and may change addresses and
+texts. Its steps become the first list of the new task, without a call to the AI
+provider, and wait for approval like any other list. If a page looks different, the
+run stops and the agent goes on from there with a new list.
+
+### Approval rules
+
+With an approval the customer may choose not to be asked again for 30 days:
+
+- **exact**: this exact list, if it begins by opening a page.
+- **looking**: lists that only open, read and scroll pages, without a saved sign-in
+  and without a question mark in an address, because such an address can carry data.
+
+A rule holds for one computer and for the websites of the job where it was made, or
+fewer. A list that sends a form is never covered. Nothing is approved by a rule while
+the computer is not connected or the emergency stop is active. Every use is recorded
+in the audit log and shown in the workflow. Rules cannot be changed, only deleted,
+under Approvals or with `DELETE /computer/rules/{rule_id}`.
+
 ## Tests and limitations
 
 CI runs the computer vision, URL policy, mocked Playwright adapter, proposal,
 approval, migration, Local Agent, and existing ownership regression tests.
-The Phase 4 adapter tests use synthetic responses. Separate mandatory
-integration tests launch real, sandboxed Chromium. No desktop session or
-live vision provider is required.
+The Phase 4 adapter tests use synthetic responses. `test_real_desktop.py` adds every
+X11 action in a real X session and `test_real_portal.py` every Wayland action through
+the real portal service with a stand-in compositor. Separate mandatory
+integration tests launch real, sandboxed Chromium. The real desktop tests start
+their own virtual screen and have a CI job of their own. No live vision provider
+is required.
 
-The initial vision provider is a structured detector interface with a mock
-default and one OpenAI-compatible provider. It does not guarantee accessibility
+Vision is a structured detector interface with a mock default, one
+OpenAI-compatible provider and one for Claude. Both were tested with their real
+client library against a local stand-in server, not yet with a live account.
+Claude scales down large images without saying so, which would shift every
+position. NEX AI therefore scales the screenshot itself, converts the positions
+back, and asks the service to reject an image that is still too large. Models
+before Claude 4.7 have a lower limit and reject most screens. Vision does not guarantee accessibility
 semantics or perfect detection; ambiguous/low-confidence targets must be
 reviewed. Remote-provider redaction boxes are explicit rather than automatic. The
 Computer Agent can draft one action at a time from structured observations
 when explicitly enabled. Work with several steps exists only for browsers, as
 described in "Browser steps inside a workflow"; desktop actions stay single.
-CAPTCHA/MFA support, persistent browser
-sessions, Firefox/WebKit, multi-worker command routing, and unrestricted
+CAPTCHA/MFA support, attaching to
+the customer's own browser profile, Firefox/WebKit, multi-worker command routing, and unrestricted
 network access are not supported.
 
 Troubleshoot without enabling broader permissions:
 
 - **Vision reports disabled or provider errors:** verify `NEX_VISION_PROVIDER`
   and that only the backend has `NEX_VISION_API_KEY`; remote captures need
-  explicit redaction boxes.
+  explicit redaction boxes. Look for "Vision provider request failed" in the
+  server log: status 401 is a wrong key, 404 an unknown model, 429 a limit of the
+  account, and 400 can be a model that does not accept screenshots of this size.
+- **Every capture for a new provider is refused by the computer:** update the
+  Local Agent there. Versions before the provider was added do not accept its name,
+  and they stop waiting for an analysis after 25 seconds instead of 60.
 - **Browser capability is unavailable:** verify both browser opt-in variables,
   Playwright and its Chromium installation on the non-root agent, and the
   agent's reported `browser_automation` capability.

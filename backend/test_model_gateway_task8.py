@@ -278,7 +278,7 @@ def test_live_evaluation_health_persists_per_owner_and_success_closes_breaker(
     assert next(p for p in second["providers"] if p["provider"] == "ollama")[
         "health"
     ]["state"] == "closed"
-    with pytest.raises(ModelRoutingError, match="no_eligible_model"):
+    with pytest.raises(ModelRoutingError, match="provider_paused"):
         with Database(main.DATABASE).read() as conn:
             agent = dict(conn.execute("""
                 SELECT name,provider FROM agents WHERE owner_id=? AND name='Writer'

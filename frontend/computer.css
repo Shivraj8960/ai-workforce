@@ -7,7 +7,7 @@
 .computer-badge { display:inline-flex; padding:4px 8px; border-radius:20px; background:#192638; color:#c8d5ec; font-size:11px; }
 .computer-badge.off { color:#f2b4ad; background:#38201f; }
 .computer-form { display:grid; gap:10px; margin-top:12px; }
-.computer-form label { display:grid; gap:6px; color:#bdc8d9; font-size:13px; }
+.computer-form label { display:grid; gap:6px; color:var(--text-soft); font-size:13px; }
 .computer-form input,.computer-form select,.computer-form textarea {
     background:#0b111a; color:#f3f6fa; border:1px solid #354359; border-radius:7px; padding:9px;
     font:inherit; min-width:0;

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sqlite3
@@ -16,10 +17,21 @@ sys.path.insert(0, str(BACKEND))
 from database.maintenance import backup, verify
 
 
-def create_backup(source, directory, *, minimum_free_mib=512):
+def _rotate(directory, newest, keep):
+    """Delete the oldest daily snapshots. Anything with another name, such as prechange.db, stays."""
+    names = sorted((path.name for path in directory.iterdir()
+                    if re.fullmatch(r"nex-ai-\d{8}T\d{6}\.\d{6}Z\.db", path.name)), reverse=True)
+    for name in [name for name in names if name != newest.name][keep - 1:]:
+        (directory / name).unlink()
+        (directory / (name + ".sha256")).unlink(missing_ok=True)
+
+
+def create_backup(source, directory, *, minimum_free_mib=512, keep=0):
     source, directory = Path(source).absolute(), Path(directory).absolute()
     if type(minimum_free_mib) is not int or not 64 <= minimum_free_mib <= 1_048_576:
         raise ValueError("Backup free-space threshold is invalid")
+    if type(keep) is not int or not (keep == 0 or 2 <= keep <= 3650):
+        raise ValueError("Backup retention is invalid")
     if (not source.is_file() or source.is_symlink() or not source.stat().st_mode & 0o400
             or not directory.is_dir() or directory.is_symlink()
             or directory.stat().st_mode & 0o077):
@@ -59,6 +71,9 @@ def create_backup(source, directory, *, minimum_free_mib=512):
         with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as conn:
             if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("Snapshot integrity check failed")
+        # Only now, so that a failing backup never costs an older one.
+        if keep:
+            _rotate(directory, snapshot, keep)
         return snapshot
     finally:
         os.close(fd)
@@ -69,12 +84,16 @@ def main(argv=None):
     parser.add_argument("--source", default="/var/lib/nex-ai/workforce.db")
     parser.add_argument("--directory", default="/var/lib/nex-ai-backups")
     parser.add_argument("--minimum-free-mib", type=int, default=512)
+    parser.add_argument("--keep", type=int, default=0,
+                        help="Daily snapshots to keep (2 to 3650), or 0 to keep them all")
     args = parser.parse_args(argv)
     if not 64 <= args.minimum_free_mib <= 1_048_576:
         parser.error("--minimum-free-mib must be between 64 and 1048576")
+    if args.keep and not 2 <= args.keep <= 3650:
+        parser.error("--keep must be 0 or between 2 and 3650")
     try:
         snapshot = create_backup(
-            args.source, args.directory, minimum_free_mib=args.minimum_free_mib,
+            args.source, args.directory, minimum_free_mib=args.minimum_free_mib, keep=args.keep,
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1, "Database backup failed; source and snapshot details suppressed.\n")

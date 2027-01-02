@@ -164,7 +164,7 @@ def test_autonomous_plan_review_execution_artifact_and_tenant_isolation(team, mo
 def test_command_center_agent_and_planner_provider_selection_is_scoped(team, monkeypatch):
     calls = []
 
-    def generate(objective, analysis, names, *, provider=None, token_budget=None, roster=None):
+    def generate(objective, analysis, names, *, provider=None, token_budget=None, roster=None, ask=None):
         calls.append((names, provider))
         return planning.build_plan(objective, analysis, names)
 
@@ -423,6 +423,12 @@ def test_replanning_is_bounded_and_requires_fresh_plan_approval(team):
     failed = wait_for_workflow(team, created["id"], "failed")
     assert failed["task_counts"]["failed"] == len(plan["tasks"])
 
+    # Every failed task says why, and a task that never started names the one it waited for.
+    problems = [task["problem"] for task in team.snapshot()["tasks"]]
+    assert problems[0] == "Synthetic bounded failure."
+    assert all(f"“{plan['tasks'][0]['title']}”" in text for text in problems[1:2])
+    assert all(problems) and not team.snapshot(owner="b")["tasks"]
+
     replanned = team(f"/workflows/{created['id']}/replan")["workflow"]
     assert replanned["status"] == "draft"
     assert replanned["replans"] == 1
@@ -645,7 +651,7 @@ def test_live_control_fences_late_completion(team, monkeypatch, action):
     team(route + "/cancel", status=409)
 
 
-@pytest.mark.parametrize("accept_after,expected_calls", [(1, 4), (10, 6), (None, 2)])
+@pytest.mark.parametrize("accept_after,expected_calls", [(1, 4), (10, 6), (None, 3)])
 def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_calls):
     task = team.job("Write a proposal", review=True)
     calls = []
@@ -654,6 +660,7 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
         calls.append((agent, context))
         if agent == "Reviewer":
             assert "Draft number" in context and options["review"]
+            assert ("could not be read" in context) == (len(calls) == 3 and accept_after is None)
             if accept_after is None:
                 return {"status": "completed", "result": "bogus"}
             verdict = "accept" if len(calls) // 2 > accept_after else "revise"
@@ -666,7 +673,7 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
     data = team.run(task)
     assert len(calls) == expected_calls
     assert data["task"]["status"] == ("completed" if accept_after == 1 else "failed")
-    assert profile(team, "Reviewer")["metrics"]["calls"] == expected_calls // 2
+    assert profile(team, "Reviewer")["metrics"]["calls"] == sum(agent == "Reviewer" for agent, _ in calls)
     if accept_after is not None:
         assert "Add a concrete example" in calls[2][1]
         assert any(m["kind"] == "feedback" for m in team.get(f"/tasks/{task['id']}/messages")["messages"])
@@ -675,6 +682,36 @@ def test_bounded_review_and_feedback(team, monkeypatch, accept_after, expected_c
         assert result(data) == "Draft number 3"
     else:
         assert not team.get("/agents/Writer/memory")["memories"]
+
+
+@pytest.mark.parametrize("answer, verdict, feedback", [
+    ('{"verdict":"accept","feedback":"Good"}', "accept", "Good"),
+    ('```json\n{"verdict": "Accept", "feedback": "Two\nlines", "score": 9}\n```', "accept", "Two\nlines"),
+    ('{"verdict":"accept","feedback":""}', None, None),
+    ('Here it is: {"verdict":"accept","feedback":"Good"}', None, None),
+    ('{"verdict":"revise","feedback":["Add a date","Shorten it"]}', "revise", '["Add a date", "Shorten it"]'),
+    ('{"verdict":"revise","feedback":"%s"}' % ("x" * 5000), "revise", "x" * 4000),
+    ('{"verdict":"revise","feedback":""}', None, None),
+    ('{"verdict":"maybe","feedback":"Hm"}', None, None),
+    ('{"verdict":"revise","feedback":"A"} {"verdict":"accept","feedback":"B"}', None, None),
+    ("I accept this.", None, None),
+    ('["accept"]', None, None),
+])
+def test_a_verdict_is_read_also_when_the_form_is_not_exact(answer, verdict, feedback):
+    from workforce.engine import reviewer_decision
+
+    if verdict:
+        assert reviewer_decision(answer) == {"verdict": verdict, "feedback": feedback}
+    else:
+        with pytest.raises((ValueError, TypeError, KeyError)):
+            reviewer_decision(answer)
+
+
+def test_an_unreadable_review_is_asked_for_again(team, monkeypatch):
+    answers = iter(["A draft", "Looks fine to me!", '{"verdict":"accept","feedback":"Good"}'])
+    monkeypatch.setattr(main, "execute_agent", lambda *args: {"status": "completed", "result": next(answers)})
+    data = team.run(team.job("Write a proposal", review=True))
+    assert data["task"]["status"] == "completed" and result(data) == "A draft"
 
 
 def test_provider_retries_token_metrics_and_persisted_history(team, monkeypatch):
@@ -877,3 +914,132 @@ def test_revision_three_offline_upgrade_retains_roles_and_records(monkeypatch, t
         schema.verify_integrity(conn)
     with closing(sqlite3.connect(source)) as old:
         assert old.execute("PRAGMA user_version").fetchone()[0] == 3
+
+
+def busy_provider(monkeypatch, refusals, problem="rate_limited"):
+    """A provider that refuses a number of requests."""
+    from workforce import engine
+
+    seen, pauses = [], []
+    providers.reset_health()
+
+    def request(*args, **kwargs):
+        seen.append(args[7])
+        if len(seen) <= refusals:
+            raise providers.ProviderError(problem)
+        return {"result": "Done", "input_tokens": 4, "output_tokens": 5, "tool_calls": [], "estimated": False}
+
+    monkeypatch.setattr(providers, "_request", request)
+    monkeypatch.setattr(providers.random, "uniform", lambda *_: 0)
+    monkeypatch.setattr(engine.Execution, "pause", lambda self, seconds: pauses.append(seconds) or seconds)
+    return seen, pauses
+
+
+def used_tokens():
+    with Database(main.DATABASE).read() as conn:
+        return conn.execute("SELECT sum(tokens_used) FROM tasks").fetchone()[0]
+
+
+def test_a_task_waits_when_the_provider_asks_to_slow_down(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 0})
+    seen, pauses = busy_provider(monkeypatch, 4)  # Each call is repeated once at once.
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20, 45] and len(seen) == 5
+    assert used_tokens() == 9  # Refused requests cost nothing.
+
+
+def test_a_provider_without_room_fails_the_task_with_the_reason(team, monkeypatch):
+    seen, pauses = busy_provider(monkeypatch, 99)
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "usage limit is reached" in result(data)
+    assert pauses == [20, 45, 90] and len(seen) == 8
+
+
+def test_a_used_up_daily_limit_fails_the_task_at_once(team, monkeypatch):
+    seen, pauses = busy_provider(monkeypatch, 99, "quota_exhausted")
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "daily limit" in result(data)
+    assert pauses == [] and len(seen) == 1 and not used_tokens()
+
+
+def test_a_task_waits_while_the_provider_has_a_problem(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 1})
+    seen, pauses = busy_provider(monkeypatch, 5, "temporary")  # Two tries at once, each repeated once.
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20] and len(seen) == 6
+    assert used_tokens() == 9
+
+
+def test_a_provider_that_stays_broken_fails_the_task_with_the_reason(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 0})
+    seen, pauses = busy_provider(monkeypatch, 99, "temporary")
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "Try again in a few minutes" in result(data)
+    assert pauses == [20, 45, 90] and len(seen) == 6  # The last wait met the closed breaker.
+
+
+@pytest.mark.parametrize("limit", [None, 1_000_000])
+def test_a_new_task_waits_until_a_paused_provider_may_be_used_again(team, monkeypatch, limit):
+    from model_gateway import record_provider_health
+    from workforce import engine
+
+    seen, pauses = busy_provider(monkeypatch, 0)
+    with Database(main.DATABASE).transaction() as conn:
+        for _ in range(3):
+            record_provider_health(conn, "a", "ollama", "temporary")
+        conn.execute("INSERT INTO ai_spending_limits(owner_id,customer_micros) VALUES ('a',?)", (limit,))
+
+    def pause(self, seconds):
+        pauses.append(seconds)
+        assert not seen
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE ai_provider_circuit_breakers SET open_until=0")
+        return seconds
+
+    monkeypatch.setattr(engine.Execution, "pause", pause)
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20] and len(seen) == 1
+
+
+def test_a_waiting_task_keeps_its_lease_and_can_be_stopped(team, monkeypatch):
+    from workforce import engine
+
+    def request(*args, **kwargs):
+        raise providers.ProviderError("rate_limited")
+
+    monkeypatch.setattr(providers, "_request", request)
+    monkeypatch.setattr(engine, "BUSY_WAITS", (30,))
+    beats = []
+    beat = engine.Execution.heartbeat
+    monkeypatch.setattr(engine.Execution, "heartbeat", lambda self: (beats.append(1), beat(self)))
+    task = team.job("Draft copy")
+    start = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(
+            team.client.post, f"/tasks/{task['id']}/execute", headers=team.auth["a"])
+        while len(beats) < 2 and time.monotonic() - start < 15:
+            time.sleep(0.05)
+        assert next(t for t in team.snapshot()["tasks"] if t["id"] == task["id"])["phase"] == (
+            "Waiting for the AI provider")
+        team(f"/tasks/{task['id']}/cancel")
+        running.result(10)
+    assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("model,limit", [("llama3.2:3b", 2048), ("gemini-3.8-flash", 2048 + 4096)])
+def test_models_that_think_get_room_for_it(team, monkeypatch, model, limit):
+    monkeypatch.setenv("OLLAMA_MODEL", model)
+    seen, _ = busy_provider(monkeypatch, 0)
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert seen == [limit]
+
+
+def test_waiting_for_the_provider_does_not_use_up_the_time_for_the_task(team, monkeypatch):
+    from workforce import engine
+
+    team("/agents/Writer/configure", {"timeout_seconds": 1, "retries": 0})
+    pause = engine.Execution.pause
+    busy_provider(monkeypatch, 2)
+    monkeypatch.setattr(engine.Execution, "pause", pause)
+    monkeypatch.setattr(engine, "BUSY_WAITS", (1.5,))
+    assert result(team.run(team.job("Draft copy"))) == "Done"

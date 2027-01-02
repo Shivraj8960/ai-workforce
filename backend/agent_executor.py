@@ -1,9 +1,13 @@
+import logging
 import re
 from functools import partial
 from typing import Dict
 
 import providers
+import spending
 from model_gateway import ModelRoutingError
+
+log = logging.getLogger("nex.agents")
 
 
 AGENT_CONFIG = {
@@ -343,6 +347,7 @@ def _execute_agent_once(
             prompt,
             external_context_allowed=gateway["external_context_allowed"],
             task_id=gateway.get("task_id"),
+            held=gateway.get("held", False),
             token_limit=options.pop("token_limit", 2048),
             timeout=options.pop("timeout", 90),
             stream=options.pop("stream", None),
@@ -407,7 +412,9 @@ def extract_handoff_context(result: str) -> str:
     return handoff
 
 
-_FAILURES = {
+_BUSY = "The AI provider has a problem or too much to do at the moment. Try again in a few minutes."
+FAILURES = {
+    **spending.MESSAGES,
     "no_eligible_model": (
         "No enabled AI model can run this task. Enable a model under AI Models, or allow "
         "external AI providers in the Knowledge settings if this workspace has no local model."
@@ -415,6 +422,25 @@ _FAILURES = {
     "incomplete": (
         "The AI model reached its output limit before it finished. Use a model with a larger "
         "output limit, or split the work into smaller files."
+    ),
+    "rate_limited": (
+        "The AI provider's usage limit is reached. Try again later, or raise the limit at the provider."
+    ),
+    "quota_exhausted": (
+        "The daily limit or the credit at the AI provider is used up, so trying again now does not "
+        "help. Wait until the limit starts again (at Google: midnight Pacific time), raise it at "
+        "the provider, or choose another model under AI Models."
+    ),
+    "network": "The AI provider could not be reached. Check the internet connection and try again.",
+    "temporary": _BUSY,
+    "circuit_open": _BUSY,
+    "provider_paused": _BUSY,
+    "timeout": (
+        "The AI model took too long to answer. Try again, give the employee more time in its "
+        "profile, or use a faster model."
+    ),
+    "model_unavailable": (
+        "The AI provider does not offer this model any more. Choose another one under AI Models."
     ),
     "manual_model_required": "Manual model mode is on, but no model is selected under AI Models.",
 }
@@ -429,8 +455,9 @@ def execute_agent(agent: str, task_title: str, task_description: str, previous_c
     except ModelRoutingError as exc:
         code = str(exc)
     except Exception:
+        log.exception("An employee's AI call failed inside the server")
         code = "internal"
     return {"agent": agent, "status": "failed", "provider": None,
             "failure_analysis": {"failure_type": code},
             "retryable": code in {"temporary", "timeout", "network", "provider_error"},
-            "result": _FAILURES.get(code, "All AI providers failed.")}
+            "result": FAILURES.get(code, "All AI providers failed.")}

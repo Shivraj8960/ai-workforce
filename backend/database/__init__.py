@@ -3,10 +3,81 @@
 import fcntl
 import os
 import sqlite3
+import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .schema import APP_ID, SECURITY_ID, SECURITY_VERSION, VERSION, install, verify_integrity
+
+
+class _Idle:
+    """Open connections of the running server that nobody uses at the moment.
+
+    Opening one reads the whole schema, which costs more than most requests. Only the process
+    that owns a database keeps connections, and it gives every one to a single user at a time.
+    """
+    LIMIT = 16
+    PATIENCE = 10  # Seconds, as long as SQLite waits.
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.files = {}
+        self.writers = {}
+
+    @staticmethod
+    def _file(path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None  # Opening it again reports the problem.
+        return info.st_dev, info.st_ino
+
+    def start(self, path):
+        with self.lock:
+            self.files[path] = (self._file(path), [])
+            self.writers[path] = threading.Lock()
+
+    def stop(self, path):
+        with self.lock:
+            _, connections = self.files.pop(path, (None, []))
+            self.writers.pop(path, None)
+        for conn in connections:
+            conn.close()
+
+    @contextmanager
+    def turn(self, path):
+        """Wait for the turn to write.
+
+        SQLite itself only looks again after a pause of up to 0.1 s, so with many customers
+        everybody waited much longer than the others wrote. Its own lock still decides.
+        """
+        with self.lock:
+            writer = self.writers.get(path)
+        mine = writer is not None and writer.acquire(timeout=self.PATIENCE)
+        try:
+            yield
+        finally:
+            if mine:
+                writer.release()
+
+    def take(self, path):
+        with self.lock:
+            file, connections = self.files.get(path, (None, []))
+            # A database that was removed or replaced must be noticed, as with a new connection.
+            if not connections or self._file(path) != file:
+                return None
+            return connections.pop()
+
+    def give(self, path, conn):
+        with self.lock:
+            file, connections = self.files.get(path, (None, None))
+            if connections is not None and len(connections) < self.LIMIT and self._file(path) == file:
+                connections.append(conn)
+                return
+        conn.close()
+
+
+_idle = _Idle()
 
 
 class Database:
@@ -25,17 +96,24 @@ class Database:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError("Another worker already owns this database") from None
-            yield
+            _idle.start(self.path)
+            try:
+                yield
+            finally:
+                _idle.stop(self.path)
         finally:
             os.close(fd)
 
     def _open(self):
         # Never silently recreate a database that disappeared while serving.
-        conn = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)
+        conn = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10,
+                               check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA synchronous = FULL")
+            # Overwrite deleted customer data instead of only marking its place as free.
+            conn.execute("PRAGMA secure_delete = ON")
             return conn
         except BaseException:
             conn.close()
@@ -82,15 +160,34 @@ class Database:
                     verify_integrity(conn)
 
     @contextmanager
+    def _connection(self):
+        conn = _idle.take(self.path)
+        try:
+            if conn is None:
+                conn = self.connect()
+            elif self._identity(conn) != (self.application_id, self.version):
+                raise RuntimeError("Database requires an approved offline migration")
+            yield conn
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("PRAGMA query_only = OFF")
+        except BaseException:
+            # Its state is not certain, so nobody else gets it.
+            if conn is not None:
+                conn.close()
+            raise
+        _idle.give(self.path, conn)
+
+    @contextmanager
     def read(self):
-        with closing(self.connect()) as conn:
+        with self._connection() as conn:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("BEGIN")
             yield conn
 
     @contextmanager
     def transaction(self):
-        with closing(self.connect()) as conn, atomic(conn):
+        with self._connection() as conn, _idle.turn(self.path), atomic(conn):
             yield conn
 
     def require_active(self, conn, owner_id):

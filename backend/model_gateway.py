@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from dataclasses import dataclass, field
 
 import providers
+import spending
 from ai_credentials import CredentialStorageError, decrypt
 
 
@@ -34,6 +35,7 @@ PROVIDER_LABELS = {
 _CONFIG_VERSION = "nex-model-gateway-v1"
 PROVIDER_RETRY_BUDGET = 1
 DEFAULT_OUTPUT_TOKENS = 4096  # For models whose real limit is not recorded.
+DEFAULT_THINKING_OUTPUT_TOKENS = 16384  # The same for models that think. All of them allow more.
 
 
 class ModelRoutingError(Exception):
@@ -61,6 +63,7 @@ class Selection:
     input_price_micros_per_million: int | None = None
     output_price_micros_per_million: int | None = None
     prices_by_provider: dict = field(default_factory=dict)
+    rates: dict = field(default_factory=dict)
     cache_enabled: bool = False
 
 
@@ -179,7 +182,7 @@ def record_provider_health(conn, owner, provider, outcome):
     if outcome == "completed":
         failures, open_until = 0, 0
     elif outcome in {
-        "rate_limited", "temporary", "timeout", "network",
+        "temporary", "timeout", "network",
         "authentication", "provider_error",
     }:
         row = conn.execute("""
@@ -404,7 +407,7 @@ def _stored_agent_preference(conn, owner, agent_name):
     """, (owner, agent_name)).fetchone()
 
 
-def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, operator):
+def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, operator, paused=False):
     stored_rows = conn.execute("""
         SELECT * FROM ai_models WHERE owner_id=? ORDER BY provider,model
     """, (owner,)).fetchall()
@@ -423,7 +426,7 @@ def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, oper
             SELECT 1 FROM ai_provider_circuit_breakers
             WHERE owner_id=? AND provider=? AND open_until>unixepoch()
         """, (owner, provider)).fetchone()
-        if circuit:
+        if circuit and not paused:
             continue
         if provider not in permitted:
             permitted.append(provider)
@@ -465,8 +468,109 @@ def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, oper
     return models, permitted, credentials
 
 
+def _rate(item):
+    """What a model costs. A model on this server costs nothing unless a price is configured."""
+    metadata = item["metadata"]
+    source = metadata.get("input_price_micros_per_million")
+    target = metadata.get("output_price_micros_per_million")
+    if source is None and target is None and item["local"]:
+        source = target = 0
+    return spending.Rate(source, target, server=not item["customer_credential"])
+
+
+def server_rates(names=None):
+    """Prices of the default models that answer calls with the operator's keys."""
+    operator = _operator_metadata()
+    rates = {}
+    for name in names if names is not None else providers.allowed():
+        try:
+            model = providers.model_for(name)
+        except providers.ProviderError:
+            continue
+        rates[name] = _rate({
+            "metadata": _metadata_for(name, model, None, operator),
+            "local": providers.is_local(name), "customer_credential": False,
+        })
+    return rates
+
+
+def configured_rate(provider, model, *, output=True):
+    """The price from NEX_AI_MODEL_METADATA, for screen analysis and embeddings."""
+    prices = _operator_metadata().get((provider, model), {})
+    return spending.Rate(
+        prices.get("input_price_micros_per_million"),
+        prices.get("output_price_micros_per_million") if output else 0,
+    )
+
+
+def unpriced(conn, owner):
+    """What cannot run while a monthly limit applies, because nobody configured its price."""
+    names = [
+        f"{PROVIDER_LABELS.get(item['provider'], item['provider'])}: {item['model']}"
+        for item in registry_for_connection(conn, owner)["models"]
+        if item["configuration_status"] == "configured" and item["enabled_by_policy"]
+        and item["availability"] != "unavailable" and item["pricing"]["status"] == "unknown"
+        and not providers.is_local(item["provider"])
+    ]
+    vision = os.getenv("NEX_VISION_PROVIDER", "mock").strip().lower()
+    if vision in ("openai", "anthropic"):
+        from vision_engine import vision_model
+
+        if not configured_rate(vision, vision_model(vision)).known:
+            names.append("Screen analysis of the Computer Agent")
+    import embedding_provider
+
+    try:
+        embeddings = embedding_provider.configured_provider()
+    except embedding_provider.EmbeddingError:
+        embeddings = None
+    if (embeddings and embeddings.name != "ollama"
+            and not configured_rate(embeddings.name, embeddings.model, output=False).known):
+        names.append("Search by meaning in Knowledge")
+    return names
+
+
+def thinking_room(db, owner, selection=None):
+    """Output tokens to allow on top of the answer, when a model that may be used thinks first."""
+    if selection is not None:
+        models = selection.model_by_provider.values()
+    else:
+        with db.read() as conn:
+            models = [
+                item["model"] for item in registry_for_connection(conn, owner)["models"]
+                if item["configuration_status"] == "configured" and item["enabled_by_policy"]
+                and item["availability"] != "unavailable"
+            ]
+    return providers.THINKING_TOKENS if any(map(providers.thinks, models)) else 0
+
+
+def _server_thinking_room():
+    for name in providers.allowed():
+        try:
+            if providers.thinks(providers.model_for(name)):
+                return providers.THINKING_TOKENS
+        except providers.ProviderError:
+            continue
+    return 0
+
+
+def ask(db, owner, kind, prompt, **options):
+    """One request with the operator's default models, outside of any task."""
+    observe = options.pop("observe", None)
+    with spending.metered(
+            db, owner, kind, server_rates(), max(1, (len(prompt) + 3) // 4),
+            options.pop("token_limit", 2048) + _server_thinking_room()) as meter:
+        def record(info):
+            meter.observe(info)
+            if observe:
+                observe(info)
+
+        return providers.generate(
+            prompt, observe=record, token_limit=meter.output_tokens, **options)
+
+
 def select(db, owner, agent, *, external_context_allowed, task_id=None,
-           required_capabilities=(), input_tokens=0, cache_safe=False):
+           required_capabilities=(), input_tokens=0, cache_safe=False, _paused=False):
     if (not isinstance(owner, str) or not owner or not isinstance(agent, dict)
             or not isinstance(agent.get("name"), str)):
         raise ModelRoutingError("configuration")
@@ -486,7 +590,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         )
         operator = _operator_metadata()
         models, permitted, credentials = _candidate_models(
-            conn, owner, agent, customer_allowed, set(providers.allowed()), operator
+            conn, owner, agent, customer_allowed, set(providers.allowed()), operator, _paused
         )
         remaining_cost = _remaining_cost(conn, owner, task_id)
         profile = conn.execute("""
@@ -511,8 +615,11 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
             pinned_provider = stored_agent["provider"]
             pinned_model = stored_agent["model"]
         cost_limit = remaining_cost
+        spending_limits = spending.limits(conn, owner)
+        spending_used = spending.spent(conn, spending_limits.payer)
 
     eligible = []
+    refusals = set()
     for item in models:
         metadata = item["metadata"]
         if mode == "local_only" and not item["local"]:
@@ -544,8 +651,25 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
             )
             if expected_cost > cost_limit:
                 continue
+        reason = spending.refusal(
+            spending_limits, spending_used, _rate(item), input_tokens,
+            metadata.get("max_output_tokens"),
+        )
+        if reason:
+            refusals.add(reason)
+            continue
         eligible.append(item)
     if not eligible:
+        for reason in ("spending_held", "spending_limit", "unpriced_model"):
+            if reason in refusals:
+                raise ModelRoutingError(reason)
+        if not _paused:
+            # After several failures a provider gets no requests for a moment. That passes by
+            # itself, so it must not look like a missing model.
+            select(db, owner, agent, external_context_allowed=external_context_allowed,
+                   task_id=task_id, required_capabilities=required_capabilities,
+                   input_tokens=input_tokens, cache_safe=cache_safe, _paused=True)
+            raise ModelRoutingError("provider_paused")
         raise ModelRoutingError("no_eligible_model")
 
     def cost(item):
@@ -606,6 +730,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
     model_map = {}
     credential_map = {}
     prices_by_provider = {}
+    rates = {}
     customer_providers = []
     for item in fallback_candidates:
         model_map.setdefault(item["provider"], item["model"])
@@ -613,6 +738,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
             "input": item["metadata"].get("input_price_micros_per_million"),
             "output": item["metadata"].get("output_price_micros_per_million"),
         })
+        rates.setdefault(item["provider"], _rate(item))
         if item["provider"] in credentials:
             credential_map[item["provider"]] = credentials[item["provider"]]
         if item["customer_credential"]:
@@ -640,7 +766,9 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         },
         max_output_tokens=min(
             32768, chosen["metadata"].get("max_output_tokens")
-            if type(chosen["metadata"].get("max_output_tokens")) is int else DEFAULT_OUTPUT_TOKENS,
+            if type(chosen["metadata"].get("max_output_tokens")) is int
+            else DEFAULT_THINKING_OUTPUT_TOKENS if providers.thinks(chosen["model"])
+            else DEFAULT_OUTPUT_TOKENS,
         ),
         input_price_micros_per_million=chosen["metadata"].get(
             "input_price_micros_per_million"
@@ -649,6 +777,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
             "output_price_micros_per_million"
         ),
         prices_by_provider=prices_by_provider,
+        rates=rates,
         cache_enabled=preferences["response_cache_enabled"] and cache_safe,
     )
 
@@ -716,7 +845,8 @@ def _cache_allowed(selection, *, cache_safe, sensitive, images, tools, response_
 def generate(db, owner, agent, prompt, *, external_context_allowed, task_id=None,
              token_limit=2048, timeout=90, stream=None, on_delta=None, observe=None, stopped=lambda: False,
              authorize=None, messages=None, response_format=None, tools=None, images=None,
-             required_capabilities=(), cache_safe=False, sensitive=True, selection=None):
+             required_capabilities=(), cache_safe=False, sensitive=True, selection=None, held=False):
+    """held: the caller already holds the cost of this call and settles it."""
     input_text = prompt if isinstance(prompt, str) else json.dumps(messages or {}, ensure_ascii=False)
     capabilities = set(required_capabilities)
     if response_format == "json":
@@ -729,15 +859,24 @@ def generate(db, owner, agent, prompt, *, external_context_allowed, task_id=None
         stream is None and os.getenv("NEX_AI_STREAM", "").strip().lower() == "true"
     ):
         capabilities.add("streaming")
+    input_estimate = max(1, (len(input_text) + 3) // 4)
     if selection is None:
-        selection = select(
-            db, owner, agent, external_context_allowed=external_context_allowed,
-            task_id=task_id, required_capabilities=capabilities,
-            input_tokens=max(1, (len(input_text) + 3) // 4), cache_safe=cache_safe,
-        )
+        try:
+            selection = select(
+                db, owner, agent, external_context_allowed=external_context_allowed,
+                task_id=task_id, required_capabilities=capabilities,
+                input_tokens=input_estimate, cache_safe=cache_safe,
+            )
+        except ModelRoutingError as exc:
+            if str(exc) == "spending_limit":
+                with db.transaction() as conn:
+                    spending.refused(conn, owner)
+            raise
     elif (not isinstance(selection, Selection)
           or (not external_context_allowed and selection.execution_mode != "local_only")):
         raise ModelRoutingError("configuration")
+    if not held:
+        token_limit += thinking_room(db, owner, selection)
     token_limit = min(token_limit, selection.max_output_tokens)
     request_for_cache = {
         "prompt": prompt,
@@ -780,8 +919,10 @@ def generate(db, owner, agent, prompt, *, external_context_allowed, task_id=None
                 on_delta(result["result"])
             return result
 
+    reports = []
+
     def record(info):
-        enriched = dict(info)
+        enriched = spending.priced(dict(info), selection.rates, input_estimate, token_limit)
         enriched["execution_mode"] = selection.execution_mode
         enriched["route_reason"] = selection.route_reason
         if info.get("outcome") == "completed":
@@ -795,23 +936,36 @@ def generate(db, owner, agent, prompt, *, external_context_allowed, task_id=None
                 )
             enriched["cost_micros"] = cost
             enriched["cost_status"] = "configured_estimate" if cost is not None else "unknown"
+        reports.append(enriched)
         if observe:
             observe(enriched)
 
-    try:
-        result = providers.generate(
+    def request(output_tokens):
+        return providers.generate(
             prompt,
             provider=selection.provider,
             candidates=selection.candidates,
             model_by_provider=selection.model_by_provider,
             credentials=selection.credentials,
             customer_providers=selection.customer_providers,
-            token_limit=token_limit, timeout=timeout, stream=stream, on_delta=on_delta,
+            token_limit=output_tokens, timeout=timeout, stream=stream, on_delta=on_delta,
             observe=record, stopped=stopped, authorize=authorize,
             messages=messages, response_format=response_format,
             tools=tools, images=images, retry_budget=PROVIDER_RETRY_BUDGET,
             health_scope=hashlib.sha256(owner.encode("utf-8")).hexdigest(),
         )
+
+    try:
+        if held:
+            result = request(token_limit)
+        else:
+            with spending.metered(
+                    db, owner, str(agent.get("name") or "AI call"), selection.rates,
+                    input_estimate, token_limit) as meter:
+                reports = meter.reports
+                result = request(meter.output_tokens)
+    except spending.SpendingLimit as exc:
+        raise ModelRoutingError(exc.code) from None
     except providers.ProviderError as exc:
         raise ModelRoutingError(str(exc)) from None
     if cache_key and not result.get("tool_calls"):

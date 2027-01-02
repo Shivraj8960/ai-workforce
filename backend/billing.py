@@ -1652,7 +1652,8 @@ def router(database, current_customer):
             organization = _organization(conn, customer["id"])
             if not organization:
                 raise HTTPException(404, "Organization not found")
-            _require_billing_manager(conn, customer["id"], organization["owner_id"])
+            if member_id != customer["id"]:  # Everybody may leave.
+                _require_billing_manager(conn, customer["id"], organization["owner_id"])
             row = conn.execute("""
                 SELECT role FROM organization_members
                 WHERE owner_id=? AND organization_id=? AND member_id=?

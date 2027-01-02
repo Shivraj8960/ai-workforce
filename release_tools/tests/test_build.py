@@ -33,6 +33,10 @@ class BuildTests(unittest.TestCase):
             self.assertIn("local_agent/__main__.py", files)
             self.assertFalse(any("/tests/" in n or n.endswith(".env") for n in files))
 
+    def test_agent_bundle_has_every_module(self):
+        modules = {path.name for path in (ROOT / "local_agent").glob("*.py")}
+        self.assertEqual({name for name in build.AGENT_FILES if name.endswith(".py")}, modules)
+
     def test_existing_output_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "existing"

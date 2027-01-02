@@ -54,8 +54,11 @@
             <nav class="nav" aria-label="Customer">
                 <button class="nav-item" type="button" data-icon="▦" data-view="Customer Workspace">Customer Workspace</button>
                 <button class="nav-item" type="button" data-icon="▦" data-view="Projects">Projects &amp; Kanban</button>
+                <button class="nav-item" type="button" data-icon="⚭" data-view="Shared with team">Shared with team</button>
                 <button class="nav-item" type="button" data-icon="$" data-view="Billing &amp; Team">Billing &amp; Team</button>
                 <button class="nav-item" type="button" data-icon="⚙" data-view="Account">Account</button>
+                <button class="nav-item" type="button" data-icon="?" data-view="Help">Help</button>
+                <button class="nav-item" type="button" data-icon="▥" data-view="Platform" hidden>Platform</button>
             </nav>
 
             <footer class="sidebar-footer">
@@ -95,6 +98,8 @@
                 </div>
                 <div class="status"><span class="dot" id="headerStatusDot"></span><span id="headerBackendStatus">Checking workspace…</span></div>
             </header>
+
+            <section class="card first-task" id="firstTask" aria-labelledby="firstTaskTitle" hidden></section>
 
             <section class="command-hero" aria-labelledby="commandTitle">
                 <div class="hero-copy">
@@ -190,8 +195,11 @@
     </dialog>
 
     <script src="session.js"></script>
+    <script src="legal.js"></script>
     <script src="account.js"></script>
     <script src="workforce.js"></script>
+    <script src="builder.js"></script>
+    <script src="scores.js"></script>
     <script src="knowledge.js"></script>
     <script src="computer.js"></script>
     <script src="models.js"></script>
@@ -199,6 +207,10 @@
     <script src="automations.js"></script>
     <script src="steps.js"></script>
     <script src="billing.js"></script>
+    <script src="team.js"></script>
+    <script src="first-task.js"></script>
+    <script src="support.js"></script>
+    <script src="platform.js"></script>
     <script src="app.js?v=8"></script>
 </body>
 </html>

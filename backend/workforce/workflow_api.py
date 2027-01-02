@@ -3,16 +3,20 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
+from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import Field
 
 import accounts
+import model_gateway
 from accounts import Input
 from billing import consume_entitlement
 from database import identity
@@ -123,16 +127,19 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
     plan = add_attachment_tasks(
         planning.build_plan(
             workflow["objective"], analysis, agent_names,
-            agent_tools.roster(workforce.conn, workforce.owner_id),
+            agent_tools.roster(workforce.conn, workforce.owner_id), workflow["token_budget"],
         ), attachments, agent_names,
     )
     plan = _with_computer(plan, analysis, workflow["token_budget"])
     return planning.validate_plan(workforce.conn, workforce.owner_id, workflow, plan)
 
 
-def router(repository, current_customer):
+def router(repository, current_customer, database):
     api = APIRouter()
     current = Depends(current_customer)
+
+    def ask_planner(customer):
+        return partial(model_gateway.ask, database(), customer["id"], "Planner")
 
     @api.post("/workflows/analyze", status_code=201)
     def analyze(body: planning.Objective, customer=current):
@@ -155,14 +162,15 @@ def router(repository, current_customer):
                 raise HTTPException(422, "Selected agents must belong to this workspace")
             selected_names = [available[name.casefold()] for name in body.agent_names]
         analysis = planning.analyze_objective(body.objective)
+        ask = ask_planner(customer)
         if body.planner_provider:
             plan = planning.generate_plan(
                 body.objective, analysis, selected_names, provider=body.planner_provider,
-                token_budget=body.token_budget, roster=roster,
+                token_budget=body.token_budget, roster=roster, ask=ask,
             )
         else:
             plan = planning.generate_plan(
-                body.objective, analysis, selected_names, token_budget=body.token_budget, roster=roster,
+                body.objective, analysis, selected_names, token_budget=body.token_budget, roster=roster, ask=ask,
             )
         plan = add_attachment_tasks(plan, attachments, selected_names)
         if attachments:
@@ -202,6 +210,7 @@ def router(repository, current_customer):
     @api.put("/workflows/{workflow_id}/objective")
     def clarify(workflow_id: str, body: Clarification, customer=current):
         analysis = planning.analyze_objective(body.objective)
+        ask = ask_planner(customer)
         with repository(Workforce, customer) as workforce:
             prior = Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             names = [r["name"] for r in workforce.conn.execute(
@@ -214,7 +223,7 @@ def router(repository, current_customer):
             roster = agent_tools.roster(workforce.conn, workforce.owner_id)
         attachments = _readable(files)
         plan = planning.generate_plan(
-            body.objective, analysis, names, token_budget=prior["token_budget"], roster=roster,
+            body.objective, analysis, names, token_budget=prior["token_budget"], roster=roster, ask=ask,
         )
         plan = add_attachment_tasks(plan, attachments, names)
         if attachments:
@@ -231,11 +240,25 @@ def router(repository, current_customer):
                 workflow_id, body.objective, analysis, plan
             )}
 
+    @api.get("/workforce/plan-options")
+    def plan_options(customer=current):
+        """What a plan edited by hand may use today: employees and the tools each of them may hold."""
+        with repository(Workforce, customer) as workforce:
+            roster = agent_tools.roster(workforce.conn, workforce.owner_id)
+        attachments = agent_tools.lookup("read_attachment").specialists
+        return {
+            "agents": [{"name": name, **agent, "reads_attachments": agent["specialty"] in attachments}
+                       for name, agent in roster.items()],
+            "formats": [extension for extension, _ in planning.DELIVERABLE_TYPES.values()],
+            "max_tasks": planning.MAX_TASKS,
+        }
+
     @api.put("/workflows/{workflow_id}/plan")
-    def edit_plan(workflow_id: str, body: planning.Plan, customer=current):
+    def edit_plan(workflow_id: str, body: planning.Plan, version: int | None = Query(default=None, ge=1),
+                  customer=current):
         with repository(Workforce, customer, write=True) as workforce:
             workflow = Workflows(workforce.conn, workforce.owner_id)
-            return {"workflow": workflow.update_plan(workflow_id, body)}
+            return {"workflow": workflow.update_plan(workflow_id, body, version)}
 
     @api.post("/workflows/{workflow_id}/approve")
     def approve_plan(workflow_id: str, customer=current):
@@ -255,7 +278,7 @@ def router(repository, current_customer):
             failures = workflows.failures(workflow_id)
             roster = agent_tools.roster(workforce.conn, workforce.owner_id)
         # A model may propose how to split the failed tasks. It is called outside the transaction.
-        suggestions = planning.suggest_steps(plan, failures, roster)
+        suggestions = planning.suggest_steps(plan, failures, roster, ask_planner(customer))
         with repository(Workforce, customer, write=True) as workforce:
             return {"workflow": Workflows(workforce.conn, workforce.owner_id).request_replan(workflow_id, suggestions)}
 
@@ -270,7 +293,8 @@ def router(repository, current_customer):
             Workflows(workforce.conn, workforce.owner_id).get(workflow_id)
             rows = workforce.conn.execute("""
                 SELECT d.id,d.task_id,d.agent,d.format,d.content_type,d.size,d.sha256,
-                    d.criteria_json,d.qa_json,d.accepted,d.created_at,d.file_id,f.name
+                    d.criteria_json,d.qa_json,d.accepted,d.created_at,d.file_id,f.name,
+                    (SELECT good FROM task_ratings r WHERE r.owner_id=d.owner_id AND r.task_id=d.task_id) AS good
                 FROM workflow_deliverables d JOIN customer_files f
                   ON f.owner_id=d.owner_id AND f.id=d.file_id
                 WHERE d.owner_id=? AND d.workflow_id=?
@@ -336,29 +360,39 @@ def router(repository, current_customer):
             ).fetchone():
                 raise HTTPException(404, "Workflow not found")
 
+        def look(cursor, touch):
+            # The session is checked every time. Writing that it is in use now and then is enough:
+            # only one request at a time may write.
+            with repository(Workforce, customer, write=touch) as workforce:
+                conn = workforce.conn
+                if not identity.revalidate(conn, customer, touch=touch):
+                    return None
+                return conn.execute("""
+                    SELECT id,task_id,kind,payload,created_at FROM workflow_events
+                    WHERE owner_id=? AND workflow_id=? AND id>? ORDER BY id LIMIT 100
+                """, (customer["id"], workflow_id, cursor)).fetchall(), conn.execute(
+                    "SELECT status FROM workflows WHERE owner_id=? AND id=?",
+                    (customer["id"], workflow_id),
+                ).fetchone()
+
         async def events():
             cursor = after
             deadline = time.monotonic() + 3600
+            touched = -math.inf
             while time.monotonic() < deadline:
+                touch = time.monotonic() - touched >= 30
+                if touch:
+                    touched = time.monotonic()
                 if await request.is_disconnected():
                     return
                 try:
-                    # Revalidation refreshes sessions.last_seen, so this must be a
-                    # writable transaction even though the workflow reads are read-only.
-                    with repository(Workforce, customer, write=True) as workforce:
-                        conn = workforce.conn
-                        if not identity.revalidate(conn, customer):
-                            return
-                        rows = conn.execute("""
-                            SELECT id,task_id,kind,payload,created_at FROM workflow_events
-                            WHERE owner_id=? AND workflow_id=? AND id>? ORDER BY id LIMIT 100
-                        """, (customer["id"], workflow_id, cursor)).fetchall()
-                        state = conn.execute(
-                            "SELECT status FROM workflows WHERE owner_id=? AND id=?",
-                            (customer["id"], workflow_id),
-                        ).fetchone()
+                    # Not on the event loop: waiting for the database would stop everybody's requests.
+                    found = await run_in_threadpool(look, cursor, touch)
                 except HTTPException:
                     return
+                if found is None:
+                    return
+                rows, state = found
                 for row in rows:
                     cursor = row["id"]
                     data = {

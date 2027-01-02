@@ -15,11 +15,11 @@ sys.path.insert(0, str(ROOT))
 from deploy import release
 
 AGENT_FILES = {
-    "__init__.py", "__main__.py", "browser_runtime.py", "capabilities.py",
+    "__init__.py", "__main__.py", "apps.py", "browser_runtime.py", "capabilities.py",
     "config.py", "connection.py", "credentials.py", "desktop_runtime.py",
-    "executor.py", "file_store.py", "identity.py", "main.py", "pairing.py",
-    "security.py", "state_store.py", "wayland_portal.py", "README.md",
-    "requirements.txt", "constraints.txt",
+    "executor.py", "file_store.py", "folders.py", "identity.py", "main.py", "pairing.py",
+    "private_files.py", "security.py", "sign_ins.py", "state_store.py", "wayland_portal.py",
+    "windows_desktop.py", "windows_fields.py", "README.md", "requirements.txt", "constraints.txt",
 }
 TOOLS = {
     "release_tools/containers/backend.Dockerfile": "backend-context/Dockerfile",

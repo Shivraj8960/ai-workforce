@@ -58,7 +58,8 @@ def start_session(conn, owner):
     return _issue(conn, account, sid, access_id, now, deadline)
 
 
-def authenticate(conn, claims):
+def valid(conn, claims, *, touch=False):
+    """The customer of a session that may be used now. Touching it keeps it from expiring."""
     now = int(time.time())
     if claims["exp"] <= now:
         return None
@@ -71,16 +72,21 @@ def authenticate(conn, claims):
     """, (claims["sub"], claims["sid"], claims["jti"], now, now-IDLE_SECONDS)).fetchone()
     if not enabled(row):
         return None
-    conn.execute("UPDATE sessions SET last_seen=? WHERE owner_id=? AND id=?",
-                 (now, row["id"], row["session_id"]))
+    if touch:
+        conn.execute("UPDATE sessions SET last_seen=? WHERE owner_id=? AND id=? AND last_seen<?",
+                     (now, row["id"], row["session_id"], now - 15))
     return dict(row, access_expires_at=claims["exp"])
 
 
-def revalidate(conn, customer):
-    return authenticate(conn, {
+def authenticate(conn, claims):
+    return valid(conn, claims, touch=True)
+
+
+def revalidate(conn, customer, *, touch=True):
+    return valid(conn, {
         "sub": customer["id"], "sid": customer["session_id"], "jti": customer["access_id"],
         "exp": customer["access_expires_at"],
-    })
+    }, touch=touch)
 
 
 def revoke(conn, owner, session_id=None):
