@@ -23,7 +23,7 @@ class AuditPolicyTests(unittest.TestCase):
 
         def names(file, pattern):
             return {name.lower() for name in re.findall(pattern, (backend / file).read_text())}
-        wanted = names("requirements.txt", r"(?m)^([\w.-]+)")
+        wanted = names("requirements.txt", r"(?m)^(\w[\w.-]*)")
         self.assertTrue(wanted)
         self.assertEqual(wanted - names("requirements.lock", r"(?m)^([\w.-]+)=="), set())
 
