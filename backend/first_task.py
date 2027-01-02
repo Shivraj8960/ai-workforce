@@ -43,7 +43,7 @@ def _model(db, owner):
             return str(exc)
 
     code = refusal(allowed)
-    if code is None:
+    if code in (None, "provider_paused"):  # A pause is over before the first plan is approved.
         return {"ready": True, "problem": None, "message": None}
     if not allowed and code == "no_eligible_model" and refusal(True) != code:
         return {"ready": False, "problem": "permission", "message": (

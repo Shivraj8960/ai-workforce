@@ -325,8 +325,10 @@ for little of it (`NEX_AI_THINKING_EFFORT`: `low`, `medium` or `high`) and allow
 OpenAI offers tools for its newest models only on another interface, so their
 tool-calling evaluation under AI Models can fail. Work of employees does not need it.
 
-When a provider asks to slow down, a task waits up to 65 seconds for each call, and that
-time does not count against the task. Rate limits of free plans can still be too small
+When a provider asks to slow down or answers with an error of its own, a task waits up to
+155 seconds for each call (20, 45 and 90). That time does not count against the task, and the
+refused requests do not count against its token budget. After three failures in a row a
+provider gets no requests for 30 seconds; tasks wait for that too. Rate limits of free plans can still be too small
 for several tasks at once.
 
 Provider credentials belong in the backend's secret manager/environment, never

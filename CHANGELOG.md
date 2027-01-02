@@ -7,7 +7,9 @@
 - Fixed: every current OpenAI model refused our requests, for tasks and for screenshots.
 - Models that think first get room for it, so that answers are not cut off.
   `NEX_AI_THINKING_EFFORT` sets how much they think.
-- Tasks wait and go on when an AI provider asks to slow down, instead of failing. A retired
+- Tasks wait and go on when an AI provider asks to slow down or has a problem of its own,
+  instead of failing. Requests that a provider refused no longer use up the token budget. A
+  provider that is paused after several failures is no longer reported as a missing model. A retired
   model is named as the reason, and no longer keeps the fallback from being used.
 - Security: a browser window that leaves the websites of a plan is closed, and the page
   is checked again before an approved list of steps goes on in an open window.

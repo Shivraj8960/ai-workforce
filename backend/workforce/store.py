@@ -402,6 +402,9 @@ class Workforce(Owned):
         """Replace a pre-call reservation with measured or conservative usage."""
         if not claim or not reservation:
             return
+        spending.settle(self.conn, reservation.get("spending"), observations)
+        refused = bool(observations) and all(map(spending.free, observations))
+        observations = [item for item in observations if not spending.free(item)]
         reported = all(
             type(item.get("input_tokens")) is int and type(item.get("output_tokens")) is int
             for item in observations
@@ -427,7 +430,8 @@ class Workforce(Owned):
             )
         )
         cost = sum(known_costs) if cost_is_known else reservation["cost_micros"]
-        spending.settle(self.conn, reservation.get("spending"), observations)
+        if refused:  # Otherwise waiting for a busy provider would use up the budget.
+            tokens = cost = 0
 
         changed = self.conn.execute("""
             UPDATE tasks SET tokens_used=tokens_used+?,

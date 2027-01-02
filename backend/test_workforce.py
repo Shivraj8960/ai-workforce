@@ -879,22 +879,28 @@ def test_revision_three_offline_upgrade_retains_roles_and_records(monkeypatch, t
         assert old.execute("PRAGMA user_version").fetchone()[0] == 3
 
 
-def busy_provider(monkeypatch, refusals):
-    """A provider that asks to slow down for a number of requests."""
+def busy_provider(monkeypatch, refusals, problem="rate_limited"):
+    """A provider that refuses a number of requests."""
     from workforce import engine
 
     seen, pauses = [], []
+    providers.reset_health()
 
     def request(*args, **kwargs):
         seen.append(args[7])
         if len(seen) <= refusals:
-            raise providers.ProviderError("rate_limited")
+            raise providers.ProviderError(problem)
         return {"result": "Done", "input_tokens": 4, "output_tokens": 5, "tool_calls": [], "estimated": False}
 
     monkeypatch.setattr(providers, "_request", request)
     monkeypatch.setattr(providers.random, "uniform", lambda *_: 0)
-    monkeypatch.setattr(engine.Execution, "pause", lambda self, seconds: pauses.append(seconds))
+    monkeypatch.setattr(engine.Execution, "pause", lambda self, seconds: pauses.append(seconds) or seconds)
     return seen, pauses
+
+
+def used_tokens():
+    with Database(main.DATABASE).read() as conn:
+        return conn.execute("SELECT sum(tokens_used) FROM tasks").fetchone()[0]
 
 
 def test_a_task_waits_when_the_provider_asks_to_slow_down(team, monkeypatch):
@@ -902,13 +908,53 @@ def test_a_task_waits_when_the_provider_asks_to_slow_down(team, monkeypatch):
     seen, pauses = busy_provider(monkeypatch, 4)  # Each call is repeated once at once.
     assert result(team.run(team.job("Draft copy"))) == "Done"
     assert pauses == [20, 45] and len(seen) == 5
+    assert used_tokens() == 9  # Refused requests cost nothing.
 
 
 def test_a_provider_without_room_fails_the_task_with_the_reason(team, monkeypatch):
     seen, pauses = busy_provider(monkeypatch, 99)
     data = team.run(team.job("Draft copy"))
     assert data["task"]["status"] == "failed" and "usage limit is reached" in result(data)
-    assert pauses == [20, 45] and len(seen) == 6
+    assert pauses == [20, 45, 90] and len(seen) == 8
+
+
+def test_a_task_waits_while_the_provider_has_a_problem(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 1})
+    seen, pauses = busy_provider(monkeypatch, 5, "temporary")  # Two tries at once, each repeated once.
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20] and len(seen) == 6
+    assert used_tokens() == 9
+
+
+def test_a_provider_that_stays_broken_fails_the_task_with_the_reason(team, monkeypatch):
+    team("/agents/Writer/configure", {"timeout_seconds": 90, "retries": 0})
+    seen, pauses = busy_provider(monkeypatch, 99, "temporary")
+    data = team.run(team.job("Draft copy"))
+    assert data["task"]["status"] == "failed" and "Try again in a few minutes" in result(data)
+    assert pauses == [20, 45, 90] and len(seen) == 6  # The last wait met the closed breaker.
+
+
+@pytest.mark.parametrize("limit", [None, 1_000_000])
+def test_a_new_task_waits_until_a_paused_provider_may_be_used_again(team, monkeypatch, limit):
+    from model_gateway import record_provider_health
+    from workforce import engine
+
+    seen, pauses = busy_provider(monkeypatch, 0)
+    with Database(main.DATABASE).transaction() as conn:
+        for _ in range(3):
+            record_provider_health(conn, "a", "ollama", "temporary")
+        conn.execute("INSERT INTO ai_spending_limits(owner_id,customer_micros) VALUES ('a',?)", (limit,))
+
+    def pause(self, seconds):
+        pauses.append(seconds)
+        assert not seen
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE ai_provider_circuit_breakers SET open_until=0")
+        return seconds
+
+    monkeypatch.setattr(engine.Execution, "pause", pause)
+    assert result(team.run(team.job("Draft copy"))) == "Done"
+    assert pauses == [20] and len(seen) == 1
 
 
 def test_a_waiting_task_keeps_its_lease_and_can_be_stopped(team, monkeypatch):

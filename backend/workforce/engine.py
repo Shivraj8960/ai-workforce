@@ -32,7 +32,16 @@ log = logging.getLogger("nex.work")
 
 MAX_CORRECTIONS = 2
 FILE_OUTPUT_TOKENS = 8192
-BUSY_WAITS = (20, 45)  # Seconds to wait when the AI provider asks to slow down.
+# Seconds to wait when the AI provider asks to slow down or has a problem. Together they are
+# longer than the 30 seconds in which a provider gets no requests after several failures.
+BUSY_WAITS = (20, 45, 90)
+PAUSED = {"circuit_open", "provider_paused"}
+
+
+class ProviderPaused(Exception):
+    """No request may go to the provider for a moment."""
+
+
 LONG_TASK_FACTOR = 5  # Drafting, tools, review and corrections are separate calls.
 TEST_OUTPUT_CHARS = 4000
 REVIEW_EVIDENCE_CHARS = 6000
@@ -179,10 +188,17 @@ class Execution:
         deadline = min(self.deadline, time.monotonic() + agent["timeout_seconds"])
         attempt, busy = 0, iter(() if tool else BUSY_WAITS)
         while True:
+            try:
+                token_limit, budget_error, reservation = self.resource_allowance(
+                    agent, description, context, tool, review=review
+                )
+            except ProviderPaused:
+                if (seconds := next(busy, None)) is None:
+                    return {"status": "failed", "result": FAILURES["provider_paused"],
+                            "failure_analysis": {"failure_type": "provider_paused"}}
+                deadline += self.pause(seconds)
+                continue
             self.attempts += 1
-            token_limit, budget_error, reservation = self.resource_allowance(
-                agent, description, context, tool, review=review
-            )
             if budget_error:
                 return {"status": "failed", "result": budget_error,
                         "failure_analysis": {"failure_type": "resource_limit"}}
@@ -259,16 +275,14 @@ class Execution:
                                       (result["status"], self.owner))
             if result["status"] == "completed":
                 return result
-            if outcome.get("failure_type") == "rate_limited":
-                seconds = next(busy, None)
-                if seconds is None:
+            problem = outcome.get("failure_type")
+            again = result.get("retryable") and attempt < retries and time.monotonic() < deadline
+            if (problem == "rate_limited" or problem in PAUSED or problem == "temporary" and not again):
+                if (seconds := next(busy, None)) is None:
                     return result
-                # Waiting is not work, so it does not use up the time for the task.
-                deadline += seconds
-                self.deadline += seconds
-                self.pause(seconds)
+                deadline += self.pause(seconds)
                 continue
-            if not result.get("retryable") or attempt == retries or time.monotonic() >= deadline:
+            if not again:
                 return result
             self.update("Retrying", 15, ("Manager", agent["name"], "retry", f"Retry {attempt+1}"))
             context += "\nPrevious provider call failed. Retry the same request."
@@ -276,12 +290,17 @@ class Execution:
             attempt += 1
 
     def pause(self, seconds):
-        """Keep the task while the AI provider has no room. Stopping it still works."""
+        """Keep the task while the AI provider has no room. Stopping it still works.
+
+        Waiting is not work, so it does not use up the time for the task.
+        """
+        self.deadline += seconds
         until = time.monotonic() + seconds
         self.update("Waiting for the AI provider", 25)
         while (left := until - time.monotonic()) > 0:
             self.heartbeat()
             time.sleep(min(2, left))
+        return seconds
 
     def resource_allowance(self, agent, description, context, tool, *, review=False):
         """Reserve a conservative input envelope and hard-cap provider output."""
@@ -324,6 +343,8 @@ class Execution:
                     model_selection = choose(required_capabilities=("text_generation",))
             except ModelRoutingError as exc:
                 code = str(exc)
+                if code == "provider_paused":
+                    raise ProviderPaused from exc
                 if code == "spending_limit":
                     with self.db.transaction() as conn:
                         spending.refused(conn, self.owner)

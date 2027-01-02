@@ -412,6 +412,7 @@ def extract_handoff_context(result: str) -> str:
     return handoff
 
 
+_BUSY = "The AI provider has a problem or too much to do at the moment. Try again in a few minutes."
 FAILURES = {
     **spending.MESSAGES,
     "no_eligible_model": (
@@ -424,6 +425,13 @@ FAILURES = {
     ),
     "rate_limited": (
         "The AI provider's usage limit is reached. Try again later, or raise the limit at the provider."
+    ),
+    "temporary": _BUSY,
+    "circuit_open": _BUSY,
+    "provider_paused": _BUSY,
+    "timeout": (
+        "The AI model took too long to answer. Try again, give the employee more time in its "
+        "profile, or use a faster model."
     ),
     "model_unavailable": (
         "The AI provider does not offer this model any more. Choose another one under AI Models."

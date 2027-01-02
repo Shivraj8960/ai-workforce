@@ -407,7 +407,7 @@ def _stored_agent_preference(conn, owner, agent_name):
     """, (owner, agent_name)).fetchone()
 
 
-def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, operator):
+def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, operator, paused=False):
     stored_rows = conn.execute("""
         SELECT * FROM ai_models WHERE owner_id=? ORDER BY provider,model
     """, (owner,)).fetchall()
@@ -426,7 +426,7 @@ def _candidate_models(conn, owner, agent, customer_allowed, server_allowed, oper
             SELECT 1 FROM ai_provider_circuit_breakers
             WHERE owner_id=? AND provider=? AND open_until>unixepoch()
         """, (owner, provider)).fetchone()
-        if circuit:
+        if circuit and not paused:
             continue
         if provider not in permitted:
             permitted.append(provider)
@@ -570,7 +570,7 @@ def ask(db, owner, kind, prompt, **options):
 
 
 def select(db, owner, agent, *, external_context_allowed, task_id=None,
-           required_capabilities=(), input_tokens=0, cache_safe=False):
+           required_capabilities=(), input_tokens=0, cache_safe=False, _paused=False):
     if (not isinstance(owner, str) or not owner or not isinstance(agent, dict)
             or not isinstance(agent.get("name"), str)):
         raise ModelRoutingError("configuration")
@@ -590,7 +590,7 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         )
         operator = _operator_metadata()
         models, permitted, credentials = _candidate_models(
-            conn, owner, agent, customer_allowed, set(providers.allowed()), operator
+            conn, owner, agent, customer_allowed, set(providers.allowed()), operator, _paused
         )
         remaining_cost = _remaining_cost(conn, owner, task_id)
         profile = conn.execute("""
@@ -663,6 +663,13 @@ def select(db, owner, agent, *, external_context_allowed, task_id=None,
         for reason in ("spending_held", "spending_limit", "unpriced_model"):
             if reason in refusals:
                 raise ModelRoutingError(reason)
+        if not _paused:
+            # After several failures a provider gets no requests for a moment. That passes by
+            # itself, so it must not look like a missing model.
+            select(db, owner, agent, external_context_allowed=external_context_allowed,
+                   task_id=task_id, required_capabilities=required_capabilities,
+                   input_tokens=input_tokens, cache_safe=cache_safe, _paused=True)
+            raise ModelRoutingError("provider_paused")
         raise ModelRoutingError("no_eligible_model")
 
     def cost(item):

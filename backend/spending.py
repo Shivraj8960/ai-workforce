@@ -35,7 +35,7 @@ MESSAGES = {
 _FREE = frozenset({
     "authentication", "rate_limited", "temporary", "request_rejected", "configuration", "circuit_open",
     "model_unavailable", "invalid_request", "input_limit", "unsent", "no_eligible_model", "manual_model_required",
-    "agent_unavailable", "unsupported_capability", "external_context_not_authorized",
+    "provider_paused", "agent_unavailable", "unsupported_capability", "external_context_not_authorized",
     *MESSAGES,
 })
 
@@ -191,6 +191,11 @@ def priced(info, rates, input_tokens, output_tokens):
         known = rate.cost(info.get("input_tokens", 0), info.get("output_tokens", 0))
         amount = None if amount is None or known is None else amount + known
     return {**info, "spent_micros": amount, "server_key": rate.server}
+
+
+def free(info):
+    """Whether a provider surely charges nothing for this call."""
+    return info.get("outcome") in _FREE and not info.get("uncertain_attempts")
 
 
 def settle(conn, number, reports):
