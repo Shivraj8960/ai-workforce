@@ -1,14 +1,20 @@
 """Which programs open_app finds and starts on each system."""
 
+import base64
 import os
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from PIL import Image
+
 from local_agent import apps
+from local_agent.desktop_runtime import MAX_SCREENSHOT_BYTES, DesktopRuntime
 from local_agent.executor import CommandExecutor, local_capabilities
 
 
@@ -36,7 +42,9 @@ class AppTests(unittest.TestCase):
                 start.assert_not_called()
 
     def test_macos_opens_only_the_program_that_was_found(self):
-        with tempfile.TemporaryDirectory() as home, on("Darwin"), patch.object(Path, "home", return_value=Path(home)):
+        with tempfile.TemporaryDirectory() as home, on("Darwin"), \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(apps, "_MACOS_FOLDER", Path(home) / "none"):  # This Mac may have the program.
             self.assertIsNone(apps.find_app("google-chrome"))
             program = Path(home) / "Applications" / "Google Chrome.app"
             program.mkdir(parents=True)
@@ -91,7 +99,9 @@ class AppTests(unittest.TestCase):
                 process = real(command, **options)
                 process.wait(20)
                 return process
-            with patch.object(apps, "find_app", return_value="x"), patch.object(apps.subprocess, "Popen", run):
+            # macOS starts programs in its own way, see the test above.
+            with on("Windows" if os.name == "nt" else "Linux"), patch.object(apps, "find_app", return_value="x"), \
+                    patch.object(apps.subprocess, "Popen", run):
                 return apps.start_app("firefox")
 
         with self.assertRaisesRegex(RuntimeError, "exited before"):
@@ -101,6 +111,20 @@ class AppTests(unittest.TestCase):
         else:
             with self.assertRaisesRegex(RuntimeError, "exited before"):
                 start(hands_over)
+
+
+class ScreenshotSizeTests(unittest.TestCase):
+    def test_a_screen_full_of_detail_gets_smaller_instead_of_failing(self):
+        data = BytesIO()
+        Image.frombytes("RGB", (1024, 768), random.Random(1).randbytes(1024 * 768 * 3)).resize(
+            (1920, 1080), Image.Resampling.BICUBIC).save(data, format="PNG")
+        result = DesktopRuntime._encode_screenshot(
+            data.getvalue(), capture_source="x", coordinate_space="x",
+            desktop_dimensions={"width": 1920, "height": 1080})
+        encoded = base64.b64decode(result["image_base64"])
+        self.assertLessEqual(len(encoded), MAX_SCREENSHOT_BYTES)
+        self.assertEqual(Image.open(BytesIO(encoded)).size, (result["image_width"], result["image_height"]))
+        self.assertAlmostEqual(result["image_to_coordinate_scale_x"], result["image_width"] / 1920, 3)
 
 
 class OfferedFeatureTests(unittest.TestCase):
