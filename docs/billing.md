@@ -1,6 +1,6 @@
 # Billing and team workspace
 
-Billing is stored in the application's SQLite database at schema revision 18.
+Billing is stored in the application's SQLite database at schema revision 24.
 An existing revision-11 database is not migrated automatically at startup; use
 the existing approved offline backup/migration procedure before deploying this
 code. No live database migration is part of the implementation or test flow.
@@ -115,6 +115,41 @@ checks capacity and consumes the token atomically with membership creation.
 Team members can see organization billing data; only the owner and billing
 admins can manage it.
 
+Everybody except the owner can leave a team with the same call that removes a member:
+`DELETE /billing/organization/members/{id}` with their own ID.
+
+## Sharing inside a team
+
+Every project, employee and file belongs to one customer. Membership alone shows nothing.
+A customer shares single things under **Shared with team**, and teammates can look at them
+and make their own copy. They can never change, run, approve or delete the original.
+
+| Shared | Teammates see | Never shown |
+| --- | --- | --- |
+| Project | name, goal, the objective and status of its workflows, task titles with employee and status, accepted deliverables | plans, task descriptions and results, messages, approvals, attached files |
+| Employee | name, role, goal, specialty, instructions | memory, history, provider and model settings |
+| File | name, size, content | |
+
+- `GET /team/shares` lists what the team shares and what the customer shares.
+- `POST /team/shares` takes `kind` (`project`, `employee` or `file`) and `item_id` (the name
+  of an employee). Sharing again returns the same share with HTTP 200. The limit is 500 for
+  each customer.
+- `GET /team/shares/{id}`, `GET /team/shares/{id}/files/{file_id}` and
+  `POST /team/shares/{id}/copy` (`file_id` for a file) work for current teammates only.
+  Everybody else gets HTTP 404.
+- `DELETE /team/shares/{id}` ends a share. Only the person who shared can do it.
+
+A copy belongs to the person who made it, counts against that person's limits and runs with
+that person's keys, budget and approvals. It stays when the share ends. An employee's
+instructions come from somebody else, so the page shows them before they can be copied.
+
+`backend/team.py` is the only module that reads across customers for teammates. The database
+ties a share to the membership of its owner and to the thing itself, so leaving the team or
+deleting the thing ends the share at once, and returning does not bring it back. Nothing is
+shared by a deactivated account.
+
+## Notifications and pricing
+
 Billing, subscription, refund, and team activity appears in the authenticated
 in-app notification list. Only team invitations trigger email in this workspace.
 
@@ -127,4 +162,4 @@ queries.
 
 Billing tests use temporary databases, synthetic accounts, a loopback SMTP sink,
 and signed local payloads. Migration, restore, integrity, and rollback coverage
-uses temporary synthetic databases and includes migration to revision 18.
+uses temporary synthetic databases and includes migration to revision 24.

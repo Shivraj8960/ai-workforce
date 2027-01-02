@@ -343,7 +343,7 @@ def build_plan(objective, analysis, agent_names, roster=None):
     )
 
 
-def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000, roster=None):
+def generate_plan(objective, analysis, agent_names, *, provider=None, token_budget=50000, roster=None, ask=None):
     """Use a server-opted-in model planner, with schema validation and safe fallback."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         analysis["planning_method"] = "bounded_rules"
@@ -384,7 +384,7 @@ def generate_plan(objective, analysis, agent_names, *, provider=None, token_budg
         options = {"stream": False, "token_limit": 4096}
         if provider is not None:
             options["provider"] = provider
-        raw = providers.generate(prompt, **options)["result"]
+        raw = (ask or providers.generate)(prompt, **options)["result"]
         # The customer's own wording is authoritative, whatever the model echoed.
         candidate = Plan.model_validate({**json.loads(unfence(raw)), "objective": objective})
         # Provider estimates may not lower the deterministic reserve.
@@ -423,7 +423,7 @@ class Steps(Input):
     steps: list[Step] = Field(min_length=1, max_length=3)
 
 
-def suggest_steps(plan, failures, roster):
+def suggest_steps(plan, failures, roster, ask=None):
     """Ask the configured planner how to split failed tasks. An unusable answer is ignored."""
     if os.getenv("NEX_AI_PLAN_WITH_PROVIDER", "").strip().lower() != "true":
         return {}
@@ -450,7 +450,7 @@ def suggest_steps(plan, failures, roster):
                 "assigned_to": item.assigned_to, "failure": reason}, ensure_ascii=False)
         )
         try:
-            raw = providers.generate(prompt, stream=False, token_limit=2048)["result"]
+            raw = (ask or providers.generate)(prompt, stream=False, token_limit=2048)["result"]
             steps = Steps.model_validate(json.loads(unfence(raw))).steps
         except Exception:
             continue
@@ -527,7 +527,8 @@ def add_computer_task(plan, request, token_budget):
         assigned_to="Computer Agent",
         dependencies=[] if first else [task.key for task in plan.tasks if task.key not in needed][:16],
         priority="high" if first else "medium",
-        computer=computer_work.Grant(device_record_id=request.device_record_id, hosts=request.hosts), review=False,
+        computer=computer_work.Grant.model_validate(request.model_dump(include=set(computer_work.Grant.model_fields))),
+        review=False,
         completion_criteria=["Report only what the pages showed and which steps were really done."],
         # It reads pages and writes a new list of steps after each look.
         estimated_tokens=max(4096, min(20000, room)), estimated_seconds=300, retry_limit=1,

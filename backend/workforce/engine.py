@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -9,10 +10,13 @@ import uuid
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from functools import partial
 
 from fastapi import HTTPException
 
-from agent_executor import strip_handoff
+import spending
+import work_updates
+from agent_executor import FAILURES, strip_handoff
 from database import identity
 from database.repositories import Conflict, Customers
 from database.tasks import Tasks
@@ -22,6 +26,8 @@ from . import agent_tools, artifacts, code_runner, computer_work, connections, t
 from .attachments import AttachmentError
 from .store import Workforce, text_result
 from .workflows import Workflows
+
+log = logging.getLogger("nex.work")
 
 
 MAX_CORRECTIONS = 2
@@ -199,6 +205,8 @@ class Execution:
                     except AttachmentError as exc:
                         return {"status": "failed", "result": str(exc)}
                     except Exception:
+                        # Often a site that does not answer, so not an error of the server.
+                        log.warning("A tool failed: %s", tool, exc_info=True)
                         return {"status": "failed", "result": "Tool failed or unavailable."}
                     return {"status": "completed", "provider": "tool:" + tool, "result": result}
                 # A colleague's provider may differ from the one that was cleared for this task.
@@ -222,6 +230,7 @@ class Execution:
                         "task_id": self.task.id,
                         "external_context_allowed": self.work.external_context_allowed,
                         "selection": reservation.get("model_selection") if reservation else None,
+                        "held": True,
                     },
                 })
 
@@ -270,24 +279,38 @@ class Execution:
                 FROM tasks t LEFT JOIN workflows w ON w.owner_id=t.owner_id AND w.id=t.workflow_id
                 WHERE t.owner_id=? AND t.id=? AND t.run_id=? AND t.status='running'
             """, (self.owner, self.task.id, self.claim.run_id)).fetchone()
+            limits = spending.limits(conn, self.owner)
         if not budget_row:
             return 0, "Execution lease expired.", None
         model_selection = None
-        if (budget_row["task_cost_budget"] is not None
-                or budget_row["workflow_cost_budget"] is not None):
+        budgeted = (budget_row["task_cost_budget"] is not None
+                    or budget_row["workflow_cost_budget"] is not None)
+        if budgeted or limits.customer is not None or limits.platform is not None:
+            choose = partial(
+                select_model, self.db, self.owner, agent,
+                external_context_allowed=self.work.external_context_allowed,
+                task_id=self.task.id, input_tokens=input_reserve,
+            )
             try:
-                model_selection = select_model(
-                    self.db, self.owner, agent,
-                    external_context_allowed=self.work.external_context_allowed,
-                    task_id=self.task.id, input_tokens=input_reserve,
-                    required_capabilities=(
-                        ("text_generation", "structured_output") if review
-                        else ("text_generation",)
-                    ),
-                )
-            except ModelRoutingError:
+                try:
+                    model_selection = choose(required_capabilities=(
+                        ("text_generation", "structured_output") if review else ("text_generation",)
+                    ))
+                except ModelRoutingError as exc:
+                    if budgeted or not review or str(exc) != "no_eligible_model":
+                        raise
+                    # As without a limit: a reviewer without JSON mode answers in plain text.
+                    model_selection = choose(required_capabilities=("text_generation",))
+            except ModelRoutingError as exc:
+                code = str(exc)
+                if code == "spending_limit":
+                    with self.db.transaction() as conn:
+                        spending.refused(conn, self.owner)
+                if code in spending.MESSAGES:
+                    return 0, spending.MESSAGES[code], None
                 return 0, (
                     "No model with configured prices and capabilities can honor the execution budget."
+                    if budgeted else FAILURES.get(code, "No AI model can run this task.")
                 ), None
         with self.db.transaction() as conn:
             row = conn.execute("""
@@ -322,6 +345,16 @@ class Execution:
                 output_limit = max(1, min(output_limit, (available - input_reserve) // 3))
             if model_selection:
                 output_limit = min(output_limit, model_selection.max_output_tokens)
+            try:
+                allowed = spending.fit(
+                    conn, self.owner, model_selection.rates.values() if model_selection else (),
+                    input_reserve, output_limit,
+                )
+            except spending.SpendingLimit as exc:
+                if exc.code == "spending_limit":
+                    spending.refused(conn, self.owner)
+                return 0, str(exc), None
+            output_limit = allowed.output_tokens
             cost_budgeted = (
                 row["task_cost_budget"] is not None
                 or row["workflow_cost_budget"] is not None
@@ -402,6 +435,7 @@ class Execution:
             if changed != 1:
                 return 0, "Execution budget changed; retry after current work finishes.", None
             return output_limit, None, {
+                "spending": spending.hold(conn, self.owner, agent["name"], allowed),
                 "tokens": reserved_tokens, "cost_micros": reserve_cost,
                 "workflow_id": row["workflow_id"], "input_tokens": input_reserve,
                 "output_tokens": output_limit, "model_selection": model_selection,
@@ -690,7 +724,7 @@ class Execution:
                     file_id = store_file(conn, self.owner, args["name"], args["text"].encode())
                     output.update(file_id=file_id, result=f"Generated {args['name']} · file {file_id}")
             workflow_id = conn.execute(
-                "SELECT workflow_id FROM tasks WHERE owner_id=? AND id=?",
+                "SELECT workflow_id,started_at FROM tasks WHERE owner_id=? AND id=?",
                 (self.owner, self.task.id),
             ).fetchone()
             published = []
@@ -747,6 +781,7 @@ class Execution:
                             )
                         conn.execute("RELEASE publish_workflow_artifacts")
                     except Exception:
+                        log.warning("A finished file could not be stored", exc_info=True)
                         conn.execute("ROLLBACK TO publish_workflow_artifacts")
                         conn.execute("RELEASE publish_workflow_artifacts")
                         published.clear()
@@ -784,6 +819,8 @@ class Execution:
                     "deliverables": output.get("deliverables", []),
                 }, self.task.id)
                 workflows.reconcile(workflow_id["workflow_id"], self.task.id)
+            elif workflow_id and time.time() - (workflow_id["started_at"] or time.time()) >= work_updates.LONG_TASK:
+                work_updates.add(conn, self.owner, "task", self.task.id)
         return task, active
 
     def hydrate_knowledge(self):
@@ -800,7 +837,7 @@ class Execution:
             return
 
         vector = query_embedding(
-            query, owner=self.owner,
+            query, db=self.db, owner=self.owner,
             external_authorized=self.work.external_context_allowed,
         )
         with self.db.transaction() as conn:
@@ -820,6 +857,7 @@ class Execution:
                     query_embedding=vector,
                 )
             except Exception:
+                log.exception("Knowledge could not be searched")
                 knowledge = {
                     "sources": [],
                     "context": "Knowledge context was unavailable. "
@@ -929,6 +967,8 @@ class Execution:
         except Conflict:
             raise HTTPException(409, "Execution stopped or superseded") from None
         except Exception as exc:
+            if not isinstance(exc, HTTPException):
+                log.exception("A task failed inside the server")
             try:
                 self.finish({"status": "failed", "result": "Task execution failed due to an internal error."})
             except Conflict:
@@ -1010,7 +1050,7 @@ def schedule(db, customer, execute, *, parallelism=3, project_id=None):
                     if exc.status_code != 500:
                         continue
                 except Exception:
-                    pass
+                    log.exception("A task could not be run")
                 else:
                     continue
                 with db.transaction() as conn:

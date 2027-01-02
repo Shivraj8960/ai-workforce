@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from database.repositories import Conflict, History, NotFound
 from database.tasks import Tasks
+import work_updates
 from . import automations
 from .engine import Execution
 from .store import Workforce
@@ -107,6 +108,7 @@ def claim_next(db, max_concurrent_workflows=None):
             Workflows(conn, workflow["owner_id"]).event(
                 workflow["id"], "workflow.deadline", {"status": "failed"}
             )
+            work_updates.add(conn, workflow["owner_id"], "workflow", workflow["id"])
 
         row = conn.execute("""
             SELECT q.owner_id,q.workflow_id,q.task_id
@@ -192,19 +194,39 @@ class WorkflowWorker:
             self.thread.join(timeout=5)
 
     def _execute(self, owner, work):
-        Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected, self.link).execute()
+        try:
+            Execution(self.db_factory(), {"id": owner}, work, self.invoke, self.connected, self.link).execute()
+        except HTTPException:
+            pass  # Stopped or taken over, or already logged where it failed.
+        except Exception:
+            log.exception("A task of a workflow failed inside the server")
 
     def _index_knowledge(self, job):
-        process_knowledge_job(self.db_factory, job)
+        self._index(process_knowledge_job, job)
 
     def _index_memory(self, job):
-        process_memory_job(self.db_factory, job)
+        self._index(process_memory_job, job)
+
+    def _index(self, process, job):
+        try:
+            process(self.db_factory, job)
+        except Exception:
+            log.exception("The search index could not be updated")
+
+    def _send_updates(self):
+        try:
+            work_updates.deliver(self.db_factory())
+        except Exception:
+            log.exception("Emails about work could not be sent")
 
     def _run(self):
         futures = set()
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="workflow-task")
         prefer_knowledge = False
         last_expiry_sweep = last_automation_tick = 0
+        # A slow mail server must not hold up the work, so emails have their own thread.
+        mail = ThreadPoolExecutor(max_workers=1, thread_name_prefix="work-updates")
+        sending = None
         try:
             while not self.stop_event.is_set():
                 futures = {future for future in futures if not future.done()}
@@ -212,7 +234,7 @@ class WorkflowWorker:
                     try:
                         expire_knowledge(self.db_factory)
                     except Exception:
-                        pass
+                        log.exception("Expired knowledge could not be removed")
                     last_expiry_sweep = time.monotonic()
                 if time.monotonic() - last_automation_tick >= 5:
                     try:
@@ -220,6 +242,8 @@ class WorkflowWorker:
                     except Exception:
                         log.exception("Automations could not be checked")
                     last_automation_tick = time.monotonic()
+                    if sending is None or sending.done():
+                        sending = mail.submit(self._send_updates)
                 dispatched = False
                 while len(futures) < self.concurrency and not self.stop_event.is_set():
                     knowledge_job = None
@@ -240,6 +264,7 @@ class WorkflowWorker:
                             if not knowledge_job and not memory_job:
                                 memory_job = claim_memory_job(self.db_factory)
                     except Exception:
+                        log.exception("The next work could not be claimed")
                         break
                     if knowledge_job:
                         futures.add(executor.submit(self._index_knowledge, knowledge_job))
@@ -265,3 +290,4 @@ class WorkflowWorker:
                     self.stop_event.wait(0.2)
         finally:
             executor.shutdown(wait=False, cancel_futures=False)
+            mail.shutdown(wait=False, cancel_futures=True)

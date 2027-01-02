@@ -286,6 +286,9 @@ with an access token. Google, GitHub and HubSpot need one client registered by t
 3. Put the client into `NEX_APP_OAUTH_CLIENTS` in `/etc/nex-ai/nex-ai.env`, with
    `https://accounts.google.com` as its key, and restart `nex-ai.service`.
 
+Registered clients are used only for the apps listed in the connect form. Other
+addresses at the same sign-in server need an access token.
+
 GitHub works without a registered client if the customer enters a fine-grained
 access token that is limited to the repositories they want to share.
 
@@ -329,6 +332,35 @@ Show recent backend logs:
 Follow logs live:
 
     sudo journalctl -u nex-ai.service -f
+
+Every line is one JSON object, so a log service can read it without a special setup. To
+send the logs to one, let its collector read the journal unit and the Nginx files. Nothing
+is sent anywhere by default.
+
+- Each request has a line with method, route template, status and time. Real paths, query
+  strings and customers are never in it.
+- Each answer carries its reference in `X-Request-ID`. Customers see the reference when
+  something fails on the server, and the Nginx log ends with it. Find everything about it:
+
+      sudo journalctl -u nex-ai.service -o cat | grep REFERENCE
+
+- An error has its type and the places in the code, but never its own text, because that
+  can quote a customer or a provider. Only `NEX_ENV=development` shows full texts.
+
+### Server errors
+
+Platform administrators see what failed inside the server under **Account, Server errors**:
+each different error once, with a count and the last reference. Marking one as solved hides
+nothing: it comes back if it happens again. With `NEX_ALERT_EMAIL` and a mail server the
+operator gets an email about new errors, at most one in 15 minutes, and a reminder after a
+day if an error goes on.
+
+The list is in `errors.db` beside the database. It is not part of backups, can be deleted at
+any time, keeps 30 days and at most 500 errors. Without signing in, as the service user:
+
+    cd backend && venv/bin/python -m observability /var/lib/nex-ai/workforce.db
+
+It cannot report a server that is down. An outside check of `/health` is still needed for that.
 
 ### Troubleshooting
 

@@ -49,12 +49,12 @@ Send `frame-ancestors 'none'` as a CSP response header on the static dashboard.
 | --- | --- |
 | Public | `GET /health`, CORS preflight, policy-gated `POST /auth/register`, `POST /auth/login`, `POST /auth/forgot-password`, `POST /auth/resend-verification` |
 | Single-use grant | `POST /auth/refresh` (`refresh_token`), `POST /auth/verify-email` (`token`), `POST /auth/reset-password` (`token`, `new_password`), `POST /computer/agent/pair` (pairing code and device details) |
-| Customer session | `GET /auth/me`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate` |
+| Customer session | `GET /auth/me`, `GET, PUT /auth/emails`, `GET /auth/two-step`, `POST /auth/two-step/{start,confirm,recovery-codes,disable}`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/logout`, `POST /auth/logout-all`, `POST /auth/change-password`, `POST /auth/deactivate`, `POST /auth/export` (ZIP file, five per hour), `POST /auth/delete` (`current_password`, `email`) |
 | Own workspace | `GET, POST /employees`, `GET, POST /projects`, `GET /projects/{id}`, `POST /plan`, `POST /research/report-plan`, `GET, POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/history`, `POST /tasks/{id}/{execute,approve,reject,pause,resume,cancel,assign}`, `GET /tasks/{id}/messages`, `GET, POST /agents`, `POST /agents/{name}/{configure,pause,resume}`, `GET /agents/{name}/{history,memory,activity}`, `GET /workforce`, `GET /workforce/{status,history,memory}`, `POST /workforce/run` |
 | Own devices and actions | `POST /computer/agent/pairing-codes`, `GET /computer/agent/devices`, `DELETE /computer/agent/devices/{id}`, `POST /computer/actions/request`, `POST /computer/actions/{id}/{approve,deny,execute}`, `GET /computer/audit` |
 | Own files and usage | `GET, POST /files`, `GET, DELETE /files/{id}`, `GET /usage` |
 | Verified workspace or platform administrator | `GET /workspace/audit`, `DELETE /employees/{name}` for unused, non-built-in employees in the caller's workspace |
-| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean) |
+| Verified platform administrator | `GET /admin/customers?offset=0` (50 per page), `POST /admin/customers/{id}/role` (`customer` or `workspace_admin`), `POST /admin/customers/{id}/status` (`active` boolean), `POST /admin/customers/{id}/two-step/disable`, `POST /admin/customers/{id}/delete` (deactivated accounts only, with the `email` of that account) |
 | Dedicated device credential | The existing Local Agent uses its device bearer at `/computer/agent/ws`, then sends `agent_hello` with the matching device ID. The dashboard does not open this socket. |
 
 Workforce provider authorization, environment settings, built-in provider
@@ -84,7 +84,8 @@ reusing an old refresh token revokes that session, including its replacement.
 Only digests of refresh and email grants are stored. A password change/reset,
 role or status change revokes existing sessions and email grants. Deactivation
 also revokes devices and pairing codes and invalidates outstanding approvals.
-Reactivation requires a new sign-in.
+Reactivation requires a new sign-in. Deletion is permanent and frees the email
+address; see [backend storage](backend-storage.md#export-and-deletion-of-an-account).
 
 The dashboard keeps tokens in tab memory, coalesces concurrent refreshes,
 and locks after 30 minutes without a successful protected request. Reloading
@@ -103,6 +104,31 @@ Reset and verification mail requests are limited to three per address per
 15 minutes. HTTP 429 includes `Retry-After`. The `nex.security` logger
 reports denial codes and route templates at INFO. Keep request bodies,
 authorization headers and raw query strings out of server and proxy logs.
+
+## Two-step sign-in
+
+Customers turn it on under **Account**, with an authenticator app and ten recovery codes
+that work once each. It is optional for every role. Platform administrators should use it.
+
+- With it on, `POST /auth/login` answers a correct password with
+  `{"status": "code_required"}` and no credentials. The client repeats the request with
+  `code`, from the app or a recovery code. Password resets do not skip this step.
+- Codes follow RFC 6238 (six digits, 30 seconds, SHA-1, one step of tolerance). The
+  server's clock must be right. A code is accepted once, and never an older one after it.
+- Turning it on ends the customer's other sessions. Turning it off, or replacing the
+  recovery codes, needs the password and a code.
+- A wrong code counts as a failed sign-in. In addition only 20 wrong codes are allowed in
+  24 hours for each account and password, and a new password starts a new count.
+- The secret is encrypted with the key ring for customer credentials
+  (`NEX_AI_CREDENTIAL_ENCRYPTION_KEY` or the versioned keys), so keep old keys in the ring.
+  Without its key, app codes are refused with HTTP 503 and only recovery codes work.
+  Recovery codes are stored as digests.
+- The customer gets an email when it is turned on or off and when a recovery code is used.
+
+A customer who lost the phone and all recovery codes needs the operator: under **Account**,
+Account administration, "Turn off two-step sign-in". Make sure that the owner is asking,
+for example with a message to the address of the account. For a platform administrator,
+stop the server and run `python -m two_step DATABASE ACCOUNT_ID` from `backend/`.
 
 ## Administration and tests
 
