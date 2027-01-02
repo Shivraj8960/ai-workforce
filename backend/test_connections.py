@@ -414,6 +414,9 @@ def test_registered_and_self_described_clients_come_first(team, crm, world, monk
     document = team.client.get("/connections/client.json").json()
     assert document["client_id"] == query["client_id"] and query["redirect_uri"] in document["redirect_uris"]
     monkeypatch.setenv("NEX_APP_OAUTH_CLIENTS", json.dumps({world.issuer: {"client_id": "ours", "client_secret": "s3"}}))
+    # An address that merely names the same sign-in server must not get the operator's client.
+    team(f"/connections/{connection['id']}/refresh", status=422)
+    monkeypatch.setattr(known_apps, "APPS", ({"name": "crm", "url": URL, "issuer": world.issuer, "scopes": ()},))
     again = team(f"/connections/{connection['id']}/refresh")["sign_in"]
     assert parse_qs(urlsplit(again).query)["client_id"] == ["ours"]
 
@@ -494,7 +497,8 @@ def test_hubspot_signs_in_as_its_published_documents_require(monkeypatch):
     with pytest.raises(mcp_client.AppError, match="operator of NEX AI must register"):
         app_sign_in.begin(url)
     monkeypatch.setenv("NEX_APP_OAUTH_CLIENTS", json.dumps({base: {"client_id": "id-1", "client_secret": "s3cret"}}))
-    address, _state, grant = app_sign_in.begin(url, usual_scopes=known_apps.usual_scopes(url))
+    address, _state, grant = app_sign_in.begin(
+        url, usual_scopes=known_apps.usual_scopes(url), listed_issuer=known_apps.issuer(url))
     asked = dict(parse_qsl(urlsplit(address).query))
     assert address.startswith(base + "/oauth/authorize/user?") and "scope" not in asked and "s3cret" not in address
     assert asked["redirect_uri"] == "https://nex.example.com/connected.html" and asked["code_challenge_method"] == "S256"

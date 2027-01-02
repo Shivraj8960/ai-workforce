@@ -1,4 +1,7 @@
-"""Ephemeral Playwright browser contexts with explicit host allowlists."""
+"""Playwright browser contexts with explicit host allowlists.
+
+A window starts empty, or with one sign-in that the person saved on this computer for this purpose.
+"""
 
 import asyncio
 import base64
@@ -9,6 +12,8 @@ import socket
 from contextlib import suppress
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+from .sign_ins import inside
 
 
 MAX_TEXT_RESULT = 32 * 1024
@@ -86,6 +91,7 @@ class BrowserSession:
     pages: list = field(default_factory=list)
     allowed_hosts: set[str] = field(default_factory=set)
     route_policy: dict = field(default_factory=dict)
+    sign_in: tuple | None = None  # The website and the ID of the saved sign-in.
 
 
 def _allowed_host(host: str, allowlist: set[str]) -> bool:
@@ -131,8 +137,9 @@ def _url_host(url: str) -> str:
 class BrowserRuntime:
     """Browser with an in-memory context; never attaches to a personal profile."""
 
-    def __init__(self, workspace_files):
+    def __init__(self, workspace_files, sign_ins=None):
         self.workspace_files = workspace_files
+        self.sign_ins = sign_ins
         self._playwright = None
         self._browser = None
         self._sessions: dict[str, BrowserSession] = {}
@@ -180,7 +187,7 @@ class BrowserRuntime:
         self._playwright = driver
         self._browser = browser
 
-    async def _new_context(self, allowed_hosts):
+    async def _new_context(self, allowed_hosts, state=None):
         await self._ensure_browser()
         context = await self._browser.new_context(
             java_script_enabled=True,
@@ -188,6 +195,7 @@ class BrowserRuntime:
             service_workers="block",
             viewport={"width": 1280, "height": 800},
             device_scale_factor=1,
+            storage_state=state,
         )
 
         policy = {"post_urls": set()}
@@ -231,6 +239,28 @@ class BrowserRuntime:
             raise
         except Exception:
             raise BrowserOperationError("Could not verify the form destination") from None
+
+    def _saved_sign_in(self, site, host):
+        if self.sign_ins is None or not inside(host, site):
+            raise BrowserOperationError("This sign-in does not belong to that page")
+        try:
+            return self.sign_ins.load(site)
+        except LookupError as error:
+            raise BrowserOperationError(str(error)) from None
+        except Exception:
+            raise BrowserOperationError(f"The saved sign-in for {site} cannot be used. Sign in again") from None
+
+    async def _end(self, session):
+        """Close a window. Many websites renew their cookies, so a saved sign-in keeps the newest ones."""
+        if session.sign_in:
+            site, record = session.sign_in
+            try:
+                state = await asyncio.wait_for(session.context.storage_state(indexed_db=True), 5)
+                self.sign_ins.save(site, state, replaces=record)
+            except Exception:
+                logger.warning("A saved sign-in was not updated after its use")
+        with suppress(Exception):
+            await session.context.close()
 
     async def _page_for(self, session_id):
         session = self._sessions.get(session_id)
@@ -305,9 +335,11 @@ class BrowserRuntime:
                 session_id = parameters["session_id"]
                 if session_id in self._sessions:
                     raise BrowserOperationError("Browser session ID has already been used")
-                context, route_policy = await self._new_context(allowed)
+                site = parameters.get("sign_in")
+                record, state = self._saved_sign_in(site, host) if site else (None, None)
+                context, route_policy = await self._new_context(allowed, state)
                 page = await context.new_page()
-                session = BrowserSession(context, [page], allowed, route_policy)
+                session = BrowserSession(context, [page], allowed, route_policy, (site, record) if site else None)
                 self._sessions[session_id] = session
                 try:
                     await page.goto(parameters["url"], wait_until="domcontentloaded", timeout=15_000)
@@ -315,7 +347,7 @@ class BrowserRuntime:
                     summary["session_id"] = session_id
                     return summary
                 except Exception:
-                    await context.close()
+                    await self._end(session)
                     self._sessions.pop(session_id, None)
                     raise BrowserOperationError("Page navigation failed or was blocked") from None
 
@@ -336,6 +368,19 @@ class BrowserRuntime:
                     raise BrowserOperationError("Page navigation failed or was blocked") from None
 
             session, page = await self._page_for(parameters["session_id"])
+            # Closing must work wherever the page went, or the window stays open for good.
+            if action == "browser_close_tab":
+                index = parameters["index"]
+                open_pages = [item for item in session.pages if not item.is_closed()]
+                if index >= len(open_pages):
+                    raise BrowserOperationError("Browser tab index is unavailable")
+                if len(open_pages) == 1:
+                    self._sessions.pop(parameters["session_id"], None)
+                    await self._end(session)
+                else:
+                    await open_pages[index].close()
+                return {"closed": True}
+
             if not _allowed_host(_url_host(page.url), session.allowed_hosts):
                 raise BrowserOperationError("Current page is outside the browser session allowlist")
 
@@ -367,17 +412,6 @@ class BrowserRuntime:
                     "content_type": "image/jpeg",
                     "image_base64": base64.b64encode(image).decode("ascii"),
                 }
-
-            if action == "browser_close_tab":
-                index = parameters["index"]
-                open_pages = [item for item in session.pages if not item.is_closed()]
-                if index >= len(open_pages):
-                    raise BrowserOperationError("Browser tab index is unavailable")
-                await open_pages[index].close()
-                if not any(not item.is_closed() for item in session.pages):
-                    await session.context.close()
-                    self._sessions.pop(parameters["session_id"], None)
-                return {"closed": True}
 
             if action == "browser_scroll":
                 await page.mouse.wheel(0, parameters["delta_y"])
@@ -461,13 +495,14 @@ class BrowserRuntime:
             "text": _clip(await page.locator("body").inner_text(timeout=5000)),
         }
 
+    @property
+    def in_use(self):
+        return bool(self._sessions)
+
     async def close(self):
         async with self._lock:
             for session in list(self._sessions.values()):
-                try:
-                    await session.context.close()
-                except Exception:
-                    pass
+                await self._end(session)
             self._sessions.clear()
             if self._browser:
                 try:

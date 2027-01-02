@@ -12,4 +12,5 @@ cryptography>=50,<51
 Pillow>=13,<14
 playwright>=1.65,<2
 openai>=3.72,<4
+anthropic>=2.25,<3
 markdown-it-py>=4,<5

@@ -6,6 +6,8 @@ from typing import Any, Dict
 
 
 MAX_MESSAGE_BYTES = 8192
+# All but "mock" are outside services, which only ever see a redacted screenshot.
+VISION_PROVIDERS = frozenset({"mock", "openai", "anthropic"})
 _SESSION_ID_PATTERN = re.compile(r"[a-f0-9-]{36}\Z")
 ALLOWED_ACTIONS = {
     "open_app": {"app_id": {"calculator", "browser", "text_editor"}},
@@ -97,9 +99,9 @@ def validate_command(command: Any) -> Dict[str, Any]:
         if set(payload) - {"vision_provider", "redaction_boxes"}:
             raise ValueError("Screen analysis options are invalid")
         provider = payload.get("vision_provider", "mock")
-        if not isinstance(provider, str) or provider not in {"mock", "openai"}:
+        if not isinstance(provider, str) or provider not in VISION_PROVIDERS:
             raise ValueError("Vision provider is invalid")
-        if provider == "openai":
+        if provider != "mock":
             boxes = payload.get("redaction_boxes")
             if not isinstance(boxes, list) or not 1 <= len(boxes) <= 32:
                 raise ValueError("Remote vision requires screenshot redaction boxes")

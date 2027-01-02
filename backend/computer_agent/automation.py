@@ -209,7 +209,8 @@ def validate_parameters(action: str, parameters: dict) -> tuple[dict, str, bool]
         "file_restore": {"recovery_id", "destination"},
         "stop": set(),
     }[action]
-    if set(p) != expected:
+    # Only opening a window can name a sign-in that the customer saved on that computer.
+    if set(p) - ({"sign_in"} if action == "browser_open" else set()) != expected:
         raise ValueError("Unexpected or missing command parameters")
     p = dict(p)
     if action in {"mouse_move", "mouse_click"}:
@@ -256,6 +257,9 @@ def validate_parameters(action: str, parameters: dict) -> tuple[dict, str, bool]
         p["url"], host = _public_url(p["url"])
         if not _SESSION.fullmatch(p["session_id"]):
             raise ValueError("Invalid browser session")
+        if "sign_in" in p and (not _valid_host(p["sign_in"]) or "." not in p["sign_in"]
+                               or not (host == p["sign_in"] or host.endswith("." + p["sign_in"]))):
+            raise ValueError("This sign-in does not belong to that page")
     if action == "browser_read" and (
         not isinstance(p["mode"], str) or p["mode"] not in {"text", "dom", "structured"}
     ):
