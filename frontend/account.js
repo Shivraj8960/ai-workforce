@@ -120,12 +120,33 @@ async function renderAccount() {
                     <button>Update password</button>
                 </form>
             </section>
-            <section class="card" id="closeAccount" hidden><h2>Deactivate account</h2>
+            <section class="card"><h2>Download your data</h2>
+                <p>A ZIP file with your account, projects, tasks, files, knowledge, memory and history.
+                    Passwords and the keys of connected apps are not included.</p>
+                <form class="account-form" id="exportData" method="post">
+                    <label>Current password<input name="current_password" type="password" required
+                        autocomplete="current-password"></label>
+                    <button>Download my data</button>
+                </form>
+            </section>
+            <section class="card closing" id="closeAccount" hidden><h2>Deactivate account</h2>
                 <p>Ends all sessions and revokes devices. A platform administrator must reactivate your account.</p>
                 <form class="account-form" id="deactivate" method="post">
                     <label>Current password<input name="current_password" type="password" required
                         autocomplete="current-password"></label>
                     <button class="danger">Deactivate account</button>
+                </form>
+            </section>
+            <section class="card closing" id="eraseAccount" hidden><h2>Delete account permanently</h2>
+                <p>Erases your projects, tasks, files, memory, connected apps and computers right away. This cannot be
+                    undone, so download your data first. Payment records are kept without your name and address.
+                    Older backups contain the data until they are replaced.</p>
+                <p>Access that you gave NEX AI at Google or another app can also be removed in the settings of that app.</p>
+                <form class="account-form" id="deleteAccount" method="post">
+                    <label>Your email address<input name="email" type="email" required autocomplete="off"></label>
+                    <label>Current password<input name="current_password" type="password" required
+                        autocomplete="current-password"></label>
+                    <button class="danger">Delete my account</button>
                 </form>
             </section>
         </div>
@@ -134,17 +155,26 @@ async function renderAccount() {
     const feedback = main.querySelector(".feedback");
     const report = error => feedback.textContent = error.message;
     document.getElementById("logoutAll").onclick = () => customerSession.logout(true);
-    for (const [id, route] of [["changePassword", "change-password"], ["deactivate", "deactivate"]]) {
+    for (const [id, route, question, done] of [
+        ["changePassword", "change-password", "", "Password updated. Sign in again."],
+        ["deactivate", "deactivate", "Deactivate your account and revoke all devices?", "Account deactivated."],
+        ["deleteAccount", "delete", "Delete your account and everything in it? This cannot be undone.",
+            "Your account and its data were deleted."],
+    ]) {
         const form = document.getElementById(id);
         form.onsubmit = async event => {
             event.preventDefault();
-            if (id === "deactivate" && !confirm("Deactivate your account and revoke all devices?")) return;
+            if (question && !confirm(question)) return;
             const button = form.querySelector("button");
             button.disabled = true;
             try {
-                await api("/auth/" + route, { method: "POST", body: Object.fromEntries(new FormData(form)) });
+                await api("/auth/" + route, {
+                    method: "POST", body: Object.fromEntries(new FormData(form)),
+                    // Erasing a large account takes longer than the other account actions.
+                    signal: AbortSignal.timeout(id === "deleteAccount" ? 120000 : 15000),
+                });
                 customerSession.clear();
-                showLoginScreen(id === "deactivate" ? "Account deactivated." : "Password updated. Sign in again.");
+                showLoginScreen(done);
             } catch (error) {
                 report(error);
             } finally {
@@ -153,13 +183,34 @@ async function renderAccount() {
             }
         };
     }
+    const exportForm = document.getElementById("exportData");
+    exportForm.onsubmit = async event => {
+        event.preventDefault();
+        const button = exportForm.querySelector("button");
+        button.disabled = true;
+        feedback.textContent = "Collecting your data…";
+        try {
+            const blob = await customerSession.download("/auth/export", Object.fromEntries(new FormData(exportForm)));
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = "nex-ai-data.zip";
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+            feedback.textContent = "Your data was downloaded. Keep the file in a safe place.";
+        } catch (error) {
+            report(error);
+        } finally {
+            exportForm.reset();
+            button.disabled = false;
+        }
+    };
     try {
         const [me, data] = await Promise.all([api("/auth/me"), api("/auth/sessions")]);
         if (!container.isConnected) return;
         document.getElementById("profile").textContent =
             `${me.email} · ${me.role.replaceAll("_", " ")} · ${me.email_verified ? "Verified" : "Unverified"}`;
         document.getElementById("accountId").textContent = `Account ID: ${me.id}`;
-        document.getElementById("closeAccount").hidden = me.role === "platform_admin";
+        for (const card of container.querySelectorAll(".closing")) card.hidden = me.role === "platform_admin";
         if (me.email_verified && ["platform_admin", "workspace_admin"].includes(me.role)) {
             addWorkspaceAudit(container);
             if (me.role === "platform_admin") addCustomerAdmin(container);
@@ -244,6 +295,8 @@ function addCustomerAdmin(container) {
         <form class="account-form" id="adminChange" method="post" hidden>
             <label>Account<select name="target" required></select></label>
             <label>Action<select name="action" required></select></label>
+            <label hidden>Email address of the account to delete<input type="email" name="email"
+                autocomplete="off"></label>
             <label>Your current password<input type="password" name="current_password"
                 required autocomplete="current-password"></label>
             <button>Apply change</button>
@@ -251,7 +304,13 @@ function addCustomerAdmin(container) {
         <p class="feedback" role="status"></p>`;
     container.append(card);
     const form = card.querySelector("form");
-    const { target, action, current_password: password } = form.elements;
+    const { target, action, email, current_password: password } = form.elements;
+    const askAddress = () => {
+        email.required = action.value === "delete";
+        email.parentElement.hidden = !email.required;
+        email.value = "";
+    };
+    action.onchange = askAddress;
     const notice = card.querySelector(".feedback");
     const first = card.querySelector("#loadAccounts");
     const previous = card.querySelector("#previousAccounts");
@@ -275,11 +334,14 @@ function addCustomerAdmin(container) {
                 target.add(new Option(`${account.email} · ${account.role.replaceAll("_", " ")} · ${status}`, account.id));
             }
             action.replaceChildren();
+            askAddress();
             target.onchange = () => {
                 password.value = "";
                 action.replaceChildren(new Option("Select an action", ""));
                 const account = accounts.find(row => row.id === target.value);
+                askAddress();
                 if (!account) return;
+                if (!account.is_active) action.add(new Option("Delete permanently", "delete"));
                 action.add(account.is_active ? new Option("Deactivate", "disable") : new Option("Activate", "enable"));
                 if (account.role === "workspace_admin") {
                     action.add(new Option("Remove workspace administrator role", "customer"));
@@ -302,8 +364,10 @@ function addCustomerAdmin(container) {
     form.onsubmit = async event => {
         event.preventDefault();
         const status = ["enable", "disable"].includes(action.value);
-        const operation = status ? "status" : "role";
-        const change = status ? { active: action.value === "enable" } : { role: action.value };
+        const erase = action.value === "delete";
+        if (erase && !confirm("Delete this account and everything in it? This cannot be undone.")) return;
+        const operation = erase ? "delete" : status ? "status" : "role";
+        const change = erase ? { email: email.value } : status ? { active: action.value === "enable" } : { role: action.value };
         const path = `/admin/customers/${encodeURIComponent(target.value)}/${operation}`;
         const button = form.querySelector("button");
         const hasMore = !next.disabled;

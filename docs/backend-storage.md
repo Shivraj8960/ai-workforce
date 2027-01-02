@@ -42,12 +42,38 @@ keep their password hashes and sign-in eligibility; their addresses are not
 marked verified. The migration stops for review if pre-RBAC records have
 non-customer role labels. It never converts those labels into new privileges.
 
+## Export and deletion of an account
+
+`backend/account_data.py` exports and erases one account. Both work on the list of
+owned tables in `schema.py`, so a new table is included from the start. Column names that
+end in `hash`, `sha256`, `digest`, `ciphertext`, `key_version`, `fingerprint`, `access_id`
+or `lease_token` are never exported: give a new column with a secret such a name, and
+see `test_nothing_secret_can_reach_an_export`.
+
+Deletion runs in one transaction. It removes every row of the owner, memberships and
+invitations of that person in other teams, and the words in the search indexes. SQLite
+overwrites deleted content (`secure_delete`), and the write-ahead log is emptied.
+What stays is the accounting: subscriptions, checkouts, invoices, refunds (with the
+reason that was typed in), the credit ledger and payment provider events. They point to
+an account row that has only its number, and no name, address or password. Revision 20
+marks that row (`customers.deleted_at`), refuses any change to it, and ignores rows
+that late work tries to add to the account.
+
+An account cannot be deleted while other people are in its team, while a payment is
+open, or while a plan still renews.
+
+**Backups.** A deleted account is still in backups made before. Set a retention time
+for backups that fits your privacy policy. After restoring an older backup, delete the
+accounts again that were deleted since: the server log has a line `Account deleted: ID`
+for each. Deactivate them as platform administrator, then choose "Delete permanently".
+Keep that log at least as long as the backups.
+
 ## Offline procedure
 
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 18 was rehearsed against temporary synthetic databases only;
+Schema revision 20 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact
