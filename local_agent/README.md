@@ -57,13 +57,21 @@ reachable, ImageMagick `import` enables bounded screen capture, `xprop` enables
 active-window inspection, `xdotool` enables bounded pointer/scroll and allowlisted
 shortcut actions, and `wmctrl` enables supported window management. Window
 changes are checked against the window manager's reported state or geometry.
+A program that takes only certain sizes, such as a terminal, may end up a little
+smaller; the result then has the real size and `exact` is false.
 Window enumeration omits titles. Text entry is available only when AT-SPI
-confirms a focused, editable, non-protected control; credential-like text is
-rejected, and typing fails closed if focus cannot be verified.
-Text entry is advertised only when AT-SPI bindings are available to the Local
-Agent; each action also verifies the live focused control. Without the bindings
-or a safe focus result, keyboard shortcuts remain available but typing fails
-closed.
+confirms one focused, editable field in the active window that is not a password
+field; credential-like text is rejected, and typing fails closed if focus cannot
+be verified. The focus is checked again after every tab and new line and at
+least every 20 characters, and typing stops if it moved, so at most 20
+characters can reach another field. Afterwards the field is compared with the
+typed text and the result says in `text_arrived` whether they match. The content
+of the field is not returned. The bindings come with the system (`python3-gi`
+and `gir1.2-atspi-2.0` on Debian and Ubuntu), so a virtual environment needs
+`--system-site-packages` to use them. Text entry is advertised only when AT-SPI
+bindings are available to the Local Agent; each action also verifies the live
+focused control. Without the bindings or a safe focus result, keyboard shortcuts
+remain available but typing fails closed.
 
 GNOME Wayland does not use its XWayland compatibility display. Screen capture
 uses the interactive XDG Screenshot portal. Pointer, scroll, and keyboard input
@@ -76,6 +84,9 @@ Each feature is reported independently. A portal capability means the supported
 portal mechanism and dependencies are present; the user's desktop can still
 deny or cancel consent. Screen capture requires an explicit NEX device grant,
 and every pointer, keyboard, or window-changing action also waits for the
-existing one-time owner approval. No desktop session was used in automated
-testing; the X11 and portal tests use synthetic responses. Keep the Local Agent
+existing one-time owner approval. The tests run every X11 action in a real X
+session with the Openbox window manager and a GTK program, and every Wayland
+action through the real `xdg-desktop-portal` service with a stand-in for the
+compositor and the consent window. GNOME, KDE, other window managers and a real
+consent window were not tried. Keep the Local Agent
 running only while you intend to permit owner-approved actions.
