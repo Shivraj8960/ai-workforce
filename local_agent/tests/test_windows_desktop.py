@@ -247,7 +247,7 @@ class WindowsDesktopTests(unittest.TestCase):
                 ({"delta_x": 240, "delta_y": 0}, True, 120, 2)):
             self.program.events.clear()
             self.do("scroll", **parameters)
-            # Windows may join turns that follow each other quickly, so only their sum is certain.
+            # However many messages Windows makes of it, all turns must arrive.
             deadline, turned = time.monotonic() + 8, 0
             while turned != amount * count and time.monotonic() < deadline:
                 time.sleep(0.05)
