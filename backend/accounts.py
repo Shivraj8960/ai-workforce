@@ -7,8 +7,12 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+import account_data
+import spending
+import work_updates
 from auth import hash_password, verify_password
 from database import identity
 from database.repositories import Customers, audit
@@ -68,6 +72,10 @@ class Reauthenticate(Input):
     current_password: str = Field(min_length=1, max_length=1024, repr=False)
 
 
+class DeleteAccount(Reauthenticate):
+    email: str = Field(min_length=1, max_length=254)
+
+
 class ChangePassword(Reauthenticate):
     new_password: str = Field(min_length=12, max_length=72, repr=False)
 
@@ -78,6 +86,14 @@ class ChangeRole(Reauthenticate):
 
 class ChangeStatus(Reauthenticate):
     active: bool
+
+
+class ChangeSpendingLimit(Reauthenticate):
+    limit_micros: int | None = Field(ge=0, le=spending.MAX_LIMIT)
+
+
+class EmailSettings(Input):
+    work_updates: bool
 
 
 def new_hash(password):
@@ -183,6 +199,18 @@ def router(database, current_customer, disconnect):
                 "email_verified": customer["email_verified_at"] is not None,
                 "session_expires_at": customer["expires_at"]}
 
+    @api.get("/auth/emails")
+    def emails(customer=current):
+        with database().read() as conn:
+            return work_updates.status(conn, customer["id"])
+
+    @api.put("/auth/emails")
+    def change_emails(body: EmailSettings, customer=current):
+        with database().transaction() as conn:
+            recheck(conn, customer)
+            work_updates.choose(conn, customer["id"], body.work_updates)
+            return work_updates.status(conn, customer["id"])
+
     @api.get("/auth/sessions")
     def sessions(customer=current):
         with database().read() as conn:
@@ -285,15 +313,53 @@ def router(database, current_customer, disconnect):
             update_status(conn, customer["id"], False, background)
         return {"status": "deactivated"}
 
+    @api.post("/auth/export")
+    def export(body: Reauthenticate, request: Request, customer=current):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        limit_auth(db, request, "export", customer["id"], window=3600)
+        with db.transaction() as conn:
+            recheck(conn, customer)
+            audit(conn, customer["id"], "account.exported", customer["id"])
+        archive = account_data.export(db, customer["id"])
+        size = archive.seek(0, 2)
+        archive.seek(0)
+
+        def chunks():
+            with archive:
+                while chunk := archive.read(1 << 16):
+                    yield chunk
+
+        return StreamingResponse(chunks(), media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="nex-ai-data.zip"',
+            "Content-Length": str(size), "Cache-Control": "no-store",
+        })
+
+    def erase(db, target, body, background, authorize):
+        for device in account_data.delete(db, target, body.email.strip(), authorize):
+            background.add_task(disconnect, device)
+        return {"status": "deleted"}
+
+    @api.post("/auth/delete")
+    def delete(body: DeleteAccount, request: Request, background: BackgroundTasks, customer=current):
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+        return erase(db, customer["id"], body, background, lambda conn, account: recheck(conn, customer))
+
     @api.get("/admin/customers")
     def customers(customer=current, offset: int = Query(default=0, ge=0, le=2147483647)):
         require_admin(customer, platform=True)
         with database().read() as conn:
             rows = conn.execute("""
-                SELECT id,email,role,is_active,email_verified_at IS NOT NULL AS email_verified
-                FROM customers ORDER BY id LIMIT 51 OFFSET ?
+                SELECT c.id,c.email,c.role,c.is_active,c.email_verified_at IS NOT NULL AS email_verified,
+                    l.platform_micros AS ai_limit_micros,
+                    (SELECT coalesce(sum(s.platform_micros),0) FROM ai_spending s
+                     WHERE s.owner_id=c.id AND s.month=strftime('%Y-%m','now')) AS ai_spent_micros
+                FROM customers c LEFT JOIN ai_spending_limits l ON l.owner_id=c.id
+                WHERE c.deleted_at IS NULL ORDER BY c.id LIMIT 51 OFFSET ?
             """, (offset,)).fetchall()
-            return {"customers": [dict(row) for row in rows[:50]], "has_more": len(rows) > 50}
+            return {"customers": [dict(row) for row in rows[:50]], "has_more": len(rows) > 50,
+                    "default_ai_limit_micros": spending.default_limit()}
 
     def admin_change(target, body, request, customer, background=None):
         require_admin(customer, platform=True)
@@ -302,13 +368,16 @@ def router(database, current_customer, disconnect):
         with db.transaction() as conn:
             require_admin(recheck(conn, customer), platform=True)
             account = Customers(conn).get(target)
-            if not account:
+            if not account or account["deleted_at"] is not None:
                 raise HTTPException(404, "Account not found")
             if account["role"] == "platform_admin":
                 raise HTTPException(403, "Protected platform account")
             if isinstance(body, ChangeStatus):
                 update_status(conn, target, body.active, background)
                 operation = "activated" if body.active else "deactivated"
+            elif isinstance(body, ChangeSpendingLimit):
+                spending.set_limit(conn, target, "platform_micros", body.limit_micros)
+                operation = "ai_limit_changed"
             else:
                 if body.role != "customer" and (not account["is_active"] or account["email_verified_at"] is None):
                     raise HTTPException(409, "An active verified account is required")
@@ -322,9 +391,30 @@ def router(database, current_customer, disconnect):
     def change_role(target: str, body: ChangeRole, request: Request, customer=current):
         return admin_change(target, body, request, customer)
 
+    @api.post("/admin/customers/{target}/ai-limit")
+    def change_ai_limit(target: str, body: ChangeSpendingLimit, request: Request, customer=current):
+        """The operator's own limit for calls with the operator's keys. Null returns to the default."""
+        return admin_change(target, body, request, customer)
+
     @api.post("/admin/customers/{target}/status")
     def change_status(target: str, body: ChangeStatus, request: Request, background: BackgroundTasks,
                       customer=current):
         return admin_change(target, body, request, customer, background)
+
+    @api.post("/admin/customers/{target}/delete")
+    def delete_customer(target: str, body: DeleteAccount, request: Request, background: BackgroundTasks,
+                        customer=current):
+        """For a customer who cannot sign in any more, and after an older backup was restored."""
+        require_admin(customer, platform=True)
+        db = database()
+        reauthenticate(db, customer, request, body.current_password)
+
+        def authorize(conn, account):
+            require_admin(recheck(conn, customer), platform=True)
+            if account["is_active"]:
+                raise HTTPException(409, "Deactivate the account first")
+            audit(conn, customer["id"], "admin.deleted", target)
+
+        return erase(db, target, body, background, authorize)
 
     return api

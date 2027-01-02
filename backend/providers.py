@@ -50,6 +50,13 @@ _health_lock = threading.Lock()
 _health = {}
 
 
+# Refusals before an answer was generated.
+_UNCHARGED = frozenset({
+    "authentication", "rate_limited", "temporary", "request_rejected", "configuration",
+    "invalid_request", "input_limit",
+})
+
+
 class ProviderError(Exception):
     """Only fixed error codes leave the provider boundary."""
 
@@ -608,9 +615,13 @@ def _request(name, model, prompt, timeout, stream, on_delta, stopped, token_limi
     prompt_size = sum(len(message.get("content", "")) for message in base_messages
                       if isinstance(message.get("content"), str))
     try:
-        connection.request(
-            "POST", target.path, json.dumps(payload, separators=(",", ":")).encode(), headers
-        )
+        try:
+            connection.request(
+                "POST", target.path, json.dumps(payload, separators=(",", ":")).encode(), headers
+            )
+        except OSError as exc:
+            exc.unsent = True
+            raise
         response = connection.getresponse()
         if response.status != 200:
             if response.status in (401, 403):
@@ -809,7 +820,7 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
             outcome = "configuration"
             retry_after = None
             output = None
-            retry_count = 0
+            retry_count = uncertain = 0
             for attempt in range(retry_budget + 1):
                 if authorize:
                     authorize()
@@ -832,15 +843,19 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
                 except ProviderError as exc:
                     outcome = str(exc)
                     retry_after = exc.retry_after
-                except TimeoutError:
+                    uncertain += outcome not in _UNCHARGED
+                except TimeoutError as exc:
                     outcome = "timeout"
                     retry_after = None
-                except OSError:
+                    uncertain += not getattr(exc, "unsent", False)
+                except OSError as exc:
                     outcome = "network"
                     retry_after = None
+                    uncertain += not getattr(exc, "unsent", False)
                 except Exception:
                     outcome = "invalid_response"
                     retry_after = None
+                    uncertain += 1
                 else:
                     outcome = "completed"
                     retry_count = attempt
@@ -856,6 +871,9 @@ def generate(prompt, *, provider=None, timeout=90, stream=None, on_delta=None,
         if outcome == "completed":
             info.update({k: v for k, v in output.items() if k != "result"})
             info["retries"] = retry_count
+        if selected_model and uncertain:
+            # Attempts that may have been charged although no usage arrived.
+            info["uncertain_attempts"] = uncertain
         info.update(outcome=outcome, duration_ms=int((time.monotonic()-start)*1000))
         if observe:
             observe(info)
