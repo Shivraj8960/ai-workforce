@@ -54,6 +54,7 @@ def test_staging_requires_explicit_origins_and_secrets(tmp_path):
     ("NEX_SMTP_SECURITY", "plain"),
     ("NEX_SMTP_HOST", "localhost"),
     ("NEX_SMTP_USER", "synthetic-user"),
+    ("NEX_ALERT_EMAIL", "a@test.invalid, b@test.invalid"),
 ])
 def test_staging_rejects_unsafe_or_incomplete_configuration(tmp_path, name, value):
     env = staging_environment(tmp_path)
@@ -217,3 +218,13 @@ print("synthetic staging ASGI smoke passed")
         timeout=30,
     )
     assert completed.stdout.strip() == "synthetic staging ASGI smoke passed"
+
+
+def test_an_invalid_monthly_ai_limit_stops_the_start(tmp_path):
+    env = staging_environment(tmp_path)
+    for value in ("ten", "-1", "NaN", "1000001"):
+        env["NEX_AI_MONTHLY_LIMIT_USD"] = value
+        with pytest.raises(ConfigurationError, match="NEX_AI_MONTHLY_LIMIT_USD"):
+            validate_startup_config(env)
+    env["NEX_AI_MONTHLY_LIMIT_USD"] = "20.50"
+    validate_startup_config(env)

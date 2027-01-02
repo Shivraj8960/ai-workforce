@@ -135,8 +135,8 @@ def test_stop_rolls_back_both_protocols_if_audit_fails(clients, monkeypatch):
         raise RuntimeError("Synthetic audit failure")
 
     monkeypatch.setattr(phase4_agent, "_agent_audit", fail_audit)
-    with pytest.raises(RuntimeError, match="Synthetic audit failure"):
-        client.post("/computer/agent/emergency-stop", headers=bearer, json={})
+    response = client.post("/computer/agent/emergency-stop", headers=bearer, json={})
+    assert response.status_code == 500 and "Synthetic" not in response.text
     assert not client.get("/computer/agent/status", headers=bearer).json()["emergency_stop"]
     with main.database().read() as conn:
         assert not phase4_agent._agent_safety_stopped(conn, "a")

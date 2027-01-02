@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from providers import ENDPOINTS
+from spending import default_limit
 from workforce.app_sign_in import registered_clients
 from workforce.code_runner import RUNNERS
 from workforce.web_search import PROVIDERS as SEARCH_PROVIDERS
@@ -267,6 +268,9 @@ def validate_startup_config(env=None, *, database_path=None):
             )
         ):
             raise ConfigurationError("NEX_SMTP_FROM must be a valid sender address")
+        alert_email = env.get("NEX_ALERT_EMAIL", "").strip()
+        if alert_email and (alert_email.count("@") != 1 or not alert_email.isprintable() or " " in alert_email):
+            raise ConfigurationError("NEX_ALERT_EMAIL must be one email address")
         smtp_security = env.get("NEX_SMTP_SECURITY", "starttls").lower()
         if smtp_security not in {"starttls", "tls"}:
             raise ConfigurationError("Production SMTP security must be starttls or tls")
@@ -290,6 +294,10 @@ def validate_startup_config(env=None, *, database_path=None):
     max_concurrent_workflows = _integer(env, "NEX_MAX_CONCURRENT_WORKFLOWS", 2, 1, 8)
     max_upload_bytes = _integer(env, "NEX_MAX_UPLOAD_BYTES", 15 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024)
     _validate_search(env)
+    try:
+        default_limit(env)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from None
     _validate_code_runner(env)
     _validate_app_connections(env)
     provider = env.get("NEX_BILLING_PROVIDER", "disabled").strip().lower()

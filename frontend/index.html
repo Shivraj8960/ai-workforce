@@ -54,6 +54,7 @@
             <nav class="nav" aria-label="Customer">
                 <button class="nav-item" type="button" data-icon="▦" data-view="Customer Workspace">Customer Workspace</button>
                 <button class="nav-item" type="button" data-icon="▦" data-view="Projects">Projects &amp; Kanban</button>
+                <button class="nav-item" type="button" data-icon="⚭" data-view="Shared with team">Shared with team</button>
                 <button class="nav-item" type="button" data-icon="$" data-view="Billing &amp; Team">Billing &amp; Team</button>
                 <button class="nav-item" type="button" data-icon="⚙" data-view="Account">Account</button>
             </nav>
@@ -95,6 +96,8 @@
                 </div>
                 <div class="status"><span class="dot" id="headerStatusDot"></span><span id="headerBackendStatus">Checking workspace…</span></div>
             </header>
+
+            <section class="card first-task" id="firstTask" aria-labelledby="firstTaskTitle" hidden></section>
 
             <section class="command-hero" aria-labelledby="commandTitle">
                 <div class="hero-copy">
@@ -199,6 +202,8 @@
     <script src="automations.js"></script>
     <script src="steps.js"></script>
     <script src="billing.js"></script>
+    <script src="team.js"></script>
+    <script src="first-task.js"></script>
     <script src="app.js?v=8"></script>
 </body>
 </html>

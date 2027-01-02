@@ -17,6 +17,7 @@ async function loadDashboard() {
         document.getElementById("headerStatusDot")?.classList.toggle("online", connected);
 
         if (customerSession.active()) {
+            void loadFirstTask();
             const [workforce, approvalResult] = await Promise.all([
                 api("/workforce/status"),
                 api("/workforce/approvals").catch(() => ({ approvals: [] })),
@@ -771,7 +772,8 @@ function formatExecutionResult(value) {
                 } else if (item.textContent.trim() === "Memory") {
                     renderKnowledgeDashboard("memories");
                 } else if (item.textContent.trim() === "Knowledge") {
-                    renderKnowledgeDashboard("documents");
+                    renderKnowledgeDashboard(window.nexOpenKnowledgeSection || "documents");
+                    delete window.nexOpenKnowledgeSection;
                 } else if (item.textContent.trim() === "Execution") {
                     renderExecution();
                 } else if (item.textContent.trim() === "Devices") {
@@ -786,6 +788,8 @@ function formatExecutionResult(value) {
                     renderDeliverables();
                 } else if (item.textContent.trim() === "Account") {
                     renderAccount();
+                } else if (item.textContent.trim() === "Shared with team") {
+                    renderTeam();
                 } else if (item.textContent.trim() === "Billing & Team") {
                     renderBilling();
                 } else if (item.textContent.trim() === "Dashboard") {
@@ -2190,17 +2194,22 @@ async function renderApprovals() {
             <span class="task-meta">Approving an item authorizes only the server-recorded request shown below.</span></div>
             <button class="wf-secondary" id="approvalRefresh">Refresh</button></div>
             <p class="model-message" id="approvalMessage" role="status" aria-live="polite"></p>
-            <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>`;
+            <div id="approvalWorkspace" aria-live="polite">Loading approval queue…</div></section>
+        <section class="card wf-gap" id="approvalRules" hidden></section>`;
     const holder = document.getElementById("approvalWorkspace");
     const count = document.getElementById("approvalSummary");
+    const ruleHolder = document.getElementById("approvalRules");
     const load = async () => {
         holder.textContent = "Loading approval queue…";
         try {
-            const [approvalData, commandData] = await Promise.all([
+            const [approvalData, commandData, ruleData] = await Promise.all([
                 api("/workforce/approvals", { signal }),
                 api("/computer/agent/commands", { signal }),
+                api("/computer/rules", { signal }),
             ]);
             if (signal.aborted || !holder.isConnected) return;
+            ruleHolder.innerHTML = renderComputerRules(ruleData.rules || []);
+            ruleHolder.hidden = !ruleHolder.innerHTML;
             const approvals = approvalData.approvals || [];
             const commands = (commandData.commands || []).filter(command =>
                 ["awaiting_approval", "approved", "dispatched", "acknowledged", "executing"].includes(command.state));
@@ -2264,6 +2273,17 @@ async function renderApprovals() {
         }
     };
     document.getElementById("approvalRefresh").addEventListener("click", load);
+    ruleHolder.addEventListener("click", async event => {
+        const button = event.target.closest("[data-rule-delete]");
+        if (!button) return;
+        button.disabled = true;
+        let text = "Rule deleted. You will be asked again.";
+        try { await api(`/computer/rules/${encodeURIComponent(button.dataset.ruleDelete)}`, { method: "DELETE" }); }
+        catch (error) { text = error.message || "The rule could not be deleted."; }
+        if (signal.aborted) return;
+        await load();
+        document.getElementById("approvalMessage").textContent = text;
+    });
     holder.addEventListener("click", async event => {
         const plan = event.target.closest("[data-approval-plan]");
         const task = event.target.closest("[data-approval-task]");

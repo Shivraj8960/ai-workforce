@@ -1,5 +1,6 @@
 import datetime as dt
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -16,6 +17,15 @@ class AuditPolicyTests(unittest.TestCase):
         self.assertFalse(permitted("pillow", "12.0.0", vuln, before))
         self.assertFalse(permitted("other", "13.0.0", vuln, before))
         self.assertFalse(permitted("pillow", "13.0.0", {"id": "OTHER"}, before))
+
+    def test_every_runtime_package_is_locked(self):
+        backend = Path(__file__).resolve().parents[2] / "backend"
+
+        def names(file, pattern):
+            return {name.lower() for name in re.findall(pattern, (backend / file).read_text())}
+        wanted = names("requirements.txt", r"(?m)^(\w[\w.-]*)")
+        self.assertTrue(wanted)
+        self.assertEqual(wanted - names("requirements.lock", r"(?m)^([\w.-]+)=="), set())
 
 
 if __name__ == "__main__":
