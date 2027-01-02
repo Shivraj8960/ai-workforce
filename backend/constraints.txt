@@ -15,6 +15,6 @@ pytest==9.1.1
 aiosmtpd==1.4.6
 playwright==1.65.2
 httpx2==2.13.0
-Pillow==13.0.0
+Pillow==13.1.0
 openai==3.72.0
 markdown-it-py==4.4.0
