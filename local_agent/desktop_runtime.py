@@ -352,7 +352,11 @@ class DesktopRuntime:
                 image = source.convert("RGB")
                 image.thumbnail((1024, 768), Image.Resampling.LANCZOS)
                 encoded = None
-                for quality in (35, 30, 25, 20):
+                # A screen full of detail does not fit at this size, so it gets smaller instead of failing.
+                for size, quality in (
+                        *((image.size, quality) for quality in (35, 30, 25, 20)),
+                        ((768, 576), 25), ((640, 480), 25), ((512, 384), 20)):
+                    image.thumbnail(size, Image.Resampling.LANCZOS)
                     output = BytesIO()
                     image.save(output, format="JPEG", quality=quality, optimize=True)
                     if output.tell() <= MAX_SCREENSHOT_BYTES:
