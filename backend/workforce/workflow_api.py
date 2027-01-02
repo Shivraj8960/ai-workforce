@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
 from functools import partial
@@ -10,6 +11,7 @@ from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from pydantic import Field
 
@@ -358,29 +360,39 @@ def router(repository, current_customer, database):
             ).fetchone():
                 raise HTTPException(404, "Workflow not found")
 
+        def look(cursor, touch):
+            # The session is checked every time. Writing that it is in use now and then is enough:
+            # only one request at a time may write.
+            with repository(Workforce, customer, write=touch) as workforce:
+                conn = workforce.conn
+                if not identity.revalidate(conn, customer, touch=touch):
+                    return None
+                return conn.execute("""
+                    SELECT id,task_id,kind,payload,created_at FROM workflow_events
+                    WHERE owner_id=? AND workflow_id=? AND id>? ORDER BY id LIMIT 100
+                """, (customer["id"], workflow_id, cursor)).fetchall(), conn.execute(
+                    "SELECT status FROM workflows WHERE owner_id=? AND id=?",
+                    (customer["id"], workflow_id),
+                ).fetchone()
+
         async def events():
             cursor = after
             deadline = time.monotonic() + 3600
+            touched = -math.inf
             while time.monotonic() < deadline:
+                touch = time.monotonic() - touched >= 30
+                if touch:
+                    touched = time.monotonic()
                 if await request.is_disconnected():
                     return
                 try:
-                    # Revalidation refreshes sessions.last_seen, so this must be a
-                    # writable transaction even though the workflow reads are read-only.
-                    with repository(Workforce, customer, write=True) as workforce:
-                        conn = workforce.conn
-                        if not identity.revalidate(conn, customer):
-                            return
-                        rows = conn.execute("""
-                            SELECT id,task_id,kind,payload,created_at FROM workflow_events
-                            WHERE owner_id=? AND workflow_id=? AND id>? ORDER BY id LIMIT 100
-                        """, (customer["id"], workflow_id, cursor)).fetchall()
-                        state = conn.execute(
-                            "SELECT status FROM workflows WHERE owner_id=? AND id=?",
-                            (customer["id"], workflow_id),
-                        ).fetchone()
+                    # Not on the event loop: waiting for the database would stop everybody's requests.
+                    found = await run_in_threadpool(look, cursor, touch)
                 except HTTPException:
                     return
+                if found is None:
+                    return
+                rows, state = found
                 for row in rows:
                     cursor = row["id"]
                     data = {
