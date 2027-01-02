@@ -47,7 +47,7 @@ non-customer role labels. It never converts those labels into new privileges.
 Use `python -m database` from `backend/`. All destinations below must be
 **new** files in a private directory. No utility replaces a database. The
 source, verified backups and previous application version are the rollback set.
-Schema revision 18 was rehearsed against temporary synthetic databases only;
+Schema revision 19 was rehearsed against temporary synthetic databases only;
 no deployed or customer database was opened, backed up, migrated or changed.
 
 1. With separate authorization, quiesce all writers. Inventory the exact

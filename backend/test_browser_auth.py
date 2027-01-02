@@ -53,7 +53,7 @@ def browser_origin(inbox, monkeypatch):
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
         monkeypatch.setenv("NEX_PUBLIC_ORIGIN", origin)
-        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="none"))
+        server = Server(uvicorn.Config(application, log_level="error", access_log=False, ws="websockets-sansio"))
         worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
         try:

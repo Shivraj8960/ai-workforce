@@ -1,22 +1,21 @@
 """Small, private replay journal for at-most-once Local Agent commands."""
 
-import os
 import sqlite3
-import stat
 import time
 from pathlib import Path
 
 from .identity import state_directory
+from .private_files import is_private, make_private
 
 
 class ReplayJournal:
     def __init__(self, path: Path | None = None):
         self.path = path or state_directory() / "commands.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.path.parent, 0o700)
+        make_private(self.path.parent)
         if self.path.exists() and (
             self.path.is_symlink() or not self.path.is_file()
-            or stat.S_IMODE(self.path.stat().st_mode) & 0o077
+            or not is_private(self.path)
         ):
             raise PermissionError("Local Agent replay journal permissions are unsafe")
         conn = self._connect()
@@ -34,7 +33,7 @@ class ReplayJournal:
             """)
         finally:
             conn.close()
-        os.chmod(self.path, 0o600)
+        make_private(self.path)
 
     def _connect(self):
         connection = sqlite3.connect(self.path, timeout=10)

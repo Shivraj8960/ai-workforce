@@ -127,9 +127,13 @@ def _server(issuer):
     return document
 
 
-def _client(server):
+def _client(server, listed_issuer):
     known = registered_clients().get(server["issuer"].rstrip("/"))
     if known:
+        # Any address can name a sign-in server it does not belong to. Not every server binds a
+        # token to one app, so the operator's client is only for the apps that NEX AI lists.
+        if (listed_issuer or "").rstrip("/") != server["issuer"].rstrip("/"):
+            raise AppError("This address is not a listed app of its sign-in server. Use an access token instead.")
         return dict(known)
     if server.get("client_id_metadata_document_supported") is True:
         return {"client_id": origin() + CLIENT_PATH}
@@ -150,14 +154,14 @@ def _client(server):
     return client
 
 
-def begin(url, challenge="", extra_scope="", usual_scopes=()):
+def begin(url, challenge="", extra_scope="", usual_scopes=(), listed_issuer=None):
     """Return the address to open in the browser, the state, and what to remember until then."""
     if outbound.https_address(origin()) is None:
         raise AppError("Sign-in needs NEX_PUBLIC_ORIGIN to be the public https address of NEX AI.")
     resource = _resource(url, challenge)
     issuers = resource["authorization_servers"]
     server = _server(issuers[0] if issuers else None)
-    client = _client(server)
+    client = _client(server, listed_issuer)
     wanted = challenged_scope(challenge).split() or list(usual_scopes)
     if not wanted:
         offered = resource.get("scopes_supported")

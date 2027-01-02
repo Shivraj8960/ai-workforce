@@ -2,13 +2,15 @@ import os
 import uuid
 from pathlib import Path
 
+from .private_files import make_private
+
 
 def state_directory() -> Path:
     base = os.getenv("XDG_STATE_HOME")
     root = Path(base) if base else Path.home() / ".local" / "state"
     directory = root / "nex-ai-agent"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
+    make_private(directory)
     return directory
 
 
@@ -38,5 +40,5 @@ def get_device_id() -> str:
     with os.fdopen(fd, "w", encoding="ascii") as file:
         file.write(device_id + "\n")
 
-    os.chmod(path, 0o600)
+    make_private(path)
     return device_id
