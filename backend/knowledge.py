@@ -294,8 +294,36 @@ def chunk_text(text, *, chunk_chars=CHUNK_CHARS, overlap=CHUNK_OVERLAP):
     return chunks
 
 
+# Words that say nothing about the topic of a request.
+_FILLER = frozenset(
+    "a about after all also an and any are as at be been but by can could do does for from had has have "
+    "how if in into is it its may more must my no not of on or our please should so such than that the "
+    "their them then there these they this to up us was we were what when which who will with would you "
+    "your".split())
+_WORK_WORDS = frozenset(
+    "add answer check checklist complete create deliverable describe design document documents draft email "
+    "emails file files five four generate give html include introduce list make markdown one page pages "
+    "pdf plan prepare report reports requirements review simple small task text three two version web "
+    "website work write".split())
+
+
+def _words(text):
+    return list(dict.fromkeys(re.findall(r"\w{2,64}", text.casefold(), flags=re.UNICODE)))
+
+
+def about(query, content):
+    """Whether notes of earlier work are about the same topic, not only the same kind of work."""
+    topic = [word for word in _words(query) if word not in _FILLER | _WORK_WORDS and not word.isdigit()][:24]
+    if not topic:
+        return False
+    known = _words(content)
+    found = sum(any(word.startswith(term.removesuffix("s") if len(term) > 4 else term) for word in known) for term in topic)
+    return found >= max(min(2, len(topic)), len(topic) / 3)
+
+
 def _query_terms(query):
-    terms = list(dict.fromkeys(re.findall(r"[\w]{2,64}", query, flags=re.UNICODE)))[:12]
+    words = _words(query)
+    terms = [word for word in words if word not in _FILLER][:24] or words[:12]
     return " OR ".join('"' + term.replace('"', '""') + '"*' for term in terms)
 
 
@@ -721,7 +749,7 @@ def retrieve(conn, owner, query, *, project_id=None, agent=None, task_id=None,
                 visible_memory += " AND m.external_allowed=1"
         try:
             hits = conn.execute(f"""
-                SELECT m.id,m.content,m.memory_type,m.provenance,m.project_id,m.agent,
+                SELECT m.id,m.content,m.memory_type,m.provenance,m.project_id,m.agent,m.source_task_id AS task_id,
                     m.external_allowed,m.embedding_state,m.created_at,
                     bm25(memory_records_fts) rank
                 FROM memory_records_fts
@@ -731,7 +759,11 @@ def retrieve(conn, owner, query, *, project_id=None, agent=None, task_id=None,
                     AND ({visible_memory})
                 ORDER BY rank LIMIT 100
             """, (terms, *memory_params)).fetchall()
-            memory_hits = [dict(hit) for hit in hits[:4]]
+            # What the customer wrote down applies as it matches. Notes of earlier work must fit the topic.
+            memory_hits = [
+                dict(hit) for hit in hits
+                if manual or hit["provenance"].startswith("customer_") or about(query, hit["content"])
+            ][:4]
         except Exception:
             memory_hits = []
     vector_memory_hits = [

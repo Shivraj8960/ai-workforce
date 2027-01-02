@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 import embedding_provider
 import knowledge
 import main
+from workforce.planning import TASK_FOCUS
 from database import Database
 from database.repositories import Customers
 
@@ -516,6 +517,56 @@ def test_workforce_receives_retrieved_evidence_and_persists_supported_citations(
     assert citations[0]["citation_key"] == "K1"
     assert citations[0]["evidence_status"] == "attribution_checked"
     assert "Northstar retention evidence" in citations[0]["excerpt"]
+
+
+def planned_job(team, objective, title="Confirm requirements and completion criteria"):
+    """A task as the planner writes it."""
+    return team.job(title, assigned_to="Analyst", description=(
+        f"{objective}{TASK_FOCUS}{title}. Do not claim actions or evidence not actually completed."))
+
+
+def test_earlier_work_is_remembered_only_for_the_same_topic(team, monkeypatch):
+    contexts, answers = [], iter([
+        "Goal: a polite and a firmer payment reminder. Assumptions: the invoice is two weeks late, small company.",
+        "Goal: one page for Sunrise Bakery with opening hours and contact details that the owner fills in. "
+        "Assumptions: the costs of breads are unknown, members of staff are not named.",
+        "Goal: a report for a small gym about members who stopped coming, with costs and a 30-day plan.",
+        "Goal: a winter menu for the bakery.",
+    ])
+
+    def invoke(agent, title, description, context, options):
+        contexts.append(context)
+        return {"status": "completed", "provider": "synthetic", "result": next(answers)}
+
+    monkeypatch.setattr(main, "execute_agent", invoke)
+    for objective in (
+        "Write a polite email to a customer whose invoice is two weeks late. Add a second, firmer version.",
+        "Create a simple web page that introduces a small bakery, with opening hours and contact details "
+        "that I can fill in.",
+        "Write a two-page report as PDF for a small gym: five ways to win back members who stopped coming, "
+        "with costs and a 30-day plan.",
+        "Create a second web page for the bakery with the opening hours in winter.",
+    ):
+        assert team.run(planned_job(team, objective))["task"]["status"] == "completed"
+    assert contexts[:3] == ["", "", ""]
+    assert "Sunrise Bakery" in contexts[3] and "gym" not in contexts[3] and "invoice" not in contexts[3]
+
+
+def test_the_topic_finds_a_document_when_it_comes_late_in_a_long_request(team, monkeypatch):
+    base = make_base(team, name="Prices")
+    for name, text in (("gym.md", "Membership at Ironhall costs 30 a month."),
+                       ("rules.md", "Requirements and completion criteria for the yearly audit.")):
+        wait_indexed(team, base["id"], upload_text(team, base["id"], name=name, text=text)["id"])
+    contexts = []
+
+    def invoke(agent, title, description, context, options):
+        contexts.append(context)
+        return {"status": "completed", "provider": "synthetic", "result": "Done"}
+
+    monkeypatch.setattr(main, "execute_agent", invoke)
+    team.run(planned_job(
+        team, "Write a friendly two-page report as PDF with five good ideas for the next spring at Ironhall."))
+    assert "gym.md" in contexts[0] and "rules.md" not in contexts[0]
 
 
 def test_document_job_restart_recovery_and_synthetic_backup_restore(tmp_path):

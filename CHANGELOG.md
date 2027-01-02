@@ -7,6 +7,13 @@
 - Fixed: every current OpenAI model refused our requests, for tasks and for screenshots.
 - Models that think first get room for it, so that answers are not cut off.
   `NEX_AI_THINKING_EFFORT` sets how much they think.
+- Fixed: with a real AI model every PDF was refused in review, because the reviewer saw the
+  Markdown source and did not know that the server makes the PDF. It now knows, and is told
+  how many pages the PDF has.
+- Fixed: employees got notes of earlier, unrelated work with every task. Such notes are now
+  used only when they are about the same topic. The knowledge search looked only at the first
+  twelve words, most of them the planner's own; it now uses the customer's words.
+- Tasks that deliver a file get most of the token budget, because they are reviewed and corrected.
 - Tasks wait and go on when an AI provider asks to slow down or has a problem of its own,
   instead of failing. Requests that a provider refused no longer use up the token budget. A
   provider that is paused after several failures is no longer reported as a missing model. A retired

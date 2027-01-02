@@ -125,7 +125,7 @@ def _validated_plan(workforce, workflow, analysis, plan, attachments, agent_name
     plan = add_attachment_tasks(
         planning.build_plan(
             workflow["objective"], analysis, agent_names,
-            agent_tools.roster(workforce.conn, workforce.owner_id),
+            agent_tools.roster(workforce.conn, workforce.owner_id), workflow["token_budget"],
         ), attachments, agent_names,
     )
     plan = _with_computer(plan, analysis, workflow["token_budget"])

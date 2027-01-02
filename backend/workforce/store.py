@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from itertools import islice
 
 from fastapi import HTTPException
 
@@ -335,13 +336,19 @@ class Workforce(Owned):
                          f"{dep.id}: {handoff}", claim.run_id)
             context.append({"dependency": dep.id, "from": dep.assigned_to, "handoff": handoff})
         if include_private_context:
+            from knowledge import about
+            from .planning import topic
+
             memory = self.conn.execute("""
-                SELECT m.task_id,m.memory FROM agent_memory m
+                SELECT m.task_id,m.memory,t.title,t.description FROM agent_memory m
                 JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
                 WHERE m.owner_id=? AND m.agent=? AND t.project_id IS ?
-                ORDER BY m.id DESC LIMIT 5
+                ORDER BY m.id DESC LIMIT 50
             """, (self.owner_id, agent["name"], task.project_id))
-            context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in memory)
+            wanted = topic(task.title, task.description)
+            related = (row for row in memory if about(
+                wanted, topic(row["title"], row["description"]) + "\n" + row["memory"]))
+            context.extend({"memory": row["memory"][:800], "task": row["task_id"]} for row in islice(related, 5))
         shared = json.dumps(context, ensure_ascii=False)[:30000] if context else ""
         if shared:
             self.message(task_id, "Manager", agent["name"], "context", shared, claim.run_id)

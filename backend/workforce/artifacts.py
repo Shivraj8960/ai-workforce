@@ -16,6 +16,8 @@ import warnings
 import zipfile
 from html import escape
 
+import pypdf
+
 from agent_executor import strip_handoff
 
 
@@ -44,7 +46,7 @@ class ArtifactError(ValueError):
 
 
 def instructions(specs, tested=False):
-    """Output contract for the authoring agent. The reviewer never receives it."""
+    """Output contract for the authoring agent. The reviewer gets review_notes instead."""
     lines = [
         "", "", "Write every required file in full, before any summary or handoff, exactly like this:",
         "=== FILE: <file name> ===", "<complete file content>", "=== END FILE ===",
@@ -66,6 +68,23 @@ def instructions(specs, tested=False):
         else:
             lines.append(f"- {name}: write raw {spec['format']} content.")
     return "\n".join(lines)
+
+
+def review_notes(specs, files=()):
+    """What a reviewer must know about files that the server makes from the reviewed text."""
+    lines = []
+    for spec in specs:
+        name = spec["name"]
+        if spec["format"] == "pdf":
+            pages = next((len(pypdf.PdfReader(io.BytesIO(item["content"])).pages)
+                          for item in files if item["name"] == name), None)
+            lines.append(
+                f"- {name}: the draft holds the Markdown source, which is correct. The server makes the real PDF from it"
+                + (f", which has {pages} page{'s' * (pages != 1)}." if pages else "."))
+        elif spec["format"] == "zip":
+            lines.append(f"- {name}: the draft holds one block for each file inside. The server packs the archive.")
+    return ("How the server delivers this draft. Judge the content, and never ask for a converted or binary file:\n"
+            + "\n".join(lines) + "\n\n") if lines else ""
 
 
 def _blocks(text):
