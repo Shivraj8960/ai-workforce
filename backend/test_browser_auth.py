@@ -553,6 +553,8 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
         if options["review"]:
             return {"status": "completed", "provider": "synthetic",
                     "result": '{"verdict":"accept","feedback":"Ready for delivery"}'}
+        if "must fail" in title:
+            return {"status": "failed", "result": "The provider has <b>no room</b> left."}
         return {"status": "completed", "provider": "synthetic",
                 "result": f"Reviewed deliverable for {title}\nNEXT AGENT CONTEXT\nEvidence-backed handoff"}
 
@@ -603,6 +605,17 @@ def test_workforce_dashboard_creates_reviews_runs_and_cancels(browser_origin, mo
             card.get_by_text("View handoffs and history").click()
             expect(page.locator("#wfActivity")).to_contain_text("feedback")
             expect(page.locator("#wfActivity")).to_contain_text("Ready for delivery")
+            expect(card.locator(".wf-problem")).to_have_count(0)
+
+            task.locator("[name=title]").fill("This job must fail")
+            task.locator("[name=review]").uncheck()
+            task.locator("#wfCreateTask").click()
+            broken = page.locator(".wf-task").filter(has_text="This job must fail")
+            expect(broken).to_contain_text("assigned")
+            page.locator("#wfRun").click()
+            expect(broken.locator(".wf-problem")).to_have_text(
+                "Why it failed: The provider has <b>no room</b> left.")
+            expect(broken).to_contain_text("Stopped")
 
             task.locator("[name=title]").fill("Pause and cancel browser task")
             task.locator("[name=assigned_to]").select_option("Designer")

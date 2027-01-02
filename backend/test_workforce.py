@@ -423,6 +423,12 @@ def test_replanning_is_bounded_and_requires_fresh_plan_approval(team):
     failed = wait_for_workflow(team, created["id"], "failed")
     assert failed["task_counts"]["failed"] == len(plan["tasks"])
 
+    # Every failed task says why, and a task that never started names the one it waited for.
+    problems = [task["problem"] for task in team.snapshot()["tasks"]]
+    assert problems[0] == "Synthetic bounded failure."
+    assert all(f"“{plan['tasks'][0]['title']}”" in text for text in problems[1:2])
+    assert all(problems) and not team.snapshot(owner="b")["tasks"]
+
     replanned = team(f"/workflows/{created['id']}/replan")["workflow"]
     assert replanned["status"] == "draft"
     assert replanned["replans"] == 1

@@ -487,10 +487,12 @@ class Workforce(Owned):
         rows = self.conn.execute("""
             SELECT id,title,project_id,assigned_to,state,phase,progress,dependencies,
                 effective_approval AS approval_status,review,tool,started_at,
+                CASE WHEN state='failed' THEN result END AS problem,
                 (SELECT good FROM task_ratings r WHERE r.owner_id=w.owner_id AND r.task_id=w.id) AS good
             FROM workflow_tasks w WHERE owner_id=? ORDER BY queue_position
         """, (self.owner_id,))
-        tasks = [dict(row, dependencies=json.loads(row["dependencies"])) for row in rows]
+        tasks = [dict(row, dependencies=json.loads(row["dependencies"]),
+                      problem=text_result(row["problem"])[:600] or None) for row in rows]
         agents = self.profiles()
         completed = sum(t["state"] == "completed" for t in tasks)
         controls = self.conn.execute(

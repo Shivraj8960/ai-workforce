@@ -9,6 +9,7 @@
 .wf-agent > p { margin:12px 0;color:#b3bed0;line-height:1.5;overflow-wrap:anywhere; }
 .wf-metrics { display:flex;flex-wrap:wrap;gap:7px;margin-top:12px; }
 .wf-metrics span { background:#141d29;border-radius:7px;padding:6px 8px;color:#bac5d5;font-size:11px; }
+.wf-problem { margin:10px 0 0;color:#ffc2c2;font-size:13px;line-height:1.5;overflow-wrap:anywhere; }
 .wf-current { margin-top:10px;color:#c3d1ff;font-size:12px; }
 .wf-buttons { display:flex;gap:7px;flex-wrap:wrap;margin-top:12px; }
 .wf-buttons button,.wf-form button,#wfRun { padding:8px 11px;font-size:12px; }

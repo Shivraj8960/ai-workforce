@@ -616,7 +616,13 @@ class Workflows(Owned):
                 return
         while True:
             blocked = self.conn.execute("""
-                SELECT t.id,t.assigned_to FROM tasks t JOIN workflow_queue q
+                SELECT t.id,t.assigned_to,(
+                    SELECT p.title FROM task_dependencies d JOIN tasks p
+                      ON p.owner_id=d.owner_id AND p.id=d.depends_on
+                    WHERE d.owner_id=t.owner_id AND d.task_id=t.id
+                      AND (p.status='failed' OR p.control='cancelled') ORDER BY p.rowid LIMIT 1
+                  ) AS cause
+                FROM tasks t JOIN workflow_queue q
                   ON q.owner_id=t.owner_id AND q.task_id=t.id
                 WHERE t.owner_id=? AND t.workflow_id=? AND t.status='pending' AND q.state='pending'
                   AND EXISTS (
@@ -629,7 +635,7 @@ class Workflows(Owned):
             if not blocked:
                 break
             for item in blocked:
-                reason = "Blocked because a required dependency failed."
+                reason = f"Not started, because it needs the result of “{item['cause']}”, which was not finished."
                 self.conn.execute("""
                     UPDATE tasks SET status='failed',result=?,phase='',progress=100
                     WHERE owner_id=? AND id=? AND status='pending'

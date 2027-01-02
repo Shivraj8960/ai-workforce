@@ -7,6 +7,17 @@ function testLabel(file) {
         : run.status === "not_included" ? " no automated tests ·" : " tests not run ·";
 }
 
+function taskPhase(task) {
+    const ended = { completed: "Finished", failed: "Stopped", cancelled: "Cancelled", paused: "Paused" };
+    return escapeHtml(ended[task.state] || task.phase || (task.state === "waiting" ? "Waiting" : "Ready"));
+}
+
+// A failed task says why, where the customer sees it first.
+function taskProblem(task) {
+    return task.state === "failed" && task.problem
+        ? `<p class="wf-problem"><b>Why it failed:</b> ${escapeHtml(task.problem)}</p>` : "";
+}
+
 function renderWorkforce(agentOnly = false) {
     const main = document.querySelector(".main");
     if (!main || !customerSession.active()) return;
@@ -396,7 +407,8 @@ function renderWorkforce(agentOnly = false) {
                         ${task.tool ? ` · ${escapeHtml(task.tool)}` : ""} ${task.review ? " · Reviewer enabled" : ""}</span></div>
                         <span class="badge wf-state-${escapeHtml(task.state)}">${escapeHtml(task.state)}</span></div>
                     <div class="wf-progress"><span style="width:${task.progress}%"></span></div>
-                    <div class="task-meta">${escapeHtml(task.phase || "Ready")} · ${task.progress}% · ${escapeHtml(task.effective_approval || task.approval_status)}
+                    ${taskProblem(task)}
+                    <div class="task-meta">${taskPhase(task)} · ${task.progress}% · ${escapeHtml(task.effective_approval || task.approval_status)}
                         ${task.dependencies.length ? ` · depends on ${task.dependencies.map(escapeHtml).join(", ")}` : ""}</div>
                     ${task.tool && task.approval_status === "awaiting_approval" ? `<div class="wf-buttons">
                         <button data-wf-task-action="approve">Approve this exact tool request</button>
@@ -774,7 +786,7 @@ async function renderAgentInterface(name) {
             <div class="task" data-agent-task="${escapeHtml(task.id)}">
                 <div class="task-top"><span class="task-name">${escapeHtml(task.title)}</span>
                     <span class="badge wf-state-${escapeHtml(task.state)}">${escapeHtml(task.state)}</span></div>
-                <div class="task-meta">${escapeHtml(task.id)} · ${escapeHtml(task.phase || "Ready")} · ${task.progress}%</div>
+                <div class="task-meta">${escapeHtml(task.id)} · ${taskPhase(task)} · ${task.progress}%</div>${taskProblem(task)}
                 <div class="wf-buttons">
                     ${task.state === "assigned" && task.approval_status !== "awaiting_approval"
                         ? '<button class="wf-secondary" data-agent-task-action="execute">Run task</button>' : ""}

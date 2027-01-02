@@ -14,6 +14,8 @@
   used only when they are about the same topic. The knowledge search looked only at the first
   twelve words, most of them the planner's own; it now uses the customer's words.
 - Tasks that deliver a file get most of the token budget, because they are reviewed and corrected.
+- Failed tasks show the reason right on their card. A task that could not start names the
+  task it was waiting for.
 - Tasks wait and go on when an AI provider asks to slow down or has a problem of its own,
   instead of failing. Requests that a provider refused no longer use up the token budget. A
   provider that is paused after several failures is no longer reported as a missing model. A retired
